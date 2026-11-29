@@ -31,7 +31,10 @@ Six components, all configurable via the harness settings DB:
    ``LH_HARNESS_DISK_SCRATCH_CLEANUP_DRY_RUN`` (default true) turned off
    before anything is deleted; until then the cleanup only logs what it
    would remove.  Only the path in the run's own record is ever a
-   candidate — never a scan of ``/tmp`` — and a symlink is never followed.
+   candidate — never a scan of ``/tmp`` — and a symlink is never
+   followed: containment is evaluated on resolved paths and every
+   component from the root down is lstat-ed.  The start-up orphan sweep
+   is log-only; the terminal gate is the only entry point that removes.
 
 Limits: dry-run is the first mode an operator runs; no module here deletes
 or moves a real file unless ``dry_run=False`` is explicit.  See
