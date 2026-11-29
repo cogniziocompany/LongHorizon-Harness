@@ -177,6 +177,9 @@ class LocalInteractiveService:
     def _attempt_status(self, run_id: str, attempt_id: str) -> dict[str, Any]:
         return ControlBus(self._attempt_dir(run_id, attempt_id)).read_status()
 
+    def read_attempt(self, run_id: str, attempt_id: str) -> dict[str, Any]:
+        return self._attempt_status(run_id, attempt_id)
+
     def _update_attempt(self, run_id: str, attempt_id: str, update: Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
         bus = ControlBus(self._attempt_dir(run_id, attempt_id))
         def revisioned(current: dict[str, Any]) -> dict[str, Any]:

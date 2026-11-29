@@ -29,6 +29,12 @@ from ..dashboard.state import DashboardState
 from ..launcher import Launcher
 from ..interaction.auth import InteractionAssertionError, verify_interaction_assertion
 from ..interaction.local import InteractionError, LocalInteractiveService
+from ..interaction.read_projection import (
+    interactive_event_page,
+    interactive_requested,
+    interactive_run_summaries,
+    interactive_snapshot,
+)
 from ..mcp_profiles import _default_profile_for_role, gateway_configured, list_available_profiles
 from ..mcp_tools import dispatch as _dispatch_mcp_tool, normalize_request_token, tools_manifest
 from ..model_catalog import discover_model_catalog
@@ -945,6 +951,8 @@ def create_app(
                 status_code=401,
                 headers={"WWW-Authenticate": "Bearer"},
             )
+        if interactive_requested(request.query_params.get("interactive")) and request.method not in {"GET", "HEAD", "OPTIONS"}:
+            return JSONResponse({"detail": "interactive projection is read-only"}, status_code=405)
         if request.method in {"POST", "PUT", "PATCH"} and request.url.path.startswith("/api/"):
             content_type = request.headers.get("content-type")
             if not _is_json_content_type(content_type):
@@ -1213,7 +1221,9 @@ def create_app(
         return effective
 
     @app.get("/api/runs")
-    def runs() -> dict[str, Any]:
+    def runs(interactive: str | None = None) -> dict[str, Any]:
+        if interactive_requested(interactive):
+            return {"runs": interactive_run_summaries(_interactive())}
         result: list[dict[str, Any]] = []
         for item in registry.run_items():
             item_run_id = str(item.get("id") or "")
@@ -1321,7 +1331,19 @@ def create_app(
         run_id: str,
         request: Request,
         fields: str | None = Query(None),
+        interactive: str | None = Query(None),
+        attempt: str | None = Query(None, alias="attempt"),
+        role: str = Query("executor"),
     ) -> Response:
+        if interactive_requested(interactive):
+            projected = interactive_snapshot(_interactive(), run_id, attempt_id=attempt, role=role)
+            if fields == "summary":
+                projected = _summary_from_full(projected)
+                projected.setdefault("rounds", [])
+                projected.setdefault("events", [])
+                projected.setdefault("legacy", {})
+                projected["diagnostics"].setdefault("warnings", [])
+            return JSONResponse(projected, headers={"Cache-Control": "private, no-store"})
         state_for_run = _state_or_404(registry, run_id)
         summary_only = fields == "summary"
         return _snapshot_response(request, state_for_run, run_id, summary_only=summary_only)
@@ -1331,8 +1353,13 @@ def create_app(
         run_id: str,
         after: str | None = None,
         limit: int = Query(500, ge=1, le=5000),
+        interactive: str | None = Query(None),
+        attempt: str | None = Query(None, alias="attempt"),
+        role: str = Query("executor"),
     ) -> dict[str, Any]:
         after = _bounded_cursor(after)
+        if interactive_requested(interactive):
+            return interactive_event_page(_interactive(), run_id, after=after, limit=limit, attempt_id=attempt, role=role)
         state_for_run = _state_or_404(registry, run_id)
         tailer = _event_tailer(state_for_run, run_id)
         items = tailer.read(limit=limit, after=after)

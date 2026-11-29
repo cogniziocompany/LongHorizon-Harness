@@ -41,7 +41,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { MAX_ROUNDS, type ArtifactList, type EventEnvelope, type RunSummary, type Snapshot } from '../../core/src/types';
-import { availableCommands, isTrajectoryNoise, managerPlanSummary, managerPlanText, normaliseMaxRounds, projectArtifactView, projectStatus, dedupeEvents, parseCommand, parseNewRunArgs, phaseLabel, projectTrajectoryView, reducePanelState, sortTranscript, DEFAULT_PANEL_STATE, type ArtifactProjection, type FileChangeItem, type PanelName, type StatusView, type TrajectoryItem, type ValidationResultSummary } from '../../core/src';
+import { availableCommands, isTrajectoryNoise, managerPlanSummary, managerPlanText, normaliseMaxRounds, projectArtifactView, projectStatus, dedupeEvents, parseCommand, parseNewRunArgs, phaseLabel, projectTrajectoryView, reducePanelState, sortTranscript, DEFAULT_PANEL_STATE, currentRunDeepLink, shouldAutoSelectRun, type ArtifactProjection, type FileChangeItem, type PanelName, type StatusView, type TrajectoryItem, type ValidationResultSummary } from '../../core/src';
 import type { StatusState } from '../../core/src/statusView';
 import {
   ApiError,
@@ -625,7 +625,7 @@ function roundForTime(snapshot: Snapshot, time: number | undefined): number {
   return slot;
 }
 
-function conversationFor(snapshot: Snapshot, trajectoryMap: Record<string, TrajectoryView>, liveTrajectory: TrajectoryView | null, artifacts: ArtifactProjection, language: UiLanguage): ConversationMessage[] {
+export function conversationFor(snapshot: Snapshot, trajectoryMap: Record<string, TrajectoryView>, liveTrajectory: TrajectoryView | null, artifacts: ArtifactProjection, language: UiLanguage): ConversationMessage[] {
   const messages: ConversationMessage[] = [];
   const task = snapshot.mission.task.trim();
   const taskTime = snapshot.run.started_at || snapshot.events.find((event) => event.type === 'run.started')?.ts;
@@ -783,9 +783,10 @@ function conversationFor(snapshot: Snapshot, trajectoryMap: Record<string, Traje
 
 export default function App() {
   const { language, setLanguage, text } = useUiLanguage();
+  const [deepLink] = useState(currentRunDeepLink);
   const [runs, setRuns] = useState<RunSummary[]>([]);
-  const [runId, setRunId] = useState(readRunId);
-  const [error, setError] = useState('');
+  const [runId, setRunId] = useState(() => deepLink.error ? '' : deepLink.runId || readRunId());
+  const [error, setError] = useState(deepLink.error);
   const [dismissedFeedError, setDismissedFeedError] = useState('');
   const [instruction, setInstruction] = useState('');
   const [busy, setBusy] = useState(false);
@@ -829,6 +830,7 @@ export default function App() {
   const feed = useRunFeed(runId, authRevision);
   const snapshot = feed.snapshot;
   const connection = feed.connection;
+  const interactiveProjection = snapshot.legacy?.interactive_projection as { attempt_id?: string; role?: string; revision?: number; source_commit?: string } | undefined;
 
   const currentRun = runs.find((run) => run.id === runId);
   const statusView = useMemo(() => projectStatus(snapshot), [snapshot]);
@@ -861,7 +863,7 @@ export default function App() {
   const visibleError = error || (feed.error && feed.error !== dismissedFeedError ? feed.error : '');
   const typedCommand = parseCommand(instruction);
   const typedCommandName = typedCommand?.name;
-  const canCreateRun = meta !== null && capabilities.create_run !== false;
+  const canCreateRun = meta !== null && capabilities.create_run !== false && !deepLink.interactive;
   const canStopRun = capabilities.stop !== false && snapshot.controls.can_abort
     && !terminalLifecycle(snapshot.run.status) && !stoppingLifecycle(snapshot.run.status);
   // Force-kill is offered only while a stop is still visibly stuck: SIGKILL
@@ -936,10 +938,16 @@ export default function App() {
   }
 
   useEffect(() => {
-    const onRunNotFound = () => setRunId('');
+    const onRunNotFound = () => {
+      if (deepLink.runId) {
+        setError(text('请求的会话不存在或已被移除。', 'The requested task does not exist or was removed.'));
+      } else {
+        setRunId('');
+      }
+    };
     window.addEventListener('lh-run-not-found', onRunNotFound);
     return () => window.removeEventListener('lh-run-not-found', onRunNotFound);
-  }, []);
+  }, [deepLink.runId, text]);
 
   useEffect(() => {
     const onFailure = (reason: unknown) => {
@@ -964,7 +972,7 @@ export default function App() {
       // as if creation/attach failed.  Keep an explicit selection until the
       // run-scoped feed receives its authoritative 404/4404 signal; only
       // choose a default when there is no selection at all.
-      if (!runId && items.length) {
+      if (shouldAutoSelectRun(deepLink, runId) && items.length) {
         setRunId(items[0].id);
         setError('');
       }
@@ -976,10 +984,10 @@ export default function App() {
       window.clearInterval(timer);
       runListGeneration.current += 1;
     };
-  }, [runId, authRevision, text]);
+  }, [runId, authRevision, text, deepLink.present]);
 
   useEffect(() => {
-    rememberRunId(runId);
+    if (!deepLink.error) rememberRunId(runId);
     setTrajectories({});
     trajectoryInFlight.current.clear();
     trajectoryLoadedSizes.current.clear();
@@ -993,7 +1001,7 @@ export default function App() {
     setArtifactText('');
     setTrajectoryData(null);
     setTrajectoryError('');
-  }, [runId]);
+  }, [runId, deepLink.error]);
 
   useEffect(() => {
     if (!feed.error || !/\b401\b/u.test(feed.error)) return;
@@ -1385,12 +1393,16 @@ export default function App() {
           {filteredRuns.map((run) => <button key={run.id} className={`session-item ${run.id === runId ? 'selected' : ''}`} onClick={() => setRunId(run.id)}><span className={statusClass(run.status)} /><span className="session-copy"><strong>{run.task || 'Untitled task'}</strong><small>{run.id}</small></span></button>)}
           {!filteredRuns.length && <div className="sidebar-empty">{text('暂无会话', 'No tasks yet')}</div>}
         </div>
-        <QueuePanel authRevision={authRevision} onUnauthorized={() => setAuthOpen(true)} />
+        {!deepLink.interactive && <QueuePanel authRevision={authRevision} onUnauthorized={() => setAuthOpen(true)} />}
         <div className="sidebar-footer"><span className={`connection-dot connection-${runId ? connection : 'idle'}`} />{!runId ? text('空闲', 'Idle') : connection === 'connected' ? text('已连接', 'Connected') : connection === 'loading' ? text('连接中', 'Connecting') : connection === 'reconnecting' ? text('重连中', 'Reconnecting') : connection === 'closed' ? text('已断开', 'Disconnected') : text('连接异常', 'Connection error')}<span>·</span> {text('本地工作区', 'Local workspace')}<button type="button" className="connection-settings" onClick={() => setAuthOpen(true)} title={text('连接设置', 'Connection settings')} aria-label={text('连接设置', 'Connection settings')}><KeyRound size={13} /></button></div>
       </aside>
 
       <main className="codex-main">
-        <header className="codex-header"><div className="header-context"><span className="header-folder"><PanelTop size={16} /></span><strong className="header-title">{currentRun?.task || runId || text('新会话', 'New task')}</strong><span className="header-more"><Ellipsis size={16} /></span></div><div className="header-actions"><span className={statusClass(snapshot.run.status)} /><span className="header-status">{statusLabel(snapshot.run.status, Boolean(statusView.finalResponse), language)}</span><button className="mobile-status-button" onClick={() => setMobileStatusOpen((open) => !open)} aria-label={text('打开任务状态', 'Open task status')} title={text('任务状态', 'Task status')}><PanelRight size={14} /><span>{text('状态', 'Status')}</span></button>{canStopRun && <button onClick={() => void lifecycle('stop')} disabled={controlBusy} title={text('让 worker 收尾并写出报告', 'Let the worker finish up and write its report')}>{text('停止', 'Stop')}</button>}{canAbortRun && <button className="danger-text" onClick={() => void lifecycle('abort')} disabled={controlBusy} title={text('停止未生效，强制结束进程；本次运行不会写出报告', 'The stop did not take effect. Force-kill the process; this run will not write a report')}>{text('强制中止', 'Force stop')}</button>}{canResumeRun && <button onClick={() => void lifecycle('resume')} disabled={controlBusy} title={text('沿用已完成的轮次继续跑，不会重头开始', 'Continue from the rounds already finished instead of starting over')}>{text('继续运行', 'Continue')}</button>}{canResumeRun && <button onClick={() => void lifecycle('restart')} disabled={controlBusy} title={text('用同样的任务和配置，从第 1 轮重新开始一个新任务', 'Start a new task from round 1 with the same task and configuration')}>{text('重新开始', 'Restart')}</button>}<button className="details-button" disabled={!runId} onClick={() => { if (!runId) return; setCreatingNew(false); setSelectedRound(activeRound); dispatchPanel({ type: 'open', panel: 'details' }); setDetailsOpen(true); }} aria-label={text('查看详情', 'View details')} title={runId ? text('详情', 'Details') : text('选择任务后查看详情', 'Select a task to view details')}><FolderOpen size={14} /><span>{text('详情', 'Details')}</span></button></div></header>
+        <header className="codex-header"><div className="header-context"><span className="header-folder"><PanelTop size={16} /></span><strong className="header-title">{currentRun?.task || runId || text('新会话', 'New task')}</strong><span className="header-more"><Ellipsis size={16} /></span></div><div className="header-actions"><span className={statusClass(snapshot.run.status)} /><span className="header-status">{statusLabel(snapshot.run.status, Boolean(statusView.finalResponse), language)}</span><button className="mobile-status-button" onClick={() => setMobileStatusOpen((open) => !open)} aria-label={text('打开任务状态', 'Open task status')} title={text('任务状态', 'Task status')}><PanelRight size={14} /><span>{text('状态', 'Status')}</span></button>{canStopRun && <button onClick={() => void lifecycle('stop')} disabled={controlBusy} title={text('让 worker 收尾并写出报告', 'Let the worker finish up and write its report')}>{text('停止', 'Stop')}</button>}{canAbortRun && <button className="danger-text" onClick={() => void lifecycle('abort')} disabled={controlBusy} title={text('停止未生效，强制结束进程；本次运行不会写出报告', 'The stop did not take effect. Force-kill the process; this run will not write a report')}>{text('强制中止', 'Force stop')}</button>}{canResumeRun && <button onClick={() => void lifecycle('resume')} disabled={controlBusy} title={text('沿用已完成的轮次继续跑，不会重头开始', 'Continue from the rounds already finished instead of starting over')}>{text('继续运行', 'Continue')}</button>}{canResumeRun && <button onClick={() => void lifecycle('restart')} disabled={controlBusy} title={text('用同样的任务和配置，从第 1 轮重新开始一个新任务', 'Start a new task from round 1 with the same task and configuration')}>{text('重新开始', 'Restart')}</button>}<button className="details-button" disabled={!runId || deepLink.interactive} onClick={() => { if (!runId || deepLink.interactive) return; setCreatingNew(false); setSelectedRound(activeRound); dispatchPanel({ type: 'open', panel: 'details' }); setDetailsOpen(true); }} aria-label={text('查看详情', 'View details')} title={runId ? text('详情', 'Details') : text('选择任务后查看详情', 'Select a task to view details')}><FolderOpen size={14} /><span>{text('详情', 'Details')}</span></button></div></header>
+
+        {deepLink.interactive && interactiveProjection && <div className="interactive-readonly-banner" role="note">
+          Read-only Interactive Office projection · {interactiveProjection.attempt_id} · {interactiveProjection.role} · revision {interactiveProjection.revision} · commit {interactiveProjection.source_commit || 'unknown'}
+        </div>}
 
         <section className="conversation" aria-label="LongHorizon conversation" ref={conversationRef} onScroll={(event) => { const node = event.currentTarget; setFollowLatest(node.scrollHeight - node.scrollTop - node.clientHeight < 48); }}>
           {!runId && <div className="welcome"><div className="welcome-mark"><Sparkles size={20} /></div><h1>{text('你想完成什么？', 'What do you want to accomplish?')}</h1><p>{text('开始一个真实的 LongHorizon 任务。计划、中间过程、验证和最终回答会像 Codex 一样显示在这里。', 'Start a real LongHorizon task. Plans, intermediate work, verification, and the final answer will appear here as they happen.')}</p>{meta && !canCreateRun && <p className="welcome-note">{text('当前连接为只读模式；启动 ', 'This connection is read-only. Start ')}<code>lh-harness web</code>{text(' 后即可创建任务。', ' to create tasks.')}</p>}{!meta && <p className="welcome-note">{text('正在连接 Web 服务…', 'Connecting to the Web service…')}</p>}<button className="welcome-button" disabled={!canCreateRun} onClick={() => { setCreatingNew(true); setDetailsOpen(true); }}><Plus size={15} />{text('开始任务', 'Start task')}</button></div>}
@@ -1418,6 +1430,7 @@ export default function App() {
           dispatchPanel({ type: 'open', panel: 'details' });
           setDetailsOpen(true);
         }}
+        readOnly={deepLink.interactive}
       />
 
       {detailsOpen && <DetailsDrawer creating={creatingNew} runId={runId} snapshot={snapshot} meta={meta} selectedRound={selectedRound} setSelectedRound={setSelectedRound} tab={panelState.panel === 'details' ? detailsTab : panelState.panel} setTab={(tab) => { setDetailsTab(tab); dispatchPanel({ type: 'open', panel: tab === 'artifacts' && panelState.panel === 'details' ? 'details' : tab }); }} artifactList={artifactList} artifactError={artifactError} artifactName={artifactName} artifactText={artifactText} openArtifact={openArtifact} retryArtifacts={() => setArtifactReload((value) => value + 1)} trajectoryRole={trajectoryRole} setTrajectoryRole={setTrajectoryRole} trajectoryData={trajectoryData} trajectoryError={trajectoryError} retryTrajectory={() => setTrajectoryReload((value) => value + 1)} onClose={() => { dispatchPanel({ type: 'close' }); setDetailsOpen(false); setCreatingNew(false); }} onCreate={submitNewRun} onRefreshModels={refreshModelCatalogue} controlBusy={controlBusy} />}
@@ -1499,7 +1512,7 @@ function localizedStageStatus(status: string, language: UiLanguage): string {
   return uiText(language, zh, en);
 }
 
-function StatusPanel({ view, snapshot, connection, mobileOpen, onMobileClose, onDetails }: { view: StatusView; snapshot: Snapshot; connection: string; mobileOpen: boolean; onMobileClose: () => void; onDetails: () => void }) {
+function StatusPanel({ view, snapshot, connection, mobileOpen, onMobileClose, onDetails, readOnly = false }: { view: StatusView; snapshot: Snapshot; connection: string; mobileOpen: boolean; onMobileClose: () => void; onDetails: () => void; readOnly?: boolean }) {
   const { language, text } = useUiLanguage();
   const hasRun = Boolean(view.runId && view.task.trim());
   const round = view.rounds.find((item) => item.round === (view.currentRound ?? view.activeRound)) || view.rounds.at(-1);
@@ -1547,7 +1560,7 @@ function StatusPanel({ view, snapshot, connection, mobileOpen, onMobileClose, on
     <section className="status-section"><div className="status-section-title"><span>{text('下一步', 'Next step')}</span><small>{round ? (view.activeRound !== null ? `R${round.round}` : text(`最近 R${round.round}`, `Latest R${round.round}`)) : '—'}</small></div><div className="status-next-step"><span className="status-next-icon"><ArrowRight size={13} /></span><div><strong>{nextStep}</strong><p>{nextDetail}</p></div></div></section>
     {hasRun && <section className="status-section"><div className="status-section-title"><span>{text('角色输出', 'Role output')}</span><small>{roleItems.length}</small></div><div className="status-role-list">{roleItems.map((role) => <div className="status-role-row" key={role.key}><span className={`role-marker phase-${role.status}`}>{role.key === 'manager' ? 'M' : role.key === 'executor' ? 'E' : 'A'}</span><div className="status-role-copy"><div><strong>{role.label}</strong><span className={`role-status-text phase-${role.status}`}>{roleState(role.status)}</span></div><small><ExpandableText text={localizedRoleSummary(role, language)} lines={2} /></small></div></div>)}</div></section>}
     {(view.pendingApprovals.length > 0 || view.warnings.length > 0) && <section className="status-section status-notices"><div className="status-section-title"><span>{text('需要关注', 'Needs attention')}</span><small>{view.pendingApprovals.length + view.warnings.length}</small></div>{view.pendingApprovals.length > 0 && <div className="status-notice notice-approval"><span><AlertTriangle size={11} /></span><div><strong>{text('等待你的确认', 'Waiting for your approval')}</strong><small>{text(`${view.pendingApprovals.length} 个审批请求暂停了任务`, `${view.pendingApprovals.length} approval request${view.pendingApprovals.length === 1 ? '' : 's'} paused the task`)}</small></div></div>}{view.warnings.map((warning, index) => <div className="status-notice notice-warning" key={`${warning}-${index}`}><span><AlertTriangle size={11} /></span><div><strong>{text('运行提示', 'Run notice')}</strong><small>{compactText(warning, 180)}</small></div></div>)}</section>}
-    {hasRun && <button className="status-details-link" onClick={onDetails}>{text('查看 artifacts、轨迹与事件', 'View artifacts, trajectory, and events')} <ExternalLink size={13} /></button>}
+    {!readOnly && hasRun && <button className="status-details-link" onClick={onDetails}>{text('查看 artifacts、轨迹与事件', 'View artifacts, trajectory, and events')} <ExternalLink size={13} /></button>}
   </aside>;
 }
 
