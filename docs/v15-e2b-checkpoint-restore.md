@@ -319,13 +319,14 @@ recorded in the PR body only.
 | Capture (command) | What it shows |
 |---|---|
 | `python3 -m pytest tests/test_e2b_mid_round_restore.py tests/test_checkpoint_restore_recovery.py tests/webapi/test_restart_run_recovery.py -p no:cacheprovider -v` | Per-node-id `PASSED` lines for every executed offline row (`51 passed in 5.34s`); this is the per-node evidence for rows 1-15 |
-| `python3 -m pytest tests/test_e2b_mid_round_restore.py -q` | ACCEPTANCE 1 (`2 passed in 1.34s`) |
+| `python3 -m pytest tests/test_e2b_mid_round_restore.py -q` | mid-round restore — merged in PR #215 (2026-11-26T14:37:22Z): merged head `b9e55b0ff44603d54cfd1d788af5da5f9d257df3`, landing merge commit `90c993fddabc987834ba0beaaf990ea211d82004`; the test file defines 7 tests, 0 xfail markers at `b9e55b0ff…` (static count) |
 | `python3 -m pytest tests -q` | ACCEPTANCE 2 (full suite) — **not executed at the rebased head; UNCLOSED**, see section 4a |
 | same `tests -q` command in a detached worktree at origin/main | Clean-main baseline for failure classification — **not executed at current main (`2d45a9e`) in the matrix round; the recorded `8 failed, 2550 passed, 44 skipped, 1 xfailed` is keyed to `9a01b5e` (pre-rebase merge-base), UNCLOSED** |
 
 Both executed captures were run natively at the rebased head `efb8397` in the
-round that wrote this matrix (raw output appended to the round's scratch log
-under `/home/harness/work/easybutt0n-137/impl-round5.md`, outside the repo);
+round that wrote this matrix (raw output was appended to the round's scratch
+log under `/home/harness/work/easybutt0n-137/impl-round5.md`, outside the
+repo; that path is not present in this repository);
 the head SHA and the capture location are recorded in PR #190's body.
 
 | # | E2b requirement | Status | Exact test id | Evidence |
@@ -344,7 +345,7 @@ the head SHA and the capture location are recorded in PR #190's body.
 | 12 | **Run fence** — lineage and stash name written into the run report | Executed | `tests/webapi/test_restart_run_recovery.py::test_the_lineage_is_written_into_the_run_report` | per-node `PASSED [ 80%]` |
 | 13 | **Checkpoint fence** — restored checkpoints re-validate under the supervisor's fail-closed fingerprint rule | Executed | `tests/test_e2b_mid_round_restore.py::test_the_completed_round_restore_on_a_second_worker_keeps_queue_and_run_state_intact` (helper `_checkpoint_fingerprint_validates`, called at `:318`); `...::test_a_mid_round_checkpoint_restores_the_in_flight_round_on_a_second_worker` (same helper) | per-node `PASSED [  1%]`, `[  3%]` |
 | 14 | **Retry-lineage fence** — a decided effect makes the successor continue that branch; an undecided one creates no successor | Executed | `tests/webapi/test_restart_run_recovery.py::test_pushed_branch_makes_the_successor_continue_that_branch`; `::test_open_pr_makes_the_successor_continue_that_branch`; `::test_uncertain_effects_mark_the_entry_needs_review_and_create_no_successor` | per-node `PASSED [ 66%]`, `[ 68%]`, `[ 70%]` |
-| 15 | The offline E2b suites as a whole run green | Executed | all 51 node ids from `pytest tests/test_e2b_mid_round_restore.py tests/test_checkpoint_restore_recovery.py tests/webapi/test_restart_run_recovery.py -p no:cacheprovider -v` (native capture at the rebased head `efb8397` this round; raw output in the round's scratch log, `/home/harness/work/easybutt0n-137/impl-round5.md`) | per-node `51 passed in 5.34s` |
+| 15 | The offline E2b suites as a whole run green | Executed | all 51 node ids from `pytest tests/test_e2b_mid_round_restore.py tests/test_checkpoint_restore_recovery.py tests/webapi/test_restart_run_recovery.py -p no:cacheprovider -v` (native capture at the rebased head `efb8397` this round; raw output was in the round's scratch log, `/home/harness/work/easybutt0n-137/impl-round5.md`, which is not present in this repository) | per-node `51 passed in 5.34s` |
 | 16 | **Waived:** the absent-mid-round-capability gap named by `easybutt0n-48` (the interrupted round was replayed, its executor/effect could run twice) | **Waived** | `tests/test_e2b_mid_round_restore.py` (the mid-round test, its pre-capability marker now removed); the waived *historical* condition is the one that marker named | waiver text verbatim in `CHANGELOG.md` ("V1.5 release qualification") and in the waiver paragraph at the end of this section; this is the only waiver. The capability that closes it is executed in rows 2, 3 and 9 — those rows are Executed, not waived |
 | 17 | On-node execution of the targeted test on **CT111**, 300-second bound, retained evidence | **Unexecuted** | `tests/test_e2b_mid_round_restore.py` (whole file), under the CT111 invocation | reason: CT111 is unprovisioned and no authorised channel exists (section 5); nothing was run on any node |
 | 18 | On-node recording against the CT111 effect lease (as `ovf-v15-ct111-qual-20261104`) | **Unexecuted** | — (no lease entry exists) | reason: no lease was granted and no on-node run happened |
@@ -381,7 +382,8 @@ five scenario steps (§1), the two restore triggers (§2), the five invariants
 
 Every capture cited above is a native run executed at the rebased head by the
 round that wrote this matrix, with raw output preserved in that round's
-scratch log outside the repo (`/home/harness/work/easybutt0n-137/impl-round5.md`).
+scratch log outside the repo (`/home/harness/work/easybutt0n-137/impl-round5.md`,
+which is not present in this repository).
 Provenance is established by three head-stable facts, not by a filename:
 
 1. **Fixed evidence command.** Each capture is the verbatim stdout+stderr of
@@ -413,14 +415,35 @@ for this matrix even where their contents look consistent. The graphify
 likewise absent and likewise not cited.
 
 The mid-round restore gap is an approved waiver under ticket `easybutt0n-48`.
-It is the **only** waiver in this matrix (row 16), and its approved text —
-reproduced in `CHANGELOG.md` under "V1.5 release qualification" — is unchanged,
-neither widened nor narrowed. The condition it covers is the absent mid-round
-checkpoint writer and the second-worker restore path: while both were absent,
-the interrupted in-flight round was replayed and its executor/effect could run
-twice. That condition, and only that condition, is waived. The condition it
-covers is documented at lines 176-177 of this document [positional reference
-preserved as approved text; see the note below].
+It is the **only** waiver in this matrix (row 16). Its approved text follows,
+byte-identical to the `easybutt0n-48` block under "V1.5 release qualification"
+in `CHANGELOG.md`:
+
+- **Waived mid-round restore gap: `easybutt0n-48`.** V1.5 waives only the
+  absent mid-round checkpoint writer and the second-worker restore path that
+  resumes an interrupted in-flight round instead of replaying it. Until both
+  land, the interrupted round is replayed and its executor/effect can run
+  twice. This is an approved known gap, not a mid-round restore PASS and not
+  a waiver of E2b as a whole. At LHH#190 head `62845b81`, CT111 recorded
+  `1 passed, 1 xfailed, 0 failed` (comment `6696256116`): the completed-round
+  second-worker restore passed and the mid-round case stayed
+  `xfail(strict=True)`. The strict marker stays until the same change lands
+  both missing behaviours and removes the marker; a soft xfail, skip, or the
+  completed-round result presented as full E2b does not satisfy the row.
+- **All other E2b requirements remain unwaived and required.** The
+  completed-round checkpoint-restore/manager-restart case must still run on
+  CT111 with the 300-second targeted-test bound and retained evidence. It
+  must restore the completed-round history and task state on a fresh second
+  worker, continue round numbering without duplicate ledger records, validate
+  checkpoint fingerprints fail-closed, preserve durable run state, and record
+  the interruption plus `role_harness_resumed` in events and final close-out.
+  Atomic queue state, exactly one `-r1` successor with
+  `retry_of`/`interrupted_run` lineage, and the one-successor fence remain
+  mandatory. Assertion 3's effect-detection and restart-fence idempotency
+  also remain mandatory; only the interrupted in-flight round's replay and
+  resulting duplicate executor/effect caused by the named missing capability
+  are inside `easybutt0n-48`. This note is not a merge, deploy, full-E2b PASS,
+  or final V1.5 acceptance.
 
 *Reconciliation of the enforcement clause.* The version of the sentence above
 that stood before the capability landed continued "enforced by the strict
