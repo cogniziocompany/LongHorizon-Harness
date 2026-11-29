@@ -1425,19 +1425,28 @@ class RunSupervisor:
         # parks the workspace also releases the run's own /tmp scratch.
         self._cleanup_terminal_run_scratch(run_id, status)
 
+    def _default_scratch_root(self) -> Path:
+        """The fallback root: ``<harness work root>/scratch``.
+
+        The harness work root is the directory holding ``runs`` (the CLI's
+        default layout is ``./.lh-harness/runs``), i.e. ``runs_root.parent``.
+        Deliberately NOT the system temp directory: the run-scoped
+        ``<scratch_root>/<run_id>`` tree is what LHH#228 reclaims, and
+        pointing it at ``/tmp`` is how CT110 filled it.
+        """
+
+        return Path(os.path.normpath(str(self.runs_root.parent / "scratch")))
+
     def _resolve_scratch_root(self) -> Path:
         """The root every run's scratch dir is created under (easybutt0n-17).
 
         Precedence: an explicit ``self.scratch_root`` (constructor / embedder
-        / tests), then ``LH_HARNESS_SCRATCH_ROOT``, then the default — a
-        ``scratch`` directory under the harness work root, which is the
-        directory holding ``runs`` (the CLI's default layout is
-        ``./.lh-harness/runs``).  The default is deliberately NOT the system
-        temp directory: the run-scoped ``<scratch_root>/<run_id>`` tree is
-        what LHH#228 reclaims, and pointing it at ``/tmp`` is how CT110
-        filled it.  A root configured as exactly ``/tmp`` is refused outright
-        (``ValueError``) rather than silently used — the caller fails the
-        launch before anything is created there.
+        / tests), then ``LH_HARNESS_SCRATCH_ROOT``, then the default under the
+        harness work root (``_default_scratch_root``).  A root configured as
+        exactly ``/tmp`` is NEVER used as-is: the launcher falls back to the
+        work-root default and logs an explicit warning naming the fallback and
+        how to choose another root.  Nothing is ever created directly under
+        ``/tmp`` by the launcher.
 
         The returned path is normalised (``~`` expanded, made absolute) but
         NOT symlink-resolved: the recorded ``scratch_dir`` must read back
@@ -1447,16 +1456,20 @@ class RunSupervisor:
 
         raw = getattr(self, "scratch_root", None) or os.environ.get("LH_HARNESS_SCRATCH_ROOT")
         if not raw:
-            raw = self.runs_root.parent / "scratch"
+            return self._default_scratch_root()
         root = Path(str(raw)).expanduser()
         if not root.is_absolute():
             root = Path.cwd() / root
         root = Path(os.path.normpath(str(root)))
         if root == Path("/tmp"):
-            raise ValueError(
-                "scratch_root must not be /tmp itself: the run-scoped scratch tree is "
-                "reclaimed per run (LH#228); configure a dedicated directory instead"
+            fallback = self._default_scratch_root()
+            logger.warning(
+                "scratch_root is /tmp itself; refusing to create run scratch dirs there "
+                "(the run-scoped tree is reclaimed per run, LHH#228). Falling back to %s. "
+                "Set LH_HARNESS_SCRATCH_ROOT to a dedicated directory to choose another root.",
+                fallback,
             )
+            return fallback
         return root
 
     def _create_run_scratch_dir(self, run_id: str) -> Path:
@@ -1492,13 +1505,7 @@ class RunSupervisor:
 
         from ..disk_retention import config_from_runtime
 
-        try:
-            scratch_root: str | Path | None = self._resolve_scratch_root()
-        except ValueError:
-            # A root of exactly /tmp is never a cleanup root either: refuse
-            # to enumerate/remove under it, same as the launcher refuses to
-            # create there.  Cleanup is disabled, never redirected.
-            scratch_root = None
+        scratch_root: str | Path | None = self._resolve_scratch_root()
         cfg = getattr(self, "scratch_config", None)
         if cfg is None:
             try:
