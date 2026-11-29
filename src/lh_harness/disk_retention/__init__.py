@@ -23,6 +23,15 @@ Six components, all configurable via the harness settings DB:
    proved clean and pushed (dirty tree, untracked file, unpushed commit,
    no upstream, git failure, not a repository) is kept with the reason
    ``kept_uncommitted``.
+7. ``scratch.py`` — remove the scratch directory the harness recorded for
+   a run (``<scratch_root>/<run_id>``, the run-scoped ``/tmp`` tree) once
+   the run is TERMINAL and past ``LH_HARNESS_DISK_SCRATCH_GRACE_HOURS``
+   (default 4 h).  Opt-in: ``LH_HARNESS_DISK_SCRATCH_CLEANUP_ENABLED``
+   (default false) must be set explicitly AND
+   ``LH_HARNESS_DISK_SCRATCH_CLEANUP_DRY_RUN`` (default true) turned off
+   before anything is deleted; until then the cleanup only logs what it
+   would remove.  Only the path in the run's own record is ever a
+   candidate — never a scan of ``/tmp`` — and a symlink is never followed.
 
 Limits: dry-run is the first mode an operator runs; no module here deletes
 or moves a real file unless ``dry_run=False`` is explicit.  See
@@ -33,6 +42,9 @@ from __future__ import annotations
 
 from .config import (
     DEFAULT_CONFIG,
+    DEFAULT_SCRATCH_CLEANUP_DRY_RUN,
+    DEFAULT_SCRATCH_CLEANUP_ENABLED,
+    DEFAULT_SCRATCH_GRACE_HOURS,
     DEFAULT_WORKSPACE_MAX_AGE_HOURS,
     DEFAULT_WORKSPACE_RETENTION_ENABLED,
     DiskRetentionConfig,
@@ -51,6 +63,17 @@ from .runs import (
     RunRetentionReport,
     prune_runs,
     prune_runs_report,
+)
+from .scratch import (
+    STATE_DEFERRED_GRACE,
+    STATE_KEPT_LIVE,
+    STATE_REMOVED,
+    STATE_SKIPPED_SYMLINK,
+    STATE_WOULD_REMOVE,
+    ScratchCleanupReport,
+    cleanup_run_scratch,
+    scratch_dir_for,
+    sweep_orphan_scratch,
 )
 from .workspaces import (
     GIT_PROBE_TIMEOUT_SECONDS,
@@ -72,12 +95,24 @@ from .worktrees import (
 
 __all__ = [
     "DEFAULT_CONFIG",
+    "DEFAULT_SCRATCH_CLEANUP_DRY_RUN",
+    "DEFAULT_SCRATCH_CLEANUP_ENABLED",
+    "DEFAULT_SCRATCH_GRACE_HOURS",
     "DEFAULT_WORKSPACE_MAX_AGE_HOURS",
     "DEFAULT_WORKSPACE_RETENTION_ENABLED",
     "DiskRetentionConfig",
     "RetainMode",
     "config_from_runtime",
     "config_from_values",
+    "STATE_DEFERRED_GRACE",
+    "STATE_KEPT_LIVE",
+    "STATE_REMOVED",
+    "STATE_SKIPPED_SYMLINK",
+    "STATE_WOULD_REMOVE",
+    "ScratchCleanupReport",
+    "cleanup_run_scratch",
+    "scratch_dir_for",
+    "sweep_orphan_scratch",
     "prune_caches",
     "prune_caches_report",
     "prune_runs",

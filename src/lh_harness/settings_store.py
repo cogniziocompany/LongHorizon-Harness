@@ -245,6 +245,28 @@ CATALOG: tuple[SettingSpec, ...] = (
         False,
         restart=False,
     ),
+    # Run-scratch /tmp cleanup at a run's terminal state (easybutt0n-17, CT110
+    # part B).  Opt-in like the workspace rule: the flag is OFF and the mode is
+    # dry-run until an operator flips both after reviewing the log lines.
+    SettingSpec(
+        "LH_HARNESS_DISK_SCRATCH_CLEANUP_ENABLED",
+        "Remove a run's own scratch directory under the scratch root once the run is terminal "
+        "and past the grace window (default false: nothing is ever removed)",
+        False,
+        restart=False,
+    ),
+    SettingSpec(
+        "LH_HARNESS_DISK_SCRATCH_CLEANUP_DRY_RUN",
+        "Only log what the scratch cleanup would remove (default true; set false to remove)",
+        False,
+        restart=False,
+    ),
+    SettingSpec(
+        "LH_HARNESS_DISK_SCRATCH_GRACE_HOURS",
+        "Hours after a run finishes that its scratch directory is kept for audit reads (default 4)",
+        False,
+        restart=False,
+    ),
 )
 CATALOG_BY_NAME = {spec.name: spec for spec in CATALOG}
 
