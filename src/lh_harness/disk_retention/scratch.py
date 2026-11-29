@@ -26,11 +26,16 @@ The rules, same family as the terminal-run clone-workspace retention in
   lifecycle to be TERMINAL *and* a ``finished_at`` older than the grace
   window (``LH_HARNESS_DISK_SCRATCH_GRACE_HOURS``, default 4 h, so an
   audit can still read the scratch right after a run ends).
-* **Symlinks are never followed.**  The recorded path is ``lstat``-ed: a
-  scratch directory that is itself a symlink is skipped with a warning
-  (it could point anywhere).  The tree is removed with ``rmtree`` on an
-  ``lstat``-opened descriptor, which unlinks nested symlinks without
-  descending into their targets.
+* **Symlinks are never followed.**  Containment is evaluated on *resolved*
+  paths: the scratch root is resolved before use, and a recorded path is
+  owned only when its resolved form sits strictly inside the resolved root.
+  Then every component from the root down to the leaf is ``lstat``-ed: a
+  candidate whose traversal crosses a symlink (``<root>/link -> /elsewhere``
+  with the path recorded as ``<root>/link/<run>``) is skipped with a warning,
+  because its lexical shape says "inside" while its target is outside.  A
+  leaf that is itself a symlink is likewise skipped.  The tree is removed
+  with ``rmtree`` on the validated resolved path only; ``rmtree`` unlinks
+  nested symlinks without descending into their targets.
 
 Entry points:
 
@@ -122,11 +127,13 @@ def _recorded_scratch_dir(owner: Mapping[str, Any]) -> str:
 
 
 def _is_within_root(path: Path, root: Path) -> bool:
-    """Containment check on the *literal* path (no symlink resolution).
+    """Lexical containment on the normalised text (no symlink resolution).
 
-    The check uses the normalised text of both paths, so a recorded path
-    like ``/tmp/root/../elsewhere/x`` is refused rather than resolved into
-    something that merely looks contained.
+    A cheap deny-by-default gate run before any filesystem lookup: a
+    recorded path like ``/tmp/root/../elsewhere/x`` is refused here rather
+    than resolved into something that merely looks contained.  It is not
+    sufficient on its own — ``<root>/link/<run>`` with ``link`` a symlink
+    passes it — so :func:`_resolved_containment` runs afterwards.
     """
 
     try:
@@ -135,6 +142,77 @@ def _is_within_root(path: Path, root: Path) -> bool:
     except (TypeError, ValueError):
         return False
     return path_abs != root_abs and root_abs in path_abs.parents
+
+
+def _resolved_root(root: Path) -> Path | None:
+    """The scratch root with every component resolved (a symlinked root is followed once, on purpose)."""
+
+    try:
+        return Path(os.path.realpath(str(root)))
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _lexical_root_for(candidate: Path, root: Path, root_resolved: Path) -> Path | None:
+    """Which spelling of the root ``candidate`` is lexically below: the configured one or the resolved one.
+
+    A node may configure the scratch root through a symlink while a run
+    record names the resolved location (or the other way round).  Both
+    spellings name the same directory, so a path below either is below the
+    root; the component walk then steps from the resolved root over the
+    components the matching spelling contributes.  ``None`` means the
+    candidate is below neither spelling.
+    """
+
+    if _is_within_root(candidate, root):
+        return root
+    if root_resolved != root and _is_within_root(candidate, root_resolved):
+        return root_resolved
+    return None
+
+
+def _resolved_containment(candidate: Path, root: Path) -> bool:
+    """True when ``candidate``'s resolved form is strictly inside the resolved ``root``."""
+
+    try:
+        resolved = Path(os.path.realpath(str(candidate)))
+        root_resolved = Path(os.path.realpath(str(root)))
+    except (OSError, TypeError, ValueError):
+        return False
+    return resolved != root_resolved and root_resolved in resolved.parents
+
+
+def _symlinked_component(candidate: Path, root: Path, root_resolved: Path) -> Path | None:
+    """The first component on the way from ``root`` to ``candidate`` that is a symlink.
+
+    ``candidate`` is the *recorded* (lexical) path, already proved to sit
+    lexically inside ``root`` by :func:`_is_within_root`.  The walk starts
+    at ``root_resolved`` — the root with its own components resolved, since
+    a root reached through a symlink is the configured location and is
+    followed on purpose — and steps through the recorded path's components
+    below the root one ``lstat`` at a time.  The root itself is therefore
+    not re-checked; every component strictly between the root and the
+    leaf, and the leaf, is.  Returns the first symlink found, or ``None``
+    when the traversal crosses none (a missing component is not a link:
+    nothing to follow, and the caller reports "already gone").
+    """
+
+    try:
+        parts = candidate.absolute().relative_to(root.absolute()).parts
+    except ValueError:
+        return candidate  # not below the root at all: refuse, let the caller say why
+    current = root_resolved
+    for part in parts:
+        current = current / part
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return current
+        if stat.S_ISLNK(st.st_mode):
+            return current
+    return None
 
 
 def _terminal_and_expired(status: Mapping[str, Any], grace_seconds: float, now: float) -> tuple[bool, bool, float | None]:
@@ -161,10 +239,12 @@ def _would_remove(run_id: str, scratch_dir: Path) -> None:
 def _remove_scratch_tree(scratch_dir: Path) -> None:
     """Remove the scratch tree without following links out of it.
 
-    ``shutil.rmtree`` is symlink-attack resistant on Linux: it opens each
-    directory with ``O_NOFOLLOW`` relative to a directory ``fd`` and unlinks
-    a nested symlink as a link, never descending into its target.  The top
-    path itself was already ``lstat``-checked by the caller.
+    ``scratch_dir`` is the validated *resolved* path: the caller has proved
+    it sits strictly inside the resolved scratch root and that no component
+    on the way down is a symlink.  ``shutil.rmtree`` is symlink-attack
+    resistant on Linux: it opens each directory with ``O_NOFOLLOW`` relative
+    to a directory ``fd`` and unlinks a nested symlink as a link, never
+    descending into its target.
     """
 
     shutil.rmtree(scratch_dir, ignore_errors=False)
@@ -202,11 +282,19 @@ def cleanup_run_scratch(
     if not recorded:
         return ScratchCleanupReport(run_id, STATE_NO_SCRATCH_DIR, "run recorded no scratch directory")
 
-    # Containment is checked against the recorded path's text before any
-    # filesystem lookup, so a path that merely normalises into the root is
-    # still refused and nothing outside the root is ever stat-ed.
+    # Gate 1 (lexical, before any candidate lookup): the root is resolved
+    # once — a root reached through a symlinked component is followed on
+    # purpose, since that is the configured location — and the recorded
+    # path's normalised text must sit strictly inside either spelling of
+    # it, so a path that merely normalises into the root (".."/"." tricks)
+    # is refused outright.
     scratch_dir = Path(recorded)
-    if not _is_within_root(scratch_dir, root):
+    root_resolved = _resolved_root(root)
+    if root_resolved is None:
+        logger.warning("run-scratch cleanup: cannot resolve the scratch root %s for run %s; refusing", root, run_id)
+        return ScratchCleanupReport(run_id, STATE_ERROR, "cannot resolve the scratch root", str(scratch_dir))
+    lexical_root = _lexical_root_for(scratch_dir, root, root_resolved)
+    if lexical_root is None:
         logger.warning("run-scratch cleanup: %s for run %s is outside the scratch root %s; refusing", scratch_dir, run_id, root)
         return ScratchCleanupReport(run_id, STATE_OUTSIDE_ROOT, "recorded scratch dir is outside the scratch root", str(scratch_dir))
 
@@ -223,16 +311,46 @@ def cleanup_run_scratch(
         )
         return ScratchCleanupReport(run_id, STATE_DEFERRED_GRACE, "terminal but inside the grace window", str(scratch_dir))
 
+    # Gate 2 (component walk): every component of the *recorded* path below
+    # the root is lstat-ed, starting from the resolved root.  A symlink
+    # anywhere on the way — an intermediate component or the leaf itself —
+    # means the lexical path and the real target disagree: the candidate
+    # is skipped, never followed.  This is what refuses <root>/link/<run>
+    # with link -> /elsewhere, whose leaf lstat alone sees an ordinary
+    # directory.
+    link = _symlinked_component(scratch_dir, lexical_root, root_resolved)
+    if link is not None:
+        logger.warning(
+            "run-scratch cleanup: %s for run %s crosses a symlink (%s); skipping", scratch_dir, run_id, link
+        )
+        return ScratchCleanupReport(
+            run_id, STATE_SKIPPED_SYMLINK, f"scratch path crosses a symlink ({link}); not followed", str(scratch_dir)
+        )
+
+    # Gate 3 (resolved): with no symlink on the way, the candidate's
+    # resolved form must still sit strictly inside the resolved root.  The
+    # walk above already refused every link below the root; this is the
+    # final guard on the path rmtree will actually be given.
     try:
-        st = os.lstat(scratch_dir)
+        resolved_candidate = Path(os.path.realpath(str(scratch_dir)))
+    except (OSError, TypeError, ValueError) as exc:
+        logger.warning("run-scratch cleanup: cannot resolve %s for run %s: %s", scratch_dir, run_id, exc)
+        return ScratchCleanupReport(run_id, STATE_ERROR, f"cannot resolve scratch dir: {exc}", str(scratch_dir))
+    if not _resolved_containment(resolved_candidate, root_resolved):
+        logger.warning(
+            "run-scratch cleanup: %s for run %s resolves outside the scratch root %s; refusing", scratch_dir, run_id, root
+        )
+        return ScratchCleanupReport(
+            run_id, STATE_OUTSIDE_ROOT, "recorded scratch dir resolves outside the scratch root", str(scratch_dir)
+        )
+
+    try:
+        st = os.lstat(resolved_candidate)
     except FileNotFoundError:
         return ScratchCleanupReport(run_id, STATE_NO_SCRATCH_DIR, "scratch directory is already gone", str(scratch_dir))
     except OSError as exc:
         logger.warning("run-scratch cleanup: cannot stat %s for run %s: %s", scratch_dir, run_id, exc)
         return ScratchCleanupReport(run_id, STATE_ERROR, f"cannot stat scratch dir: {exc}", str(scratch_dir))
-    if stat.S_ISLNK(st.st_mode):
-        logger.warning("run-scratch cleanup: %s for run %s is a symlink; skipping", scratch_dir, run_id)
-        return ScratchCleanupReport(run_id, STATE_SKIPPED_SYMLINK, "scratch dir is a symlink; not followed", str(scratch_dir))
     if not stat.S_ISDIR(st.st_mode):
         return ScratchCleanupReport(run_id, STATE_ERROR, "scratch dir is not a directory", str(scratch_dir))
 
@@ -241,7 +359,7 @@ def cleanup_run_scratch(
         return ScratchCleanupReport(run_id, STATE_WOULD_REMOVE, "dry-run: nothing removed", str(scratch_dir))
 
     try:
-        _remove_scratch_tree(scratch_dir)
+        _remove_scratch_tree(resolved_candidate)
     except OSError as exc:
         logger.warning("run-scratch cleanup: failed to remove %s for run %s: %s", scratch_dir, run_id, exc)
         return ScratchCleanupReport(run_id, STATE_ERROR, f"failed to remove scratch dir: {exc}", str(scratch_dir))
