@@ -1,4 +1,5 @@
 import type { ArtifactList, EventEnvelope, RunSummary, Snapshot } from '../../core/src/types';
+import { currentRunDeepLink, interactiveQuery } from '../../core/src/runLink';
 
 const WEB_TOKEN_KEY = 'lh-web-token';
 let volatileWebToken = '';
@@ -164,8 +165,15 @@ export async function getJson<T>(path: string): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+function appendInteractiveQuery(query: URLSearchParams): URLSearchParams {
+  const projection = interactiveQuery(currentRunDeepLink());
+  if (projection) projection.forEach((value, key) => query.set(key, value));
+  return query;
+}
+
 export async function fetchRuns(): Promise<RunSummary[]> {
-  const data = await getJson<{ runs: RunSummary[] }>('/api/runs');
+  const query = appendInteractiveQuery(new URLSearchParams());
+  const data = await getJson<{ runs: RunSummary[] }>(`/api/runs${query.size ? `?${query}` : ''}`);
   return data.runs;
 }
 
@@ -174,8 +182,9 @@ export function fetchMeta(): Promise<WebMeta> {
 }
 
 export function fetchSnapshot(runId: string, fields: 'full' | 'summary' = 'full'): Promise<Snapshot> {
-  const query = fields === 'summary' ? '?fields=summary' : '';
-  return getJson<Snapshot>(`/api/runs/${encodeURIComponent(runId)}/snapshot${query}`);
+  const query = appendInteractiveQuery(new URLSearchParams(fields === 'summary' ? { fields } : {}));
+  const suffix = query.size ? `?${query}` : '';
+  return getJson<Snapshot>(`/api/runs/${encodeURIComponent(runId)}/snapshot${suffix}`);
 }
 
 export interface EventReplay {
@@ -188,7 +197,7 @@ export interface EventReplay {
 }
 
 export function fetchEvents(runId: string, after: string | null = null, limit = 500): Promise<EventReplay> {
-  const query = new URLSearchParams({ limit: String(Math.max(1, Math.min(5000, Math.floor(limit)))) });
+  const query = appendInteractiveQuery(new URLSearchParams({ limit: String(Math.max(1, Math.min(5000, Math.floor(limit)))) }));
   if (after) query.set('after', after);
   return getJson<EventReplay>(`/api/runs/${encodeURIComponent(runId)}/events?${query}`);
 }
@@ -400,6 +409,69 @@ export async function resumeRun(
   return data.run;
 }
 
+function streamInteractiveRun(
+  runId: string,
+  after: string | null,
+  onSnapshot: (snapshot: Snapshot) => void,
+  onEvent: (event: EventEnvelope) => void,
+  onStatus: (status: 'connected' | 'reconnecting' | 'closed') => void,
+  options: { replay?: number; reconnect?: boolean; onResync?: () => void; onAuthError?: (code: number) => void; onRunNotFound?: () => void },
+): () => void {
+  let closed = false;
+  let timer: number | null = null;
+  let cursor = after;
+  let attempts = 0;
+  const replay = Math.max(1, Math.min(5000, Math.floor(options.replay ?? 100)));
+
+  const poll = async () => {
+    if (closed) return;
+    try {
+      const snapshot = await fetchSnapshot(runId);
+      if (closed) return;
+      onSnapshot(snapshot);
+      const page = await fetchEvents(runId, cursor, replay);
+      if (closed) return;
+      if (page.resync_required || page.cursor_gap) {
+        cursor = null;
+        options.onResync?.();
+      } else {
+        for (const event of page.events) {
+          if (event.event_id) cursor = event.event_id;
+          onEvent(event);
+        }
+      }
+      attempts = 0;
+      onStatus('connected');
+    } catch (reason) {
+      if (closed) return;
+      if (isNotFound(reason)) {
+        options.onRunNotFound?.();
+        onStatus('closed');
+        return;
+      }
+      if (isUnauthorized(reason)) {
+        options.onAuthError?.(4401);
+        onStatus('closed');
+        return;
+      }
+      attempts += 1;
+      onStatus('reconnecting');
+    }
+    if (!closed && (options.reconnect ?? true)) {
+      const delay = Math.min(10000, 2000 * (2 ** Math.min(attempts, 3)));
+      timer = window.setTimeout(() => { void poll(); }, delay);
+    }
+  };
+
+  void poll();
+  return () => {
+    closed = true;
+    if (timer !== null) window.clearTimeout(timer);
+    timer = null;
+    onStatus('closed');
+  };
+}
+
 export function streamRun(
   runId: string,
   after: string | null,
@@ -408,6 +480,9 @@ export function streamRun(
   onStatus: (status: 'connected' | 'reconnecting' | 'closed') => void,
   options: { replay?: number; reconnect?: boolean; maxReconnectDelayMs?: number; heartbeatTimeoutMs?: number; onResync?: () => void; onAuthError?: (code: number) => void; onRunNotFound?: () => void } = {},
 ): () => void {
+  if (interactiveQuery(currentRunDeepLink())) {
+    return streamInteractiveRun(runId, after, onSnapshot, onEvent, onStatus, options);
+  }
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const replay = Math.max(0, Math.min(5000, Math.floor(options.replay ?? 100)));
   const reconnect = options.reconnect ?? true;
