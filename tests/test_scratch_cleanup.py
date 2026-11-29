@@ -699,9 +699,17 @@ class TestSymlinkedPathComponents:
 
 # =========================================================== sweep_orphan_scratch
 class TestOrphanSweep:
-    """Spec: 'and sweeps orphans on start'."""
+    """Spec: 'and sweeps orphans on start' — log-only in this PR.
 
-    def test_sweep_removes_only_terminal_runs_past_grace(self, tmp_path: Path) -> None:
+    The request's hard rule governs: live-mode deletion is limited to the
+    scratch dir recorded for the run that just reached a terminal state.
+    The start-up sweep therefore walks the run records (never the scratch
+    root or /tmp) and *reports* every orphan candidate, but it never
+    removes anything, whatever the flag says.  Removal of an orphan that
+    outlived its terminal observation is a follow-up, not this PR.
+    """
+
+    def test_sweep_is_log_only_even_with_the_flag_on(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
         runs_root = tmp_path / "runs"
         scratch_root = tmp_path / "scratch"
         _, old_dir = _seed_run(
@@ -713,16 +721,62 @@ class TestOrphanSweep:
         _, live_dir = _seed_run(runs_root, "orphan-live", status="running", scratch_root=scratch_root, pid=os.getpid())
         stranger = scratch_root / "not-a-run"
         stranger.mkdir(parents=True)
-        cfg = _live()
-        reports = sweep_orphan_scratch(runs_root=runs_root, scratch_root=scratch_root, config=cfg, now=NOW)
+        cfg = _live()  # flag ON and dry-run OFF: the only configuration that can remove
+        with caplog.at_level(logging.INFO, logger="lh_harness.disk_retention.scratch"):
+            reports = sweep_orphan_scratch(runs_root=runs_root, scratch_root=scratch_root, config=cfg, now=NOW)
         by_id = {r.run_id: r for r in reports}
-        assert by_id["orphan-old"].state == STATE_REMOVED
+        assert by_id["orphan-old"].state == STATE_WOULD_REMOVE
         assert by_id["orphan-fresh"].state == STATE_DEFERRED_GRACE
         assert by_id["orphan-live"].state == STATE_KEPT_LIVE
-        assert old_dir is not None and not old_dir.exists()
+        # Nothing removed: every scratch dir, the live one, and the unrelated entry survive.
+        assert old_dir is not None and old_dir.exists()
+        assert (old_dir / "payload.bin").exists()
         assert fresh_dir is not None and fresh_dir.exists()
         assert live_dir is not None and live_dir.exists()
         assert stranger.exists()
+        lines = [line for line in caplog.messages if "would remove" in line]
+        assert len(lines) == 1
+        assert str(old_dir) in lines[0]
+
+    def test_sweep_never_reaches_the_deletion_call(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Even flag ON / dry-run OFF, the sweep must not reach rmtree."""
+        from lh_harness.disk_retention import scratch as scratch_mod
+
+        runs_root = tmp_path / "runs"
+        scratch_root = tmp_path / "scratch"
+        _seed_run(runs_root, "orphan-nd", status="completed", scratch_root=scratch_root, finished_at=NOW - 10 * HOUR)
+        calls: list[str] = []
+        monkeypatch.setattr(scratch_mod, "_remove_scratch_tree", lambda p: calls.append(str(p)))
+        sweep_orphan_scratch(runs_root=runs_root, scratch_root=scratch_root, config=_live(), now=NOW)
+        assert calls == []
+        assert (scratch_dir_for(scratch_root, "orphan-nd") / "payload.bin").exists()
+
+    def test_real_terminal_gate_sweep_is_log_only(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        """Through the supervisor's one-shot start-up sweep: orphans are logged, only the terminating run is removed."""
+        import time
+
+        from lh_harness.supervisor.service import RunSupervisor
+
+        runs_root = tmp_path / "runs"
+        scratch_root = tmp_path / "scratch"
+        # The supervisor path reads the clock itself (no ``now=``), so the
+        # orphan's finished_at is seeded relative to the real time.
+        _, orphan_dir = _seed_run(
+            runs_root, "gate-orphan", status="completed", scratch_root=scratch_root, finished_at=time.time() - 10 * HOUR
+        )
+        _, done_dir = _seed_run(runs_root, "gate-done", status="running", scratch_root=scratch_root)
+        _, live_dir = _seed_run(runs_root, "gate-live", status="running", scratch_root=scratch_root, pid=os.getpid())
+        _write_json(runs_root / "gate-done" / "lh_harness" / "report.json", _completed_report())
+        supervisor = RunSupervisor(runs_root, workspace_root=None)
+        supervisor.scratch_root = scratch_root
+        supervisor.scratch_config = _live(**{cfg_mod.SETTING_SCRATCH_GRACE_HOURS: "0"})
+        with caplog.at_level(logging.INFO, logger="lh_harness.disk_retention.scratch"):
+            status = supervisor.status("gate-done")
+        assert status["status"] == "completed"
+        assert done_dir is not None and not done_dir.exists()  # the run that just terminated: removed
+        assert orphan_dir is not None and orphan_dir.exists()  # another run's dir: logged, kept
+        assert live_dir is not None and live_dir.exists()
+        assert any(str(orphan_dir) in line and "would remove" in line for line in caplog.messages)
 
     def test_sweep_with_flag_off_removes_nothing(self, tmp_path: Path) -> None:
         runs_root = tmp_path / "runs"
