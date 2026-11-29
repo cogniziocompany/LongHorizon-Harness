@@ -69,6 +69,47 @@ def _system_tmp() -> Path:
     return Path(os.path.realpath(tempfile.gettempdir()))
 
 
+@pytest.fixture
+def work_root_outside_tmp(tmp_path: Path) -> Path:
+    """A scratch space for the work root that is NEVER under the system temp dir.
+
+    ``TestDefaultRoot`` asserts that the default scratch root is under the
+    harness work root and NOT under ``/tmp`` / the system temp dir.  When
+    pytest's basetemp is the system temp dir itself (``/tmp/pytest-of-<user>``)
+    a work root built from ``tmp_path`` IS under ``/tmp``, so the launcher's
+    correct default — ``<work root>/scratch`` — trivially lands under ``/tmp``
+    and the assertion cannot distinguish "defaulted to /tmp" from "defaulted
+    to a work root that happens to live under /tmp".  These two tests need a
+    work root outside the system temp dir; use ``LH_TEST_WORK_ROOT_PARENT`` if
+    given, else ``tmp_path`` when it is already outside it, else the user's
+    cache dir.  Removed on teardown either way.
+    """
+
+    system_tmp = _system_tmp()
+    if system_tmp not in tmp_path.resolve().parents:
+        yield tmp_path
+        return
+    import shutil
+    import tempfile
+    import uuid
+
+    parent = os.environ.get("LH_TEST_WORK_ROOT_PARENT")
+    base = Path(parent) if parent else Path.home() / ".cache" / "lh-harness-tests"
+    base.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="work-root-", dir=str(base)))
+    try:
+        yield work
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        if not parent:
+            # Only the cache fallback is ours to tidy; leave an explicit
+            # LH_TEST_WORK_ROOT_PARENT alone and never fail the test on cleanup.
+            try:
+                base.rmdir()
+            except OSError:
+                pass
+
+
 def _probe_output(runs_root: Path, run_id: str) -> dict[str, str | None]:
     """The env the launched child reported, read back from ``worker.log``."""
 
@@ -279,7 +320,9 @@ class TestCleanupInterplay:
 
 # ============================================================ default root
 class TestDefaultRoot:
-    def test_unset_scratch_root_lands_under_the_work_root_not_tmp(self, tmp_path: Path, probe_child, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_unset_scratch_root_lands_under_the_work_root_not_tmp(
+        self, work_root_outside_tmp: Path, probe_child, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """No ``scratch_root`` and no ``LH_HARNESS_SCRATCH_ROOT``: the dir is under the harness work root.
 
         The harness work root is the directory that holds ``runs`` (the CLI's
@@ -290,6 +333,7 @@ class TestDefaultRoot:
         from lh_harness.supervisor.service import RunSupervisor
 
         monkeypatch.delenv("LH_HARNESS_SCRATCH_ROOT", raising=False)
+        tmp_path = work_root_outside_tmp
         work_root = tmp_path / "lh-harness"
         runs_root = work_root / "runs"
         supervisor = RunSupervisor(runs_root, workspace_root=tmp_path / "ws")
@@ -307,10 +351,11 @@ class TestDefaultRoot:
         assert work_root in scratch_dir.parents, f"default scratch dir {scratch_dir} is not under the work root {work_root}"
         assert _mode(scratch_dir) == 0o700
 
-    def test_tmp_as_scratch_root_is_never_used_as_is(self, tmp_path: Path, probe_child) -> None:
+    def test_tmp_as_scratch_root_is_never_used_as_is(self, work_root_outside_tmp: Path, probe_child) -> None:
         """A ``scratch_root`` of exactly ``/tmp`` must not become the run dir's parent as-is."""
         from lh_harness.supervisor.service import RunSupervisor
 
+        tmp_path = work_root_outside_tmp
         runs_root = tmp_path / "runs"
         supervisor = RunSupervisor(runs_root, workspace_root=tmp_path / "ws")
         supervisor.scratch_root = "/tmp"
