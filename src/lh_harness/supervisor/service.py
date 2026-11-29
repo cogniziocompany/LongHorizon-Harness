@@ -1425,25 +1425,80 @@ class RunSupervisor:
         # parks the workspace also releases the run's own /tmp scratch.
         self._cleanup_terminal_run_scratch(run_id, status)
 
+    def _resolve_scratch_root(self) -> Path:
+        """The root every run's scratch dir is created under (easybutt0n-17).
+
+        Precedence: an explicit ``self.scratch_root`` (constructor / embedder
+        / tests), then ``LH_HARNESS_SCRATCH_ROOT``, then the default — a
+        ``scratch`` directory under the harness work root, which is the
+        directory holding ``runs`` (the CLI's default layout is
+        ``./.lh-harness/runs``).  The default is deliberately NOT the system
+        temp directory: the run-scoped ``<scratch_root>/<run_id>`` tree is
+        what LHH#228 reclaims, and pointing it at ``/tmp`` is how CT110
+        filled it.  A root configured as exactly ``/tmp`` is refused outright
+        (``ValueError``) rather than silently used — the caller fails the
+        launch before anything is created there.
+
+        The returned path is normalised (``~`` expanded, made absolute) but
+        NOT symlink-resolved: the recorded ``scratch_dir`` must read back
+        lexically equal to ``<configured root>/<run_id>`` so #228's
+        lexical-root gate accepts it under either spelling of the root.
+        """
+
+        raw = getattr(self, "scratch_root", None) or os.environ.get("LH_HARNESS_SCRATCH_ROOT")
+        if not raw:
+            raw = self.runs_root.parent / "scratch"
+        root = Path(str(raw)).expanduser()
+        if not root.is_absolute():
+            root = Path.cwd() / root
+        root = Path(os.path.normpath(str(root)))
+        if root == Path("/tmp"):
+            raise ValueError(
+                "scratch_root must not be /tmp itself: the run-scoped scratch tree is "
+                "reclaimed per run (LH#228); configure a dedicated directory instead"
+            )
+        return root
+
+    def _create_run_scratch_dir(self, run_id: str) -> Path:
+        """Create this run's ``<scratch_root>/<run_id>`` with mode ``0700``.
+
+        Owned by the launching user only: the executor/children put their
+        temp files here, and a world- or group-writable scratch dir would let
+        another local user read or plant them.  ``mkdir(mode=...)`` is filtered
+        by the umask, so the mode is set explicitly afterwards.  ``run_id``
+        is already validated (``_run_dir`` rejected separators, ``.``/``..``
+        and control characters) before the launch transaction starts.
+        Re-created if a previous epoch of the same run was reclaimed by #228.
+        """
+
+        self._validate_run_id(run_id)
+        scratch_dir = self._resolve_scratch_root() / run_id
+        scratch_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(scratch_dir, 0o700)
+        return scratch_dir
+
     def _scratch_cleanup_inputs(self) -> tuple[str | Path | None, Any]:
         """Resolve the scratch root and retention config for scratch cleanup.
 
         The config comes from the live settings runtime, read fresh on every
         call (no restart to enable or disable), exactly like the launcher's
-        terminal-workspace sweep.  ``scratch_root`` defaults to the system
-        temp directory — the ``/tmp`` CT110 filled — unless the supervisor
-        was given one (``self.scratch_root``, e.g. ``LH_HARNESS_SCRATCH_ROOT``
-        at construction).  A settings store that cannot be read yields the
-        default config, whose flag is OFF.
+        terminal-workspace sweep.  ``scratch_root`` is whatever
+        ``_resolve_scratch_root`` yields — the same root the launcher creates
+        run dirs under (``self.scratch_root``, e.g. ``LH_HARNESS_SCRATCH_ROOT``
+        at construction, else the default under the harness work root), so the
+        cleanup looks where the launcher actually put the dirs.  A settings
+        store that cannot be read yields the default config, whose flag is OFF.
         """
 
         from ..disk_retention import config_from_runtime
 
-        scratch_root = getattr(self, "scratch_root", None) or os.environ.get("LH_HARNESS_SCRATCH_ROOT")
-        if not scratch_root:
-            import tempfile
-
-            scratch_root = tempfile.gettempdir()
+        try:
+            scratch_root: str | Path | None = self._resolve_scratch_root()
+        except ValueError:
+            # A root of exactly /tmp is never a cleanup root either: refuse
+            # to enumerate/remove under it, same as the launcher refuses to
+            # create there.  Cleanup is disabled, never redirected.
+            scratch_root = None
         cfg = getattr(self, "scratch_config", None)
         if cfg is None:
             try:
@@ -2640,6 +2695,28 @@ class RunSupervisor:
 
         started_at = float(reservation.get("started_at") or time.time())
         epoch = resume_epoch(reservation)
+        # easybutt0n-17: the run's own scratch dir, created and recorded as
+        # part of the launch transaction so it is durable before any worker
+        # exists — the same orphan-window rule the reservation follows.  It is
+        # recorded on the reservation AND the promoted owner (a resume copies
+        # the previous owner's keys, so the stale value is overwritten with
+        # the dir this epoch actually uses), and #228 reclaims it from the
+        # owner record once the run is terminal.  Failure to create it is a
+        # failed launch: never a worker whose temp files land in the shared
+        # system /tmp, and never a recorded dir that does not exist.
+        try:
+            scratch_dir = self._create_run_scratch_dir(run_id)
+        except Exception as exc:
+            bus.write_status({
+                **bus.read_status(),
+                "run_id": run_id,
+                "status": "failed",
+                "alive": False,
+                "finished_at": time.time(),
+                "failure_reason": f"worker could not be launched: no run scratch directory ({exc})",
+            })
+            raise
+        reservation = {**reservation, "scratch_dir": str(scratch_dir)}
         bus.write_owner(reservation)
         creating_status: dict[str, Any] = {
             "run_id": run_id,
@@ -2683,6 +2760,17 @@ class RunSupervisor:
         from ..ask_store import scrub_worker_env
 
         worker_env = scrub_worker_env(dict(os.environ))
+        # easybutt0n-17: point every temp-dir variable the worker and its
+        # children (the agent, its tools, anything that calls tempfile or
+        # honours TMPDIR/TMP/TEMP) at THIS run's scratch dir, so their temp
+        # files land inside ``<scratch_root>/<run_id>`` — where #228 can
+        # reclaim them per run — instead of the shared system /tmp.  All three
+        # names are set because tools disagree on which they read (Python's
+        # tempfile and most POSIX tools: TMPDIR; older/BSD tools: TMP; some
+        # Windows-origin tools: TEMP).  Set on the per-run env dict only; the
+        # supervisor's own environment is left alone.
+        for _var in ("TMPDIR", "TMP", "TEMP"):
+            worker_env[_var] = str(scratch_dir)
         # The worker changes cwd to its requested workspace.  Make the
         # supervisor's own package location absolute and first in PYTHONPATH
         # so a source-checkout launch does not lose a relative ``PYTHONPATH``
