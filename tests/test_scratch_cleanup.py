@@ -45,6 +45,7 @@ from lh_harness.disk_retention.scratch import (
     DEFAULT_SCRATCH_CLEANUP_ENABLED,
     STATE_DEFERRED_GRACE,
     STATE_KEPT_LIVE,
+    STATE_OUTSIDE_ROOT,
     STATE_REMOVED,
     STATE_SKIPPED_SYMLINK,
     STATE_WOULD_REMOVE,
@@ -498,6 +499,202 @@ class TestSymlinks:
         assert report.state == "outside_root"
         assert outside.exists()
         assert (outside / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+
+class TestSymlinkedPathComponents:
+    """(e)/(f) containment is evaluated on *resolved* paths, component by component.
+
+    A recorded path can be lexically inside the scratch root and still lead
+    outside: ``<scratch_root>/link/run`` where ``link -> /elsewhere``.  The
+    leaf ``lstat`` sees a real directory, so a leaf-only check (the first
+    implementation) let ``rmtree`` delete ``/elsewhere/run``.  The cleanup
+    must resolve the root and the candidate, refuse a candidate whose
+    traversal below the root crosses a symlink, and keep the outside target.
+    """
+
+    @staticmethod
+    def _record(
+        runs_root: Path, run_id: str, *, scratch_dir: Path, status: str = "completed", finished_at: float | None = NOW - 10 * HOUR
+    ) -> None:
+        """Write only the run's records, pointing ``scratch_dir`` where the test needs."""
+
+        _write_json(
+            runs_root / run_id / "control" / "status.json",
+            {"run_id": run_id, "status": status, "managed": True, "alive": False, "finished_at": finished_at},
+        )
+        _write_json(
+            runs_root / run_id / "control" / "owner.json",
+            {"run_id": run_id, "state": "running", "workspace": "/nonexistent/x", "pid": 0, "scratch_dir": str(scratch_dir)},
+        )
+
+    def test_e_intermediate_symlink_component_is_skipped_and_outside_survives(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """(e) ``<root>/link -> <outside>``; recorded ``<root>/link/<run>`` is skipped, logged, nothing removed."""
+        runs_root = tmp_path / "runs"
+        scratch_root = tmp_path / "scratch"
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "precious.txt").write_text("keep", encoding="utf-8")
+        scratch_root.mkdir()
+        os.symlink(str(outside), str(scratch_root / "link"))
+        victim = outside / "rune"  # what <root>/link/rune really is
+        victim.mkdir()
+        (victim / "payload.bin").write_bytes(b"x" * 64)
+        recorded = scratch_root / "link" / "rune"
+        self._record(runs_root, "rune", scratch_dir=recorded)
+
+        with caplog.at_level(logging.WARNING, logger="lh_harness.disk_retention.scratch"):
+            report = cleanup_run_scratch("rune", runs_root=runs_root, scratch_root=scratch_root, config=_live(), now=NOW)
+
+        assert report.state == STATE_SKIPPED_SYMLINK
+        assert victim.exists(), "the directory behind the symlinked component was removed"
+        assert (victim / "payload.bin").read_bytes() == b"x" * 64
+        assert (outside / "precious.txt").read_text(encoding="utf-8") == "keep"
+        assert (scratch_root / "link").is_symlink()
+        lines = [line for line in caplog.messages if "symlink" in line.lower()]
+        assert any(str(recorded) in line for line in lines), lines
+
+    def test_e_deeper_intermediate_symlink_component_is_skipped(
+        self, tmp_path: Path
+    ) -> None:
+        """(e) the symlink may sit several components below the root, not only at the top."""
+        runs_root = tmp_path / "runs"
+        scratch_root = tmp_path / "scratch"
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (scratch_root / "a" / "b").mkdir(parents=True)
+        os.symlink(str(outside), str(scratch_root / "a" / "b" / "link"))
+        victim = outside / "rune2"
+        victim.mkdir()
+        (victim / "payload.bin").write_bytes(b"x" * 64)
+        recorded = scratch_root / "a" / "b" / "link" / "rune2"
+        self._record(runs_root, "rune2", scratch_dir=recorded)
+
+        report = cleanup_run_scratch("rune2", runs_root=runs_root, scratch_root=scratch_root, config=_live(), now=NOW)
+
+        assert report.state == STATE_SKIPPED_SYMLINK
+        assert victim.exists()
+        assert (victim / "payload.bin").read_bytes() == b"x" * 64
+        # The real components in front of the link are untouched too.
+        assert (scratch_root / "a" / "b" / "link").is_symlink()
+
+    def test_e_symlinked_component_in_dry_run_logs_skip_not_would_remove(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Dry-run must not report a symlinked-component path as a would-remove candidate."""
+        runs_root = tmp_path / "runs"
+        scratch_root = tmp_path / "scratch"
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        scratch_root.mkdir()
+        os.symlink(str(outside), str(scratch_root / "link"))
+        recorded = scratch_root / "link" / "rune3"
+        self._record(runs_root, "rune3", scratch_dir=recorded)
+
+        with caplog.at_level(logging.INFO, logger="lh_harness.disk_retention.scratch"):
+            report = cleanup_run_scratch("rune3", runs_root=runs_root, scratch_root=scratch_root, config=_enabled(), now=NOW)
+
+        assert report.state == STATE_SKIPPED_SYMLINK
+        assert not any("would remove" in line for line in caplog.messages)
+
+    def test_f_scratch_root_reached_through_a_symlink_uses_the_resolved_root(
+        self, tmp_path: Path
+    ) -> None:
+        """(f) the configured root is ``<tmp>/rootlink -> <tmp>/real``; the outside sibling survives."""
+        runs_root = tmp_path / "runs"
+        real_root = tmp_path / "real-root"
+        real_root.mkdir()
+        root_link = tmp_path / "rootlink"
+        os.symlink(str(real_root), str(root_link))
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "precious.txt").write_text("keep", encoding="utf-8")
+        # The run's real scratch dir, recorded under the symlinked root spelling.
+        _, scratch_dir = _seed_run(runs_root, "runf", status="completed", scratch_root=root_link, finished_at=NOW - 10 * HOUR)
+        assert scratch_dir is not None and scratch_dir.exists()
+        # A decoy that is a sibling of the *real* root, i.e. outside it however the root is spelled.
+        (outside / "runf").mkdir()
+        (outside / "runf" / "keep.txt").write_text("keep", encoding="utf-8")
+        stranger = real_root / "not-a-run"
+        stranger.mkdir()
+        (stranger / "keep.txt").write_text("keep", encoding="utf-8")
+
+        report = cleanup_run_scratch("runf", runs_root=runs_root, scratch_root=root_link, config=_live(), now=NOW)
+
+        assert report.state == STATE_REMOVED
+        assert not (real_root / "runf").exists()
+        assert scratch_dir.is_symlink() is False or not scratch_dir.exists()
+        assert (outside / "runf" / "keep.txt").read_text(encoding="utf-8") == "keep"
+        assert (stranger / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+    def test_f_recorded_under_the_real_root_spelling_is_still_owned_when_root_is_a_symlink(
+        self, tmp_path: Path
+    ) -> None:
+        """(f) the same run recorded via the resolved spelling is still contained in the symlinked root."""
+        runs_root = tmp_path / "runs"
+        real_root = tmp_path / "real-root"
+        real_root.mkdir()
+        root_link = tmp_path / "rootlink"
+        os.symlink(str(real_root), str(root_link))
+        _, scratch_dir = _seed_run(runs_root, "runf2", status="completed", scratch_root=real_root, finished_at=NOW - 10 * HOUR)
+        assert scratch_dir is not None
+
+        report = cleanup_run_scratch("runf2", runs_root=runs_root, scratch_root=root_link, config=_live(), now=NOW)
+
+        assert report.state == STATE_REMOVED
+        assert scratch_dir is not None and not scratch_dir.exists()
+
+    def test_f_a_symlinked_root_component_cannot_smuggle_an_outside_candidate(
+        self, tmp_path: Path
+    ) -> None:
+        """(f) ``<tmp>/base/link -> <outside>`` used as the root, with a recorded path *outside* it, is refused."""
+        runs_root = tmp_path / "runs"
+        real_root = tmp_path / "real-root"
+        real_root.mkdir()
+        (tmp_path / "base").mkdir()
+        os.symlink(str(real_root), str(tmp_path / "base" / "link"))
+        root_via_link = tmp_path / "base" / "link"
+        outside = tmp_path / "outside"
+        victim = outside / "runf3"
+        victim.mkdir(parents=True)
+        (victim / "keep.txt").write_text("keep", encoding="utf-8")
+        # Lexically "sibling of the root's parent", i.e. outside however resolved; must be refused.
+        recorded = tmp_path / "base" / ".." / "outside" / "runf3"
+        self._record(runs_root, "runf3", scratch_dir=recorded)
+
+        report = cleanup_run_scratch("runf3", runs_root=runs_root, scratch_root=root_via_link, config=_live(), now=NOW)
+
+        assert report.state in {STATE_OUTSIDE_ROOT, STATE_SKIPPED_SYMLINK}
+        assert (victim / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+    def test_c_real_terminal_transition_still_removes_only_that_run(
+        self, tmp_path: Path
+    ) -> None:
+        """(c) through the real entry point with a symlinked root: that run goes, the decoy sibling stays."""
+        from lh_harness.supervisor.service import RunSupervisor
+
+        runs_root = tmp_path / "runs"
+        real_root = tmp_path / "real-root"
+        real_root.mkdir()
+        root_link = tmp_path / "rootlink"
+        os.symlink(str(real_root), str(root_link))
+        _, done_dir = _seed_run(runs_root, "runreal2", status="running", scratch_root=root_link)
+        _, live_dir = _seed_run(runs_root, "runreal2live", status="running", scratch_root=root_link, pid=os.getpid())
+        _write_json(runs_root / "runreal2" / "lh_harness" / "report.json", _completed_report())
+        stranger = real_root / "not-a-run"
+        stranger.mkdir()
+        (stranger / "keep.txt").write_text("keep", encoding="utf-8")
+        supervisor = RunSupervisor(runs_root, workspace_root=None)
+        supervisor.scratch_root = root_link
+        supervisor.scratch_config = _live(**{cfg_mod.SETTING_SCRATCH_GRACE_HOURS: "0"})
+
+        status = supervisor.status("runreal2")
+
+        assert status["status"] == "completed"
+        assert done_dir is not None and not done_dir.exists()
+        assert live_dir is not None and live_dir.exists()
+        assert (stranger / "keep.txt").read_text(encoding="utf-8") == "keep"
 
 
 # =========================================================== sweep_orphan_scratch
