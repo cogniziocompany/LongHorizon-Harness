@@ -41,14 +41,17 @@ Entry points:
 
 * :func:`cleanup_run_scratch` — one run, called from the supervisor's
   terminal gate (``_maybe_park_terminal_workspace``) so it fires on the
-  same poll that observes the terminal lifecycle.
+  same poll that observes the terminal lifecycle.  This is the only
+  entry point that can remove.
 * :func:`sweep_orphan_scratch` — the start-up sweep over the run records
   (not the temp directory), for terminal runs whose grace has lapsed
-  without a terminal observation.
+  without a terminal observation.  Log-only: it reports and names each
+  orphan candidate and never removes, whatever the configuration says.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
@@ -374,7 +377,7 @@ def sweep_orphan_scratch(
     config: DiskRetentionConfig | None = None,
     now: float | None = None,
 ) -> list[ScratchCleanupReport]:
-    """Start-up sweep: every run record under ``runs_root`` through the same gate.
+    """Start-up sweep: every run record under ``runs_root`` through the same gate — **log-only**.
 
     The sweep walks the *runs* tree (the harness's own records), never the
     scratch root or the temp directory: an orphan is a terminal run whose
@@ -382,11 +385,20 @@ def sweep_orphan_scratch(
     record.  Live runs are kept by :func:`cleanup_run_scratch` as always.
     With the flag off every run yields a ``disabled`` report — nothing is
     stat-ed or removed, and the caller can prove the sweep was a no-op.
+
+    The sweep never removes, whatever the configuration says: it runs each
+    record through :func:`cleanup_run_scratch` with the dry-run forced on,
+    so an expired orphan is reported ``would_remove`` and named in one
+    ``INFO`` line.  Live-mode deletion in this module is limited to the
+    scratch dir recorded for the run that just reached a terminal state
+    (the terminal gate); removing an orphan that outlived its terminal
+    observation is a follow-up, not this PR.
     """
 
     cfg = config or DEFAULT_CONFIG
     if not scratch_root:
         return []
+    sweep_cfg = dataclasses.replace(cfg, scratch_cleanup_dry_run=True)
     root = Path(runs_root)
     try:
         children = sorted(root.iterdir(), key=lambda p: p.name)
@@ -403,7 +415,7 @@ def sweep_orphan_scratch(
         except ValueError:
             continue
         reports.append(
-            cleanup_run_scratch(run_id, runs_root=root, scratch_root=scratch_root, config=cfg, now=now)
+            cleanup_run_scratch(run_id, runs_root=root, scratch_root=scratch_root, config=sweep_cfg, now=now)
         )
     return reports
 
