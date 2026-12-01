@@ -1024,6 +1024,131 @@ def test_body_child_conditional_and_well_formed():
     assert summary.terminal_digest == _adapt_pinned_to_library(spawned)["digest"]
 
 
+def _question(state: str) -> dict:
+    """A well-formed question object carrying ``state``."""
+    return {
+        "question_id": "q-1",
+        "asker": "executor",
+        "answerer": "manager",
+        "request_scope": "leaf-b",
+        "state": state,
+        "answer": None,
+    }
+
+
+def _child(child_state: str) -> dict:
+    """A well-formed child object carrying ``child_state``."""
+    return {
+        "child_id": "c-1",
+        "child_kind": "subtask",
+        "parent_manifest_digest": "sha256:" + "2" * 64,
+        "child_state": child_state,
+        "child_receipt_ref": "rcpt-c-1",
+    }
+
+
+# The exact sets pinned for the two conditional body objects (pin 3.2 #5
+# L203 and #7 L205).  Each case is ``(value, accepted)``: an accepted value
+# validates against a trusted handoff built from its own positive document;
+# a refused one is raised naming the object and the field.  The existing
+# limbo legs prove the enum rules EXIST; these two tests pin the sets as
+# EXACT -- every member is accepted and an arbitrary outsider is refused
+# (review finding F5 on #234).
+QUESTION_STATES = (
+    ("open", True),
+    ("answered", True),
+    ("withdrawn", True),
+    ("limbo", False),
+    ("", False),
+    ("OPEN", False),
+    ("closed", False),
+)
+CHILD_STATES = (
+    ("running", True),
+    ("completed", True),
+    ("failed", True),
+    ("reaped", True),
+    ("limbo", False),
+    ("", False),
+    ("RUNNING", False),
+    ("pending", False),
+)
+
+
+@pytest.mark.parametrize(
+    ("value", "accepted"),
+    QUESTION_STATES,
+    ids=[
+        f"question-state={value!r}-{'accepted' if accepted else 'refused'}"
+        for value, accepted in QUESTION_STATES
+    ],
+)
+def test_body_question_state_set_is_exact(value, accepted):
+    """3.2 #5 L203: the ``question.state`` set is EXACTLY ``open`` /
+    ``answered`` / ``withdrawn``.
+
+    Every member validates against a trusted handoff built from a FRESH
+    ``_head(question=_question(value))`` -- the case's own positive document,
+    never the mutated one -- and each outsider is refused naming
+    ``question`` and ``state`` against a handoff built from a FRESH
+    well-formed answered question (``_question("answered")``), never the
+    document under test.  Same per-test trusted source as the conditional
+    test above (see RULE_STATUS).
+    """
+    document = _head(question=_question(value))
+    if accepted:
+        handoff = _adapter_handoff(_head(question=_question(value)))
+        summary = validate_chain(
+            _adapt_pinned_to_library(document), [], handoff=handoff
+        )
+        assert summary.terminal_digest == _adapt_pinned_to_library(document)["digest"]
+    else:
+        handoff = _adapter_handoff(_head(question=_question("answered")))
+        with pytest.raises(
+            IncompleteContext, match=r"question state is outside the pinned set"
+        ):
+            validate_checkpoint_manifest(
+                _adapt_pinned_to_library(document), handoff
+            )
+
+
+@pytest.mark.parametrize(
+    ("value", "accepted"),
+    CHILD_STATES,
+    ids=[
+        f"child-state={value!r}-{'accepted' if accepted else 'refused'}"
+        for value, accepted in CHILD_STATES
+    ],
+)
+def test_body_child_state_set_is_exact(value, accepted):
+    """3.2 #7 L205: the ``child_state`` set is EXACTLY ``running`` /
+    ``completed`` / ``failed`` / ``reaped``.
+
+    Every member validates against a trusted handoff built from a FRESH
+    ``_head(child=_child(value))`` -- the case's own positive document,
+    never the mutated one -- and each outsider is refused naming ``child``
+    and ``child_state`` against a handoff built from a FRESH well-formed
+    running child (``_child("running")``), never the document under test.
+    Same per-test trusted source as the conditional test above (see
+    RULE_STATUS).
+    """
+    document = _head(child=_child(value))
+    if accepted:
+        handoff = _adapter_handoff(_head(child=_child(value)))
+        summary = validate_chain(
+            _adapt_pinned_to_library(document), [], handoff=handoff
+        )
+        assert summary.terminal_digest == _adapt_pinned_to_library(document)["digest"]
+    else:
+        handoff = _adapter_handoff(_head(child=_child("running")))
+        with pytest.raises(
+            IncompleteContext, match=r"child child_state is outside the pinned set"
+        ):
+            validate_checkpoint_manifest(
+                _adapt_pinned_to_library(document), handoff
+            )
+
+
 def test_body_field_set_is_fully_digest_covered():
     """3.2 8a L207-208: no body field may be excluded from the content digest.
 
