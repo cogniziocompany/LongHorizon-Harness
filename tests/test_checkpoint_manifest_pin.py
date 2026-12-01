@@ -280,7 +280,7 @@ RULE_STATUS = {
         "CLOSED-BY-87773a3 (was ADAPTER-LIMIT): the boundary recomputes "
         "the digest and never carries the pin digest value, and the "
         "envelope trusted-base refusal now names terminal_content_digest "
-        "alongside base_digest (manifest.py:553-558), so the leg is "
+        "alongside base_digest (manifest.py:610-615), so the leg is "
         "refused with the pin's wording (native self-digest rule "
         "manifest.py:478-480)"
     ),
@@ -361,7 +361,7 @@ RULE_STATUS = {
         "by the native chain validation (manifest.py:478-480); the "
         "garbage-digest leg rides inside state, changes the recomputed "
         "digest, and is refused by the envelope trusted-base comparison "
-        "naming terminal_content_digest (manifest.py:553-558); the "
+        "naming terminal_content_digest (manifest.py:610-615); the "
         "missing leg is dropped by the boundary and covered by the native "
         "self-digest rule (manifest.py:478-480)"
     ),
@@ -401,10 +401,10 @@ RULE_STATUS = {
     "test_pos16_restore_side_validation_covers_content_predecessor_and_terminal": (
         "CLOSED-BY-87773a3 (was ADAPTER-LIMIT): the content-tamper leg is "
         "refused by the envelope trusted-base comparison with the pin's "
-        "terminal_content_digest wording (manifest.py:553-558); the "
+        "terminal_content_digest wording (manifest.py:610-615); the "
         "stored-digest-tamper leg is dropped by the boundary (the digest "
         "is recomputed, native self-digest rule manifest.py:478-480); the "
-        "native terminal rule is manifest.py:632-633"
+        "native terminal rule is manifest.py:768-769"
     ),
     # Batch 6: the section 7 removed-element rules (8).
     "test_neg26_removed_narrative_text_is_refused": (
