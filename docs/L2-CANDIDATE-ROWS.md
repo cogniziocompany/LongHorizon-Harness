@@ -179,9 +179,9 @@ is a change to the test file's adapter, `tests/test_checkpoint_manifest_pin.py:1
 (`_adapt_pinned_to_library` now uses `.get(...)`/`None` instead of indexing;
 `git show 87773a3 -- tests/test_checkpoint_manifest_pin.py` shows
 `pinned["task"]["task_id"]` -> `task_object.get("task_id")` and
-`pinned["policy_revision"]` -> `pinned.get("policy_revision")`, +11/-3 in that
-file); the same commit body says "No assertion, regex, expected message or
-RULE_STATUS row changed".
+`pinned["policy_revision"]` -> `pinned.get("policy_revision")`, +12/-3 in that
+file per `git show --numstat --format= 87773a3`); the same commit body says
+"No assertion, regex, expected message or RULE_STATUS row changed".
 
 PR #207's own PR Gate at `87773a3` is green: run **44460170333**, job
 **135344741093** `build + test (pytest)` pass, job 135344740568 `secret-scan`
@@ -196,7 +196,7 @@ Scope: every test in `tests/test_checkpoint_manifest_pin.py` that carries
 file: decorator lines 554, 660, 716, 758, 791, 849, 888, 1028, 1149, 1205,
 1299, 1317, 1344, 1368, 1392, 1411, 1433, 1460; lines 247 and 253 are comments).
 Strictness source: every one of the 18 marks passes `strict=True` as its own
-first argument (e.g. `:555`, `:661`, `:717`, ...); `pyproject.toml:65-69`
+keyword argument (e.g. `:555`, `:661`, `:717`, ...); `pyproject.toml:65-69`
 (`[tool.pytest.ini_options]`) sets no `xfail_strict`, so a pass would be an
 XPASS failure solely because of the per-mark argument. The 18 XFAIL outcomes
 of the section-1 `-v` run are exactly these 18 names.
@@ -346,7 +346,7 @@ Tension to surface, not resolve:
   the five tests pass at HEAD; `docs/CONFORMANCE.md:149` was not updated by
   that commit (`git show 87773a3 --stat` lists exactly two files,
   `src/lh_harness/checkpoint/manifest.py` +34/-7 and
-  `tests/test_checkpoint_manifest_pin.py` +11/-3 -- the tolerant adapter
+  `tests/test_checkpoint_manifest_pin.py` +12/-3 -- the tolerant adapter
   lift -- and no doc), so at HEAD the gap map and the commit subject disagree.
 * `tests/test_checkpoint_manifest_pin.py:258-441` (`RULE_STATUS`) still
   classifies the five as `ADAPTER-LIMIT: ...` with the #206-era reasons, and
