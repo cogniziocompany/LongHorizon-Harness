@@ -544,8 +544,9 @@ def validate_checkpoint_manifest(
         # L2 (rows 6 and 2): two of the pin 3.2 body objects that need only
         # presence and shape on the manifest side.  Same pattern as
         # ``task`` above: the object rides inside ``state``, so the library
-        # checks it, and every refusal names the field.  The ``question``
-        # and ``child`` rows (5 and 7) are a separate later item.
+        # checks it, and every refusal names the field.  The CONDITIONAL
+        # objects ``question`` and ``child`` (rows 5 and 7) follow the same
+        # pattern after the revision mirror, minus the presence rule.
 
         # Pin 3.2 #6 (L204): ``action`` is a required object carrying
         # ``action_id``, ``kind``, ``arguments_digest``, ``dispatch_state``
@@ -597,6 +598,64 @@ def validate_checkpoint_manifest(
                 "revision.schema_version does not equal the envelope "
                 "schema_version"
             )
+
+        # L2 (rows 5 and 7): the two CONDITIONAL body objects of pin 3.2.
+        # Each is null when absent and otherwise an object carrying the
+        # pinned subfields, so -- unlike ``task``, ``action`` and
+        # ``revision`` -- a MISSING (null) object is well-formed and is not
+        # refused; only a malformed one is.  "Present" here means a non-null
+        # value under the key; a non-Mapping value or a Mapping missing any
+        # pinned subfield is refused, naming the field.  Same shape as the
+        # rules above: the object rides inside ``state``, so presence and
+        # shape are the library's to check (ruling
+        # c1op-171-rows57-option2-20261201T1606Z, 2026-12-01).
+
+        # Pin 3.2 #5 (L203): ``question`` is null or an object carrying
+        # ``question_id``, ``asker``, ``answerer``, ``request_scope``,
+        # ``state`` and ``answer``.
+        question = state.get("question")
+        if question is not None:
+            if not isinstance(question, Mapping):
+                raise IncompleteContext(
+                    "envelope body question object is malformed: "
+                    "not an object"
+                )
+            for field in (
+                "question_id",
+                "asker",
+                "answerer",
+                "request_scope",
+                "state",
+                "answer",
+            ):
+                if field not in question:
+                    raise IncompleteContext(
+                        "envelope body question is missing required field: "
+                        f"{field}"
+                    )
+
+        # Pin 3.2 #7 (L205): ``child`` is null or an object carrying
+        # ``child_id``, ``child_kind``, ``parent_manifest_digest``,
+        # ``child_state`` and ``child_receipt_ref``.
+        child = state.get("child")
+        if child is not None:
+            if not isinstance(child, Mapping):
+                raise IncompleteContext(
+                    "envelope body child object is malformed: "
+                    "not an object"
+                )
+            for field in (
+                "child_id",
+                "child_kind",
+                "parent_manifest_digest",
+                "child_state",
+                "child_receipt_ref",
+            ):
+                if field not in child:
+                    raise IncompleteContext(
+                        "envelope body child is missing required field: "
+                        f"{field}"
+                    )
 
     if computed != expected_base.get("digest"):
         if envelope:
