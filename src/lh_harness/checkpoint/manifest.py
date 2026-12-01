@@ -541,6 +541,63 @@ def validate_checkpoint_manifest(
                     f"{field}"
                 )
 
+        # L2 (rows 6 and 2): two of the pin 3.2 body objects that need only
+        # presence and shape on the manifest side.  Same pattern as
+        # ``task`` above: the object rides inside ``state``, so the library
+        # checks it, and every refusal names the field.  The ``question``
+        # and ``child`` rows (5 and 7) are a separate later item.
+
+        # Pin 3.2 #6 (L204): ``action`` is a required object carrying
+        # ``action_id``, ``kind``, ``arguments_digest``, ``dispatch_state``
+        # and ``receipt_ref`` -- a stable action id.  It is never null: an
+        # action is always recorded.
+        action = state.get("action")
+        if not isinstance(action, Mapping):
+            raise IncompleteContext("envelope body action object is mandatory")
+        for field in (
+            "action_id",
+            "kind",
+            "arguments_digest",
+            "dispatch_state",
+            "receipt_ref",
+        ):
+            if field not in action:
+                raise IncompleteContext(
+                    "envelope body action is missing required field: "
+                    f"{field}"
+                )
+
+        # Pin 3.2 #2 (L200): ``revision`` is a required object mirroring
+        # ``policy_revision`` and ``schema_version`` from the envelope,
+        # plus ``source_revision``.  This is a MIRROR rule, not a presence
+        # rule: a well-formed object whose mirrored values disagree with
+        # the envelope makes the manifest invalid.  The envelope's
+        # ``policy_revision`` is the scope-bound one the binding above
+        # already equated with the trusted handoff (A1: the value is
+        # never taken from the body's own claim), and its
+        # ``schema_version`` is the L1-validated one in ``state``.
+        revision = state.get("revision")
+        if not isinstance(revision, Mapping):
+            raise IncompleteContext("envelope body revision object is mandatory")
+        for field in ("policy_revision", "schema_version", "source_revision"):
+            if field not in revision:
+                raise IncompleteContext(
+                    "envelope body revision is missing required field: "
+                    f"{field}"
+                )
+        if revision["policy_revision"] != handoff.scope["policy_revision"]:
+            raise IncompleteContext(
+                "envelope body revision does not mirror the envelope: "
+                "revision.policy_revision does not equal the scope-bound "
+                "policy_revision"
+            )
+        if revision["schema_version"] != state["schema_version"]:
+            raise IncompleteContext(
+                "envelope body revision does not mirror the envelope: "
+                "revision.schema_version does not equal the envelope "
+                "schema_version"
+            )
+
     if computed != expected_base.get("digest"):
         if envelope:
             # EDGE-17: on the envelope plane this comparison is the carried

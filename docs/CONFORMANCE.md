@@ -134,19 +134,27 @@ The LIBRARY is the decided native shape; the PIN stays the pinned exchange
 contract; the ADAPTER is a permanent named boundary, not scaffolding.
 Four standing guards: (a) digests are recomputed at the boundary on the
 native form, never copied across; (b) scope keys are equality-checked
-against the trusted handoff, never trusted from the document alone; (c) the
-adapter fails on unnamed fields in both directions (closed set, no silent
-drops); (d) this section carries the decision receipt above.
+against the trusted handoff, never trusted from the document alone; (c) the adapter fails on a missing REQUIRED field by deferring: the field crosses as None and the LIBRARY refuses it, naming the field. An unnamed or extension field crosses into state verbatim and is refused by the library's closed-set rule (easybutt0n-171, rows 8/17 - L3, OPEN). The adapter never drops a field. The test boundary maps PIN->LIBRARY only; no LIBRARY->PIN adapter exists in it.
+(d) this section carries the decision receipt above.
 Re-slice B (2026-11-16) moved the 31 pin tests onto the adapter. As a REPORT,
 not a pass: 4 ENFORCED, 22 GAP (strict xfail naming the rule), 5
 ADAPTER-LIMIT (left red with the reason). No manifest.py change is part of
 this decision; library changes for the GAP rows are separate work.
 Leaf L1 (2026-11-17) closes four of those GAP rows: the library boundary
-(manifest.py:497-523) now enforces the envelope mandatory-field rules
+(manifest.py:500-542) now enforces the envelope mandatory-field rules
 `schema_version` (with accepted-version compatibility), `base_digest`
-(binding the trusted base via the recomputed comparison at manifest.py:525),
+(binding the trusted base via the recomputed comparison at manifest.py:601),
 `created_at` and `producer`, so their four pin tests pass; the other 18 GAP
 rows and the 5 ADAPTER-LIMIT rows are unchanged.
+Leaf L2 (2026-12-01) closes rows 6 and 2 of that GAP set in the same block:
+`action` (required object with its five pinned subfields) and the `revision`
+mirror (`revision.policy_revision` must equal the scope-bound
+`policy_revision`, `revision.schema_version` must equal the envelope
+`schema_version`), so `test_body_action_mandatory_with_stable_action_id` and
+`test_edge20_body_revision_mirrors_the_envelope_exactly` pass. Guard (b) is
+NOT exercised by these rows: `_adapter_handoff` derives the trusted scope
+from the adapted document itself, so the scope equality is a tautology on
+this boundary.
 
 Two rows name absences on the pin side, not library defects: the pin has
 no tenant field and no checkpoint identity of its own. The library renders

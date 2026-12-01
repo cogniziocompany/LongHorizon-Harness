@@ -247,10 +247,14 @@ def _head_handoff(head: dict) -> TrustedHandoff:
 #   test still fails; the test carries ``xfail(strict=True)`` with the same
 #   reason and the reason names the manifest.py lines the rule would live
 #   at.
-# * ``ADAPTER-LIMIT: ...`` -- a leg cannot be expressed through the fixed
-#   boundary at all (the adapter lifts or recomputes the pinned field, or
-#   the pin's refusal wording belongs to a plane the boundary cannot
-#   reach).  The test stays red with no xfail.
+# * ``ADAPTER-LIMIT: ...`` -- a leg could not be expressed through the
+#   fixed boundary at all (the adapter lifted or recomputed the pinned
+#   field, or the pin's refusal wording belonged to a plane the boundary
+#   could not reach).  That was the verdict at the #206 head, where the
+#   five such tests stayed red with no xfail.  Commit 87773a3 closed all
+#   five (task rule, terminal wording, tolerant boundary); at this base
+#   they PASS with no xfail mark and no failure, and their rows below read
+#   ``CLOSED-BY-87773a3``.
 #
 # Rows land batch by batch, in file order.
 # --------------------------------------------------------------------------
@@ -258,10 +262,10 @@ def _head_handoff(head: dict) -> TrustedHandoff:
 RULE_STATUS = {
     # Batch 1: the 3.1 envelope rules (7).
     "test_neg39_envelope_policy_revision_mandatory_and_stale_revision_refused": (
-        "ADAPTER-LIMIT: the missing-policy_revision leg cannot cross the "
-        "boundary (the adapter lifts policy_revision into a scope key, "
-        "KeyError before validation); the stale leg is enforced by the "
-        "native scope binding (manifest.py:271-272)"
+        "CLOSED-BY-87773a3 (was ADAPTER-LIMIT): the missing-policy_revision "
+        "leg crosses the boundary as a None scope key (the tolerant adapter "
+        "lift no longer KeyErrors) and the library refuses it; the stale "
+        "leg is enforced by the native scope binding (manifest.py:271-272)"
     ),
     "test_edge20_envelope_schema_version_mandatory_and_version_compatibility_enforced": (
         "GAP: no rule requires state.schema_version or gates its version; "
@@ -273,10 +277,12 @@ RULE_STATUS = {
         "state-field rule would sit at manifest.py:481-484"
     ),
     "test_pos05_envelope_terminal_content_digest_mandatory": (
-        "ADAPTER-LIMIT: the boundary recomputes the digest and never "
-        "carries the pin digest value, so a missing or wrong "
-        "terminal_content_digest cannot reach validation (native "
-        "self-digest rule manifest.py:475-477)"
+        "CLOSED-BY-87773a3 (was ADAPTER-LIMIT): the boundary recomputes "
+        "the digest and never carries the pin digest value, and the "
+        "envelope trusted-base refusal now names terminal_content_digest "
+        "alongside base_digest (manifest.py:553-558), so the leg is "
+        "refused with the pin's wording (native self-digest rule "
+        "manifest.py:478-480)"
     ),
     "test_edge16_envelope_predecessor_digest_null_only_for_the_chain_head": (
         "GAP: no rule reads state.predecessor_digest; the native link rule "
@@ -294,16 +300,20 @@ RULE_STATUS = {
         "would live at require_mandatory (manifest.py:481-484)"
     ),
     "test_body_task_object_mandatory_with_stable_ids": (
-        "ADAPTER-LIMIT: the deleted-task leg cannot cross the boundary "
-        "(the adapter lifts task_id out of it, KeyError); the partial-task "
-        "and foreign-task_id legs ride inside state.task with no rule "
-        "reading them (a state rule would sit at manifest.py:481-484); "
-        "native scope binding manifest.py:268-272 reads only the lifted key"
+        "CLOSED-BY-87773a3 (was ADAPTER-LIMIT): the deleted-task leg "
+        "crosses the boundary with the scope key absent (the tolerant "
+        "adapter lift no longer KeyErrors) and the task rule refuses it; "
+        "the partial-task and foreign-task_id legs are refused by the "
+        "task object rule (manifest.py:534-542) and the native scope "
+        "binding (manifest.py:268-272)"
     ),
     "test_edge20_body_revision_mirrors_the_envelope_exactly": (
-        "GAP: no rule reads state.revision or compares its mirror fields "
-        "to the envelope; would live at require_mandatory + a mirror check "
-        "(manifest.py:481-484)"
+        "ENFORCED: L2 row 2 -- state.revision is a required Mapping carrying "
+        "policy_revision, schema_version and source_revision, and its "
+        "mirror fields must EQUAL the scope-bound policy_revision and the "
+        "envelope schema_version; a well-formed but disagreeing revision "
+        "is refused naming the field (easybutt0n-171: L2 rows 6 and 2 "
+        "(action object, revision mirror))"
     ),
     "test_edge35_body_config_mandatory_named_and_matching_config_in_force": (
         "GAP: no rule requires state.config or checks it against the "
@@ -317,18 +327,21 @@ RULE_STATUS = {
         "live beside require_mandatory (manifest.py:481-484)"
     ),
     "test_body_question_conditional_and_well_formed": (
-        "GAP: no rule reads state.question -- the malformed legs ride as "
-        "state content and the well-formed legs validate; would live at "
-        "require_mandatory + a shape check (manifest.py:481-484)"
+        "GAP: L2 row 5, not shipped -- blocked on the test-side handoff "
+        "(trusted base built from a different document) - decision "
+        "pending, continuity1-op 2026-12-01"
     ),
     "test_body_action_mandatory_with_stable_action_id": (
-        "GAP: no rule requires state.action or its pinned subfields; would "
-        "live at require_mandatory (manifest.py:481-484)"
+        "ENFORCED: L2 row 6 -- state.action is a required Mapping carrying "
+        "action_id, kind, arguments_digest, dispatch_state and "
+        "receipt_ref; the missing and partial legs are refused naming the "
+        "field (easybutt0n-171: L2 rows 6 and 2 (action object, revision "
+        "mirror))"
     ),
     "test_body_child_conditional_and_well_formed": (
-        "GAP: no rule reads state.child -- the malformed leg rides as "
-        "state content and the well-formed legs validate; would live at "
-        "require_mandatory + a shape check (manifest.py:481-484)"
+        "GAP: L2 row 7, not shipped -- blocked on the test-side handoff "
+        "(trusted base built from a different document) - decision "
+        "pending, continuity1-op 2026-12-01"
     ),
     "test_body_field_set_is_fully_digest_covered": (
         "ENFORCED: every body field rides inside state (or the cursor "
@@ -344,14 +357,13 @@ RULE_STATUS = {
         "(manifest.py:481-484)"
     ),
     "test_pos05_digest_covers_full_content_except_the_digest_field_itself": (
-        "ADAPTER-LIMIT: the honest leg is enforced by the native chain "
-        "validation (manifest.py:475-479), but the garbage-digest leg, "
-        "while refused in effect (the garbage value rides inside state "
-        "and changes the recomputed digest), is refused by the "
-        "trusted-base comparison (manifest.py:478-479) with no rule "
-        "naming terminal_content_digest, and the missing leg is dropped "
-        "by the boundary before validation (native self-digest rule "
-        "manifest.py:475-477)"
+        "CLOSED-BY-87773a3 (was ADAPTER-LIMIT): the honest leg is enforced "
+        "by the native chain validation (manifest.py:478-480); the "
+        "garbage-digest leg rides inside state, changes the recomputed "
+        "digest, and is refused by the envelope trusted-base comparison "
+        "naming terminal_content_digest (manifest.py:553-558); the "
+        "missing leg is dropped by the boundary and covered by the native "
+        "self-digest rule (manifest.py:478-480)"
     ),
     "test_pos05_digest_deterministic_under_reordering_and_reformatting": (
         "ENFORCED: both pin renderings adapt to the same library document "
@@ -387,12 +399,12 @@ RULE_STATUS = {
         "base checkpoint; a state rule would sit at manifest.py:481-484"
     ),
     "test_pos16_restore_side_validation_covers_content_predecessor_and_terminal": (
-        "ADAPTER-LIMIT: the content-tamper leg is refused in effect (the "
-        "mutated state changes the recomputed digest, manifest.py:475-479) "
-        "but by the trusted-base comparison with no predecessor/terminal "
-        "wording; the stored-digest-tamper leg is dropped by the boundary "
-        "(the digest is recomputed); the native terminal rule is "
-        "manifest.py:632-633"
+        "CLOSED-BY-87773a3 (was ADAPTER-LIMIT): the content-tamper leg is "
+        "refused by the envelope trusted-base comparison with the pin's "
+        "terminal_content_digest wording (manifest.py:553-558); the "
+        "stored-digest-tamper leg is dropped by the boundary (the digest "
+        "is recomputed, native self-digest rule manifest.py:478-480); the "
+        "native terminal rule is manifest.py:632-633"
     ),
     # Batch 6: the section 7 removed-element rules (8).
     "test_neg26_removed_narrative_text_is_refused": (
@@ -657,11 +669,6 @@ def test_body_task_object_mandatory_with_stable_ids():
         validate_checkpoint_manifest(_adapt_pinned_to_library(foreign), handoff)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="GAP: no rule reads state.revision or checks its mirror fields "
-    "(would live at require_mandatory + mirror check, manifest.py:481-484)",
-)
 def test_edge20_body_revision_mirrors_the_envelope_exactly():
     """3.2 #2 L200: revision is required and mirrors policy_revision and
     schema_version from the envelope, plus source_revision.
@@ -846,11 +853,6 @@ def test_body_question_conditional_and_well_formed():
     assert summary.terminal_digest == _adapt_pinned_to_library(answered)["digest"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="GAP: no rule requires state.action or its pinned subfields "
-    "(would live at require_mandatory, manifest.py:481-484)",
-)
 def test_body_action_mandatory_with_stable_action_id():
     """3.2 #6 L204: action is required with action_id, kind,
     arguments_digest, dispatch_state and receipt_ref.
@@ -1533,6 +1535,8 @@ def _adapt_pinned_to_library(pinned: dict) -> dict:
       ``base_digest``, ``predecessor_digest``, ``created_at``, ``producer``
       and body ``task``, ``revision``, ``config``, ``question``, ``action``,
       ``child`` -- is carried over verbatim inside ``state``.
+      a key outside this list also crosses into state verbatim; the library
+      closed-set rule (L3, rows 8/17) is what refuses it.
     * the digest is recomputed the library's way: field name ``digest``
       (the pin calls it ``terminal_content_digest``) and value from
       ``with_digest()`` -- sha256 over canonical-json/v1 of the document
