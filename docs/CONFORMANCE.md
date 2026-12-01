@@ -83,9 +83,9 @@ plus the removal-is-validation rule). Summary: 8 conforms, 7 differs,
 | Pin rule (ptr) | Where (file:line) | Verdict | Note |
 |---|---|---|---|
 | Every manifest carries `predecessor_digest`: the terminal content digest of the manifest it follows, or null for the chain head (L245-246) | manifest.py:170 and 518-519 (deltas); chain head is `CheckpointManifest` at manifest.py:117-122 | differs | The rule holds for deltas; the head is modelled as a different manifest type with the field absent rather than an envelope field that is null. |
-| The chain is a hash-linked sequence: each manifest's `predecessor_digest` names the previous manifest's terminal content digest, and each manifest's `base_digest` names the trusted base it continues from (L247-249) | manifest.py:514-519 (contiguity, predecessor identity, predecessor digest), manifest.py:579-581 and 597-603 (each link validated against the previous link's recomputed digest), manifest.py:469-479 (the base continues from the trusted base) | conforms | Under the library's names: `predecessor_digest`, and the trusted base carried as `TrustedHandoff.expected_base` (manifest.py:232) rather than an envelope `base_digest`. |
+| The chain is a hash-linked sequence: each manifest's `predecessor_digest` names the previous manifest's terminal content digest, and each manifest's `base_digest` names the trusted base it continues from (L247-249) | manifest.py:514-519 (contiguity, predecessor identity, predecessor digest), manifest.py:580-582 and 598-600 and 659-662 (each link validated against the previous link's recomputed digest), manifest.py:469-479 (the base continues from the trusted base) | conforms | Under the library's names: `predecessor_digest`, and the trusted base carried as `TrustedHandoff.expected_base` (manifest.py:232) rather than an envelope `base_digest`. |
 | A predecessor link resolving to a manifest whose stored terminal content digest does not equal the linking value is a broken link and makes the whole chain segment from that point untrusted (L250-253) | manifest.py:518-519 (the link value must equal the predecessor's recomputed content digest, not a stored claim), manifest.py:521-523 (a stored digest disagreeing with recomputed content is refused) | conforms | -- |
-| Restore must perform content/predecessor/terminal digest validation (T4.3 wording carried into the pin, L254-256) | manifest.py:521-523 (content/self digest), manifest.py:518-519 (predecessor), manifest.py:632-633 (terminal triple vs the trusted receipt) | conforms | The validation half only: restoration is T4.3 and is deliberately absent from this library (see `__init__.py:12-17`); no restore exists or is claimed here. |
+| Restore must perform content/predecessor/terminal digest validation (T4.3 wording carried into the pin, L254-256) | manifest.py:521-523 (content/self digest), manifest.py:518-519 (predecessor), manifest.py:827-828 (terminal triple vs the trusted receipt) | conforms | The validation half only: restoration is T4.3 and is deliberately absent from this library (see `__init__.py:12-17`); no restore exists or is claimed here. |
 
 ## 7. Explicit removals (pin lines 286-304) -- 8 rules
 
@@ -143,7 +143,7 @@ this decision; library changes for the GAP rows are separate work.
 Leaf L1 (2026-11-17) closes four of those GAP rows: the library boundary
 (manifest.py:500-542) now enforces the envelope mandatory-field rules
 `schema_version` (with accepted-version compatibility), `base_digest`
-(binding the trusted base via the recomputed comparison at manifest.py:601),
+(binding the trusted base via the recomputed comparison at manifest.py:660),
 `created_at` and `producer`, so their four pin tests pass; the other 18 GAP
 rows and the 5 ADAPTER-LIMIT rows are unchanged.
 Leaf L2 (2026-12-01) closes rows 6 and 2 of that GAP set in the same block:
@@ -152,9 +152,27 @@ mirror (`revision.policy_revision` must equal the scope-bound
 `policy_revision`, `revision.schema_version` must equal the envelope
 `schema_version`), so `test_body_action_mandatory_with_stable_action_id` and
 `test_edge20_body_revision_mirrors_the_envelope_exactly` pass. Guard (b) is
-NOT exercised by these rows: `_adapter_handoff` derives the trusted scope
-from the adapted document itself, so the scope equality is a tautology on
-this boundary.
+NOT exercised by these two rows: for them `_adapter_handoff` derived the
+trusted scope from the adapted document itself, so the scope equality was a
+tautology on this boundary. L2 rows 5 and 7 (`question` and `child`: null or
+an object carrying the pinned subfields, a malformed one refused naming the
+field) are added in the same block under ruling
+c1op-171-rows57-gate-ii-a-20261201T1710Z (2026-12-01; it supersedes
+c1op-171-rows57-option2-20261201T1606Z on the fixture design only), so
+`test_body_question_conditional_and_well_formed` and
+`test_body_child_conditional_and_well_formed` pass. Under that ruling
+(Option ii-a, per-test trusted source) guard (b) IS exercised by rows 5 and
+7 on this boundary: `_adapter_handoff` takes the positive leg's own
+well-formed document -- a fresh `_head(...)`/`_delta(...)`/`_pinned_content()`
+call and never the document under test --
+so the scope equality and the trusted-base digest are checked against a
+base the refused document did not derive, and the tautology no longer
+holds. It is still not a runtime trust boundary: the trusted side in a test
+is built by the test, and this text keeps saying so. The `question` rule
+ships presence + shape only; the state-outside-the-pinned-set leg is split
+out as `test_body_question_state_outside_pinned_set_is_refused` and stays a
+GAP (strict xfail) because the allowed set for `question.state` is in the
+pin text, not in this repo.
 
 Two rows name absences on the pin side, not library defects: the pin has
 no tenant field and no checkpoint identity of its own. The library renders

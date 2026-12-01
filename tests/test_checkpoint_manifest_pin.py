@@ -237,9 +237,12 @@ def _head_handoff(head: dict) -> TrustedHandoff:
 # still applies the same mutation it always did; the mutated document is
 # mapped through ``_adapt_pinned_to_library`` and validated exactly as the
 # positive control validates (``validate_checkpoint_manifest(adapted,
-# _adapter_handoff(adapted))``; ``validate_chain(adapted, [], ...)`` where
-# the pin asserted on the returned summary).  So a red adapted test means
-# the library itself does not enforce the pinned rule, never the shape.
+# _adapter_handoff(well_formed))``; ``validate_chain(adapted, [], ...)``
+# where the pin asserted on the returned summary).  ``well_formed`` is a
+# FRESH builder call for that test's positive leg -- never the document
+# under test (ruling c1op-171-rows57-gate-ii-a-20261201T1710Z).  So a red
+# adapted test means the library itself does not enforce the pinned rule,
+# never the shape.
 #
 # * ``ENFORCED`` -- the adapted test passes.
 # * ``GAP: ...`` -- the field crosses the boundary (it rides in ``state``
@@ -280,7 +283,7 @@ RULE_STATUS = {
         "CLOSED-BY-87773a3 (was ADAPTER-LIMIT): the boundary recomputes "
         "the digest and never carries the pin digest value, and the "
         "envelope trusted-base refusal now names terminal_content_digest "
-        "alongside base_digest (manifest.py:610-615), so the leg is "
+        "alongside base_digest (manifest.py:669-674), so the leg is "
         "refused with the pin's wording (native self-digest rule "
         "manifest.py:478-480)"
     ),
@@ -327,9 +330,25 @@ RULE_STATUS = {
         "live beside require_mandatory (manifest.py:481-484)"
     ),
     "test_body_question_conditional_and_well_formed": (
-        "GAP: L2 row 5, not shipped -- blocked on the test-side handoff "
-        "(trusted base built from a different document) - decision "
-        "pending, continuity1-op 2026-12-01"
+        "ENFORCED: L2 row 5 -- state.question is conditional: null is "
+        "well-formed, and a non-null value must be a Mapping carrying "
+        "question_id, asker, answerer, request_scope, state and answer; "
+        "a malformed one is refused naming the field, against a trusted "
+        "handoff built from a fresh _head(question=<the well-formed "
+        "answered question>) -- the positive leg's own document, never the "
+        "document under test (easybutt0n-171: L2 rows 5 and 7 (question, "
+        "child) with a per-test trusted source)"
+    ),
+    "test_body_question_state_outside_pinned_set_is_refused": (
+        "GAP: the allowed set for question.state is in the pin text "
+        "(w3-schema-version-compatibility-pin.md L203, "
+        "claude-code-teams@cognizio-overseer), not in this repo; the set "
+        "must be quoted into the library from the pin before this row can "
+        "be enforced.  The question rule ships presence + shape only "
+        "(manifest.py:613-635); the limbo leg rides inside state and is "
+        "refused only by the trusted-base comparison (manifest.py:669-674), "
+        "which never names question (easybutt0n-171: L2 rows 5 and 7 "
+        "(question, child) with a per-test trusted source)"
     ),
     "test_body_action_mandatory_with_stable_action_id": (
         "ENFORCED: L2 row 6 -- state.action is a required Mapping carrying "
@@ -339,9 +358,14 @@ RULE_STATUS = {
         "mirror))"
     ),
     "test_body_child_conditional_and_well_formed": (
-        "GAP: L2 row 7, not shipped -- blocked on the test-side handoff "
-        "(trusted base built from a different document) - decision "
-        "pending, continuity1-op 2026-12-01"
+        "ENFORCED: L2 row 7 -- state.child is conditional: null is "
+        "well-formed, and a non-null value must be a Mapping carrying "
+        "child_id, child_kind, parent_manifest_digest, child_state and "
+        "child_receipt_ref; a malformed one is refused naming the field, "
+        "against a trusted handoff built from a fresh _head(child=<the "
+        "well-formed spawned child>) -- the positive leg's own document, "
+        "never the document under test (easybutt0n-171: L2 rows 5 and 7 "
+        "(question, child) with a per-test trusted source)"
     ),
     "test_body_field_set_is_fully_digest_covered": (
         "ENFORCED: every body field rides inside state (or the cursor "
@@ -361,7 +385,7 @@ RULE_STATUS = {
         "by the native chain validation (manifest.py:478-480); the "
         "garbage-digest leg rides inside state, changes the recomputed "
         "digest, and is refused by the envelope trusted-base comparison "
-        "naming terminal_content_digest (manifest.py:610-615); the "
+        "naming terminal_content_digest (manifest.py:669-674); the "
         "missing leg is dropped by the boundary and covered by the native "
         "self-digest rule (manifest.py:478-480)"
     ),
@@ -401,10 +425,10 @@ RULE_STATUS = {
     "test_pos16_restore_side_validation_covers_content_predecessor_and_terminal": (
         "CLOSED-BY-87773a3 (was ADAPTER-LIMIT): the content-tamper leg is "
         "refused by the envelope trusted-base comparison with the pin's "
-        "terminal_content_digest wording (manifest.py:610-615); the "
+        "terminal_content_digest wording (manifest.py:669-674); the "
         "stored-digest-tamper leg is dropped by the boundary (the digest "
         "is recomputed, native self-digest rule manifest.py:478-480); the "
-        "native terminal rule is manifest.py:768-769"
+        "native terminal rule is manifest.py:827-828"
     ),
     # Batch 6: the section 7 removed-element rules (8).
     "test_neg26_removed_narrative_text_is_refused": (
@@ -468,7 +492,7 @@ def test_neg39_envelope_policy_revision_mandatory_and_stale_revision_refused():
     boundary at all (ADAPTER-LIMIT; see RULE_STATUS).
     """
     head = _head()
-    handoff = _adapter_handoff(_adapt_pinned_to_library(head))
+    handoff = _adapter_handoff(_head())
 
     missing = _pinned_content()
     del missing["policy_revision"]
@@ -497,7 +521,7 @@ def test_edge20_envelope_schema_version_mandatory_and_version_compatibility_enfo
     RULE_STATUS).
     """
     head = _head()
-    handoff = _adapter_handoff(_adapt_pinned_to_library(head))
+    handoff = _adapter_handoff(_head())
 
     missing = _pinned_content()
     del missing["schema_version"]
@@ -523,7 +547,7 @@ def test_edge17_envelope_base_digest_mandatory_and_binds_the_trusted_base():
     head = _head()
     assert head["base_digest"] == TRUSTED_BASE_DIGEST
     adapted_head = _adapt_pinned_to_library(head)
-    handoff = _adapter_handoff(adapted_head)
+    handoff = _adapter_handoff(_head())
     summary = validate_chain(adapted_head, [], handoff=handoff)
     assert isinstance(summary, ChainSummary)
     assert summary.terminal_digest == adapted_head["digest"]
@@ -549,7 +573,7 @@ def test_pos05_envelope_terminal_content_digest_mandatory():
     validation (ADAPTER-LIMIT; see RULE_STATUS).
     """
     head = _head()
-    handoff = _adapter_handoff(_adapt_pinned_to_library(head))
+    handoff = _adapter_handoff(_head())
 
     missing = _pinned_content()
     missing["terminal_content_digest"] = _pinned_digest(missing)
@@ -578,7 +602,7 @@ def test_edge16_envelope_predecessor_digest_null_only_for_the_chain_head():
     with no rule reading it (GAP; see RULE_STATUS).
     """
     head = _head()
-    handoff = _adapter_handoff(_adapt_pinned_to_library(head))
+    handoff = _adapter_handoff(_head())
 
     missing = _pinned_content()
     del missing["predecessor_digest"]
@@ -604,7 +628,7 @@ def test_edge18_envelope_created_at_mandatory():
     the library has no presence rule (GAP; see RULE_STATUS).
     """
     head = _head()
-    handoff = _adapter_handoff(_adapt_pinned_to_library(head))
+    handoff = _adapter_handoff(_head())
 
     missing = _pinned_content()
     del missing["created_at"]
@@ -624,7 +648,7 @@ def test_edge18_envelope_producer_mandatory():
     presence rule (GAP; see RULE_STATUS).
     """
     head = _head()
-    handoff = _adapter_handoff(_adapt_pinned_to_library(head))
+    handoff = _adapter_handoff(_head())
 
     missing = _pinned_content()
     del missing["producer"]
@@ -647,7 +671,7 @@ def test_body_task_object_mandatory_with_stable_ids():
     (ADAPTER-LIMIT; see RULE_STATUS).
     """
     head = _head()
-    handoff = _adapter_handoff(_adapt_pinned_to_library(head))
+    handoff = _adapter_handoff(_head())
 
     missing = _pinned_content()
     del missing["task"]
@@ -678,7 +702,7 @@ def test_edge20_body_revision_mirrors_the_envelope_exactly():
     see RULE_STATUS).
     """
     head = _head()
-    handoff = _adapter_handoff(_adapt_pinned_to_library(head))
+    handoff = _adapter_handoff(_head())
 
     missing = _pinned_content()
     del missing["revision"]
@@ -737,7 +761,7 @@ def test_edge35_body_config_mandatory_named_and_matching_config_in_force():
     force to check against (GAP; see RULE_STATUS).
     """
     head = _head()
-    handoff = _adapter_handoff(_adapt_pinned_to_library(head))
+    handoff = _adapter_handoff(_head())
 
     missing = _pinned_content()
     del missing["config"]
@@ -776,7 +800,7 @@ def test_neg39_body_cursor_requires_epoch_and_stale_epoch_is_refused():
     rule reads it (GAP; see RULE_STATUS).
     """
     head = _head()
-    handoff = _adapter_handoff(_adapt_pinned_to_library(head))
+    handoff = _adapter_handoff(_head())
 
     missing = _pinned_content()
     del missing["cursor"]
@@ -795,22 +819,33 @@ def test_neg39_body_cursor_requires_epoch_and_stale_epoch_is_refused():
         validate_checkpoint_manifest(_adapt_pinned_to_library(stale_epoch), handoff)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="GAP: no rule reads state.question (would live at "
-    "require_mandatory + shape check, manifest.py:481-484)",
-)
 def test_body_question_conditional_and_well_formed():
     """3.2 #5 L203: question is null or an object with the pinned fields.
 
-    Present exactly when a question awaits an answer; malformed question
-    objects (missing question_id, or a state outside the pinned set) are
-    refused.  ``None`` is valid when there is no open question.  Adapted:
-    question rides inside ``state`` with no rule reading it (GAP; see
-    RULE_STATUS).
+    Present exactly when a question awaits an answer; a malformed question
+    object (missing question_id) is refused.  ``None`` is valid when there
+    is no open question.  Adapted: question rides inside ``state``; the
+    question rule refuses a malformed object naming the field, against a
+    trusted handoff built from a fresh well-formed answered question --
+    the positive leg's own document, never the document under test
+    (ENFORCED; see RULE_STATUS).  The state-outside-the-pinned-set leg is
+    split out into
+    ``test_body_question_state_outside_pinned_set_is_refused`` (GAP: the
+    allowed set lives in the pin text, not in this repo).
     """
     head = _head()
-    handoff = _adapter_handoff(_adapt_pinned_to_library(head))
+    handoff = _adapter_handoff(
+        _head(
+            question={
+                "question_id": "q-1",
+                "asker": "executor",
+                "answerer": "manager",
+                "request_scope": "leaf-b",
+                "state": "answered",
+                "answer": "proceed",
+            }
+        )
+    )
 
     partial = _head(
         question={
@@ -823,19 +858,6 @@ def test_body_question_conditional_and_well_formed():
     )
     with pytest.raises(IncompleteContext, match="question"):
         validate_checkpoint_manifest(_adapt_pinned_to_library(partial), handoff)
-
-    bad_state = _head(
-        question={
-            "question_id": "q-1",
-            "asker": "executor",
-            "answerer": "manager",
-            "request_scope": "leaf-b",
-            "state": "limbo",
-            "answer": None,
-        }
-    )
-    with pytest.raises(IncompleteContext, match="question"):
-        validate_checkpoint_manifest(_adapt_pinned_to_library(bad_state), handoff)
 
     answered = _head(
         question={
@@ -853,6 +875,54 @@ def test_body_question_conditional_and_well_formed():
     assert summary.terminal_digest == _adapt_pinned_to_library(answered)["digest"]
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="GAP: the allowed set for question.state is in the pin text "
+    "(w3-schema-version-compatibility-pin.md L203, "
+    "claude-code-teams@cognizio-overseer), not in this repo; the set must "
+    "be quoted into the library from the pin before this row can be "
+    "enforced.",
+)
+def test_body_question_state_outside_pinned_set_is_refused():
+    """3.2 #5 L203: a question whose ``state`` is outside the pinned set is
+    refused.
+
+    Split out of ``test_body_question_conditional_and_well_formed`` by
+    ruling c1op-171-rows57-gate-ii-a-20261201T1710Z (E): the question rule
+    ships presence + shape only, and the allowed set for ``question.state``
+    is in the pin text, not in this repo, so this leg cannot be enforced
+    yet.  The leg is byte-identical to the one it leaves behind; it rides
+    inside ``state`` and today is refused only by the trusted-base
+    comparison, which never names ``question`` (GAP; see RULE_STATUS).
+    """
+    head = _head()
+    handoff = _adapter_handoff(
+        _head(
+            question={
+                "question_id": "q-1",
+                "asker": "executor",
+                "answerer": "manager",
+                "request_scope": "leaf-b",
+                "state": "answered",
+                "answer": "proceed",
+            }
+        )
+    )
+
+    bad_state = _head(
+        question={
+            "question_id": "q-1",
+            "asker": "executor",
+            "answerer": "manager",
+            "request_scope": "leaf-b",
+            "state": "limbo",
+            "answer": None,
+        }
+    )
+    with pytest.raises(IncompleteContext, match="question"):
+        validate_checkpoint_manifest(_adapt_pinned_to_library(bad_state), handoff)
+
+
 def test_body_action_mandatory_with_stable_action_id():
     """3.2 #6 L204: action is required with action_id, kind,
     arguments_digest, dispatch_state and receipt_ref.
@@ -861,7 +931,7 @@ def test_body_action_mandatory_with_stable_action_id():
     see RULE_STATUS).
     """
     head = _head()
-    handoff = _adapter_handoff(_adapt_pinned_to_library(head))
+    handoff = _adapter_handoff(_head())
 
     missing = _pinned_content()
     del missing["action"]
@@ -869,7 +939,7 @@ def test_body_action_mandatory_with_stable_action_id():
     with pytest.raises(IncompleteContext, match="action"):
         adapted_missing = _adapt_pinned_to_library(missing)
         validate_checkpoint_manifest(
-            adapted_missing, _adapter_handoff(adapted_missing)
+            adapted_missing, _adapter_handoff(_head())
         )
 
     partial = _head(
@@ -883,24 +953,31 @@ def test_body_action_mandatory_with_stable_action_id():
     with pytest.raises(IncompleteContext, match="action"):
         adapted_partial = _adapt_pinned_to_library(partial)
         validate_checkpoint_manifest(
-            adapted_partial, _adapter_handoff(adapted_partial)
+            adapted_partial, _adapter_handoff(_head())
         )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="GAP: no rule reads state.child (would live at require_mandatory "
-    "+ shape check, manifest.py:481-484)",
-)
 def test_body_child_conditional_and_well_formed():
     """3.2 #7 L205: child is null or an object with the pinned fields.
 
     ``None`` is valid when no child was spawned; a malformed child object
-    is refused.  Adapted: child rides inside ``state`` with no rule reading
-    it (GAP; see RULE_STATUS).
+    is refused.  Adapted: child rides inside ``state``; the child rule
+    refuses a malformed object naming the field, against a trusted handoff
+    built from a fresh well-formed spawned child -- the positive leg's own
+    document, never the document under test (ENFORCED; see RULE_STATUS).
     """
     head = _head()
-    handoff = _adapter_handoff(_adapt_pinned_to_library(head))
+    handoff = _adapter_handoff(
+        _head(
+            child={
+                "child_id": "c-1",
+                "child_kind": "subtask",
+                "parent_manifest_digest": "sha256:" + "2" * 64,
+                "child_state": "running",
+                "child_receipt_ref": "rcpt-c-1",
+            }
+        )
+    )
 
     partial = _head(
         child={
@@ -941,7 +1018,7 @@ def test_body_field_set_is_fully_digest_covered():
     """
     head = _head()
     adapted_head = _adapt_pinned_to_library(head)
-    handoff = _adapter_handoff(adapted_head)
+    handoff = _adapter_handoff(_head())
 
     mutations = [
         (
@@ -1021,7 +1098,7 @@ def test_body_field_set_is_fully_digest_covered():
         # trusting the *original* head's digest with the mutated config
         # (a config the library would have to reject as not in force).
         mutated_handoff = (
-            _adapter_handoff(adapted_head) if in_force is not None else handoff
+            _adapter_handoff(_head()) if in_force is not None else handoff
         )
         with pytest.raises(IncompleteContext, match="checkpoint content"):
             validate_checkpoint_manifest(adapted_mutated, mutated_handoff)
@@ -1048,7 +1125,7 @@ def test_neg26_body_field_set_is_closed_unlisted_field_refused():
     adapted_extra = _adapt_pinned_to_library(extra)
     with pytest.raises(IncompleteContext, match="unlisted"):
         validate_checkpoint_manifest(
-            adapted_extra, _adapter_handoff(adapted_extra)
+            adapted_extra, _adapter_handoff(_head())
         )
 
 
@@ -1072,7 +1149,7 @@ def test_pos05_digest_covers_full_content_except_the_digest_field_itself():
     """
     head = _head()
     adapted = _adapt_pinned_to_library(head)
-    handoff = _adapter_handoff(adapted)
+    handoff = _adapter_handoff(_head())
     summary = validate_chain(adapted, [], handoff=handoff)
     assert summary.terminal_digest == adapted["digest"]
 
@@ -1103,7 +1180,7 @@ def test_pos05_digest_deterministic_under_reordering_and_reformatting():
     for equivalent in (reversed_content, reformatted):
         assert equivalent["terminal_content_digest"] == ordered["terminal_content_digest"]
         adapted = _adapt_pinned_to_library(equivalent)
-        summary = validate_chain(adapted, [], handoff=_adapter_handoff(adapted))
+        summary = validate_chain(adapted, [], handoff=_adapter_handoff(_head()))
         assert summary.terminal_digest == _adapt_pinned_to_library(ordered)["digest"]
 
 
@@ -1121,7 +1198,7 @@ def test_neg38_any_body_field_change_changes_the_digest_and_only_content_changes
     """
     head = _head()
     adapted_head = _adapt_pinned_to_library(head)
-    handoff = _adapter_handoff(adapted_head)
+    handoff = _adapter_handoff(_head())
 
     changed = _head(
         action={
@@ -1169,7 +1246,7 @@ def test_edge16_predecessor_digest_carried_by_every_manifest_and_null_at_head():
     assert d1["predecessor_digest"] == head["terminal_content_digest"]
     adapted_d2 = _adapt_pinned_to_library(d2)
     summary = validate_chain(
-        adapted_d2, [], handoff=_adapter_handoff(adapted_d2)
+        adapted_d2, [], handoff=_adapter_handoff(_delta(d1["terminal_content_digest"], 2))
     )
     assert summary.terminal_digest == adapted_d2["digest"]
 
@@ -1177,7 +1254,7 @@ def test_edge16_predecessor_digest_carried_by_every_manifest_and_null_at_head():
     adapted_null = _adapt_pinned_to_library(null_delta)
     with pytest.raises(IncompleteContext, match="predecessor_digest"):
         validate_checkpoint_manifest(
-            adapted_null, _adapter_handoff(adapted_null)
+            adapted_null, _adapter_handoff(_delta(head["terminal_content_digest"], 1))
         )
 
 
@@ -1198,7 +1275,7 @@ def test_pos16_chain_is_hash_linked_by_predecessor_terminal_digests():
     assert d2["predecessor_digest"] == d1["terminal_content_digest"]
     adapted_d2 = _adapt_pinned_to_library(d2)
     summary = validate_chain(
-        adapted_d2, [], handoff=_adapter_handoff(adapted_d2)
+        adapted_d2, [], handoff=_adapter_handoff(_delta(d1["terminal_content_digest"], 2))
     )
     assert isinstance(summary, ChainSummary)
     assert summary.terminal_digest == adapted_d2["digest"]
@@ -1225,7 +1302,7 @@ def test_neg25_broken_predecessor_link_is_refused():
     adapted_d1 = _adapt_pinned_to_library(d1)
     with pytest.raises(IncompleteContext, match="predecessor"):
         validate_checkpoint_manifest(
-            adapted_d1, _adapter_handoff(adapted_d1)
+            adapted_d1, _adapter_handoff(_delta(head["terminal_content_digest"], 1))
         )
 
     honest = _delta(head["terminal_content_digest"], 1)
@@ -1246,7 +1323,7 @@ def test_neg25_broken_predecessor_link_is_refused():
     adapted_chain = [_adapt_pinned_to_library(tampered), _adapt_pinned_to_library(d2)]
     with pytest.raises(IncompleteContext, match="predecessor"):
         validate_chain(
-            adapted_chain[0], adapted_chain[1:], handoff=_adapter_handoff(adapted_chain[0])
+            adapted_chain[0], adapted_chain[1:], handoff=_adapter_handoff(honest)
         )
 
 
@@ -1265,7 +1342,7 @@ def test_pos16_restore_side_validation_covers_content_predecessor_and_terminal()
     head = _head()
     d1 = _delta(head["terminal_content_digest"], 1)
     adapted_d1 = _adapt_pinned_to_library(d1)
-    handoff = _adapter_handoff(adapted_d1)
+    handoff = _adapter_handoff(_delta(head["terminal_content_digest"], 1))
     summary = validate_chain(adapted_d1, [], handoff=handoff)
     assert summary.terminal_digest == adapted_d1["digest"]
 
@@ -1313,7 +1390,7 @@ def test_neg26_removed_narrative_text_is_refused():
     narrative = _head(summary="the run went well and everyone was happy")
     adapted = _adapt_pinned_to_library(narrative)
     with pytest.raises(IncompleteContext, match="narrative"):
-        validate_checkpoint_manifest(adapted, _adapter_handoff(adapted))
+        validate_checkpoint_manifest(adapted, _adapter_handoff(_head()))
 
 
 @pytest.mark.xfail(
@@ -1340,7 +1417,7 @@ def test_neg26_removed_secret_material_is_refused():
     )
     adapted = _adapt_pinned_to_library(secret)
     with pytest.raises(IncompleteContext, match="secret"):
-        validate_checkpoint_manifest(adapted, _adapter_handoff(adapted))
+        validate_checkpoint_manifest(adapted, _adapter_handoff(_head()))
 
 
 @pytest.mark.xfail(
@@ -1364,7 +1441,7 @@ def test_neg26_removed_latency_or_timing_values_are_refused():
     )
     adapted = _adapt_pinned_to_library(latency)
     with pytest.raises(IncompleteContext, match="latency"):
-        validate_checkpoint_manifest(adapted, _adapter_handoff(adapted))
+        validate_checkpoint_manifest(adapted, _adapter_handoff(_head()))
 
 
 @pytest.mark.xfail(
@@ -1388,7 +1465,7 @@ def test_neg26_removed_threshold_or_slo_values_are_refused():
     )
     adapted = _adapt_pinned_to_library(threshold)
     with pytest.raises(IncompleteContext, match="threshold"):
-        validate_checkpoint_manifest(adapted, _adapter_handoff(adapted))
+        validate_checkpoint_manifest(adapted, _adapter_handoff(_head()))
 
 
 @pytest.mark.xfail(
@@ -1407,7 +1484,7 @@ def test_neg26_removed_host_or_session_identifiers_are_refused():
     identified = _head(host="worker-7", session_id="s-9")
     adapted = _adapt_pinned_to_library(identified)
     with pytest.raises(IncompleteContext, match="host"):
-        validate_checkpoint_manifest(adapted, _adapter_handoff(adapted))
+        validate_checkpoint_manifest(adapted, _adapter_handoff(_head()))
 
 
 @pytest.mark.xfail(
@@ -1429,7 +1506,7 @@ def test_neg26_removed_embedded_predecessor_content_is_refused():
     embedding["terminal_content_digest"] = _pinned_digest(embedding)
     adapted = _adapt_pinned_to_library(embedding)
     with pytest.raises(IncompleteContext, match="predecessor content"):
-        validate_checkpoint_manifest(adapted, _adapter_handoff(adapted))
+        validate_checkpoint_manifest(adapted, _adapter_handoff(_head()))
 
 
 @pytest.mark.xfail(
@@ -1449,13 +1526,13 @@ def test_neg26_removed_unlisted_or_extension_field_is_refused():
     extension = _head(x_extension=1)
     adapted = _adapt_pinned_to_library(extension)
     with pytest.raises(IncompleteContext, match="unlisted"):
-        validate_checkpoint_manifest(adapted, _adapter_handoff(adapted))
+        validate_checkpoint_manifest(adapted, _adapter_handoff(_head()))
 
     future = _head(schema_version="w3-f12-manifest/v2", x_extension=1)
     adapted_future = _adapt_pinned_to_library(future)
     with pytest.raises(IncompleteContext, match="schema_version"):
         validate_checkpoint_manifest(
-            adapted_future, _adapter_handoff(adapted_future)
+            adapted_future, _adapter_handoff(_head())
         )
 
 
@@ -1481,7 +1558,7 @@ def test_edge20_removal_is_validation_not_deletion():
 
     adapted = _adapt_pinned_to_library(offending)
     with pytest.raises(IncompleteContext, match="removed element"):
-        validate_checkpoint_manifest(adapted, _adapter_handoff(adapted))
+        validate_checkpoint_manifest(adapted, _adapter_handoff(_head()))
     assert offending == pristine, "refusal must not strip or mutate the document"
 
 
@@ -1570,14 +1647,29 @@ def _adapt_pinned_to_library(pinned: dict) -> dict:
     )
 
 
-def _adapter_handoff(document: dict) -> TrustedHandoff:
-    """The trusted handoff the adapted document must validate against.
+def _adapter_handoff(well_formed: dict) -> TrustedHandoff:
+    """The trusted handoff an adapted document is validated against.
 
-    The scope binding names exactly the adapted document's own top-level
-    scope keys, and the trusted base triple names its own identity, sequence
-    and computed digest, so a positive validation is the library accepting
-    the adapter's shape, not a coincidence of matching digests.
+    ``well_formed`` is the WELL-FORMED pinned document of the calling test's
+    POSITIVE leg, passed as a FRESH builder call (``_head(...)``,
+    ``_delta(...)``, ``_pinned_content()``) -- never the document under
+    test, never a local the test is about to mutate, never a module
+    constant (ruling c1op-171-rows57-gate-ii-a-20261201T1710Z, OPTION ii-a,
+    PER-TEST TRUSTED SOURCE, 2026-12-01; it supersedes
+    c1op-171-rows57-option2-20261201T1606Z on the fixture design only).
+    The scope binding and the trusted base triple are derived from that
+    document's adapted form, so for a positive leg the trusted base IS its
+    own content and the library's acceptance is genuine, while a mutated
+    leg is judged against a base it did not produce.  The trusted side is
+    still built by the test (this is a test-side helper, not a runtime
+    trust boundary); what the per-test source removes is the tautology of a
+    trusted base derived from the very document being refused.
+
+    The argument is the PINNED document (the builder's output); it is
+    adapted here, so a caller cannot hand in an already-mutated adapted
+    form by accident.
     """
+    document = _adapt_pinned_to_library(well_formed)
     return TrustedHandoff(
         scope={
             "tenant_id": document["tenant_id"],
@@ -1608,6 +1700,6 @@ def test_positive_control_adapted_document_validates():
     self-digest), independent of the 31 red pin tests above.
     """
     document = _adapt_pinned_to_library(_pinned_content())
-    computed = validate_checkpoint_manifest(document, _adapter_handoff(document))
+    computed = validate_checkpoint_manifest(document, _adapter_handoff(_pinned_content()))
     assert computed == document["digest"]
     assert computed.startswith("sha256:")
