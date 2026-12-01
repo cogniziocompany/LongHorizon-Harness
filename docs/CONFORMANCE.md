@@ -85,7 +85,7 @@ plus the removal-is-validation rule). Summary: 8 conforms, 7 differs,
 | Every manifest carries `predecessor_digest`: the terminal content digest of the manifest it follows, or null for the chain head (L245-246) | manifest.py:170 and 518-519 (deltas); chain head is `CheckpointManifest` at manifest.py:117-122 | differs | The rule holds for deltas; the head is modelled as a different manifest type with the field absent rather than an envelope field that is null. |
 | The chain is a hash-linked sequence: each manifest's `predecessor_digest` names the previous manifest's terminal content digest, and each manifest's `base_digest` names the trusted base it continues from (L247-249) | manifest.py:514-519 (contiguity, predecessor identity, predecessor digest), manifest.py:580-582 and 598-600 and 659-662 (each link validated against the previous link's recomputed digest), manifest.py:469-479 (the base continues from the trusted base) | conforms | Under the library's names: `predecessor_digest`, and the trusted base carried as `TrustedHandoff.expected_base` (manifest.py:232) rather than an envelope `base_digest`. |
 | A predecessor link resolving to a manifest whose stored terminal content digest does not equal the linking value is a broken link and makes the whole chain segment from that point untrusted (L250-253) | manifest.py:518-519 (the link value must equal the predecessor's recomputed content digest, not a stored claim), manifest.py:521-523 (a stored digest disagreeing with recomputed content is refused) | conforms | -- |
-| Restore must perform content/predecessor/terminal digest validation (T4.3 wording carried into the pin, L254-256) | manifest.py:521-523 (content/self digest), manifest.py:518-519 (predecessor), manifest.py:691-692 (terminal triple vs the trusted receipt) | conforms | The validation half only: restoration is T4.3 and is deliberately absent from this library (see `__init__.py:12-17`); no restore exists or is claimed here. |
+| Restore must perform content/predecessor/terminal digest validation (T4.3 wording carried into the pin, L254-256) | manifest.py:521-523 (content/self digest), manifest.py:518-519 (predecessor), manifest.py:827-828 (terminal triple vs the trusted receipt) | conforms | The validation half only: restoration is T4.3 and is deliberately absent from this library (see `__init__.py:12-17`); no restore exists or is claimed here. |
 
 ## 7. Explicit removals (pin lines 286-304) -- 8 rules
 
@@ -164,7 +164,7 @@ c1op-171-rows57-option2-20261201T1606Z on the fixture design only), so
 (Option ii-a, per-test trusted source) guard (b) IS exercised by rows 5 and
 7 on this boundary: `_adapter_handoff` takes the positive leg's own
 well-formed document -- a fresh `_head(...)`/`_delta(...)`/`_pinned_content()`
-call, deep-copied before any mutation and never the document under test --
+call and never the document under test --
 so the scope equality and the trusted-base digest are checked against a
 base the refused document did not derive, and the tautology no longer
 holds. It is still not a runtime trust boundary: the trusted side in a test
