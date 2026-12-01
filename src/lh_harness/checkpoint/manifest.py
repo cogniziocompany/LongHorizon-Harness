@@ -633,6 +633,22 @@ def validate_checkpoint_manifest(
                         "envelope body question is missing required field: "
                         f"{field}"
                     )
+            # L2 row 5 enum (pin 3.2 #5, L203): ``question.state`` is one
+            # of exactly ``open`` / ``answered`` / ``withdrawn``, quoted
+            # from the pin; a present question carrying any other value is
+            # refused, naming the field.  A MISSING question is still not
+            # refused (conditional presence, above); only a present one is
+            # bounded.  Row 5 ends with "see section 6.2"; the pin has no
+            # section 6.2 (section 6 is one mapping table with no
+            # subsections), so no cross-field rule rides along here
+            # (ruling c1op-171-enum-slices-20261201T1740Z, 2026-12-01).
+            if question["state"] not in ("open", "answered", "withdrawn"):
+                raise IncompleteContext(
+                    "envelope body question state is outside the pinned "
+                    "set: "
+                    f"{question['state']!r} not in "
+                    "['open', 'answered', 'withdrawn']"
+                )
 
         # Pin 3.2 #7 (L205): ``child`` is null or an object carrying
         # ``child_id``, ``child_kind``, ``parent_manifest_digest``,
@@ -656,6 +672,24 @@ def validate_checkpoint_manifest(
                         "envelope body child is missing required field: "
                         f"{field}"
                     )
+            # L2 row 7 enum (pin 3.2 #7, L205): ``child.child_state`` is
+            # one of exactly ``running`` / ``completed`` / ``failed`` /
+            # ``reaped``, quoted from the pin; a present child carrying
+            # any other value is refused, naming the field.  A MISSING
+            # child is still not refused (conditional presence, above);
+            # only a present one is bounded.
+            if child["child_state"] not in (
+                "running",
+                "completed",
+                "failed",
+                "reaped",
+            ):
+                raise IncompleteContext(
+                    "envelope body child child_state is outside the "
+                    "pinned set: "
+                    f"{child['child_state']!r} not in "
+                    "['running', 'completed', 'failed', 'reaped']"
+                )
 
     if computed != expected_base.get("digest"):
         if envelope:
