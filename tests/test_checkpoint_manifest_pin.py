@@ -1847,3 +1847,93 @@ def test_positive_control_adapted_document_validates():
     computed = validate_checkpoint_manifest(document, _adapter_handoff(_pinned_content()))
     assert computed == document["digest"]
     assert computed.startswith("sha256:")
+
+
+# --------------------------------------------------------------------------
+# Boundary-direct tests for the envelope rules (review findings F4 on #233 and
+# the three L1 survivors from the #207 review, easybutt0n-171).
+#
+# Every document below carries a correctly RECOMPUTED digest (the adapter does
+# that), so the trusted-base comparison cannot be what refuses it; each case is
+# matched on the EXACT message of the rule under test, so removing the rule
+# changes the message (a later rule or the generic trusted-base refusal fires
+# instead) and the case fails.  The trusted side is a FRESH builder call, never
+# the document under test.
+# --------------------------------------------------------------------------
+
+
+def _refused_naming(bad_pinned: dict, trusted_pinned: dict, message: str) -> None:
+    """``bad_pinned`` is refused by the rule whose message matches ``message``."""
+    with pytest.raises(IncompleteContext, match=message):
+        validate_checkpoint_manifest(
+            _adapt_pinned_to_library(bad_pinned), _adapter_handoff(trusted_pinned)
+        )
+
+
+def test_envelope_schema_version_outside_the_accepted_set_is_refused_by_the_gate():
+    """EDGE-20 (L1): a version outside the accepted set is refused naming
+    ``schema_version``.  The ``revision`` mirror is left at the pinned version
+    on purpose: with the gate removed the mirror rule would fire with a
+    DIFFERENT message, so the case pins the gate itself."""
+    bad = _head(schema_version=UNACCEPTED_SCHEMA_VERSION)
+    _refused_naming(bad, _head(), r"envelope schema_version is not accepted")
+
+
+def test_envelope_base_digest_absent_is_refused_by_the_presence_rule():
+    """EDGE-17 (L1): a manifest without ``base_digest`` is refused naming the
+    field (presence only; the value is recomputed, guard (a))."""
+    bad = _head()
+    del bad["base_digest"]
+    _refused_naming(bad, _head(), r"envelope base_digest is mandatory")
+
+
+def test_envelope_task_that_is_not_an_object_is_refused_by_the_object_rule():
+    """3.2 #1 (L1): ``task`` must be an object.  The scope binding refuses a
+    task whose lifted ``task_id`` differs from the trusted one BEFORE this rule
+    runs, so the trusted side here is a fresh document carrying the SAME
+    non-object ``task``: the scopes agree and only the object rule can refuse."""
+    _refused_naming(
+        _head(task="not-an-object"),
+        _head(task="not-an-object"),
+        r"envelope body task object is mandatory",
+    )
+
+
+_NON_OBJECTS = ("open", 7, True, ["question_id"])
+
+
+@pytest.mark.parametrize("value", _NON_OBJECTS, ids=[repr(v) for v in _NON_OBJECTS])
+def test_envelope_question_that_is_not_an_object_is_refused(value):
+    """3.2 #5 (L2 row 5): a present ``question`` must be an object; anything
+    else is refused naming ``question`` as malformed (not as a missing field)."""
+    trusted = _head(
+        question={
+            "question_id": "q-1",
+            "asker": "executor",
+            "answerer": "manager",
+            "request_scope": "leaf-b",
+            "state": "answered",
+            "answer": "proceed",
+        }
+    )
+    _refused_naming(
+        _head(question=value), trusted, r"envelope body question object is malformed"
+    )
+
+
+@pytest.mark.parametrize("value", _NON_OBJECTS, ids=[repr(v) for v in _NON_OBJECTS])
+def test_envelope_child_that_is_not_an_object_is_refused(value):
+    """3.2 #7 (L2 row 7): a present ``child`` must be an object; anything else
+    is refused naming ``child`` as malformed (not as a missing field)."""
+    trusted = _head(
+        child={
+            "child_id": "c-1",
+            "child_kind": "subtask",
+            "parent_manifest_digest": "sha256:" + "2" * 64,
+            "child_state": "running",
+            "child_receipt_ref": "rcpt-c-1",
+        }
+    )
+    _refused_naming(
+        _head(child=value), trusted, r"envelope body child object is malformed"
+    )
