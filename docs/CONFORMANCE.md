@@ -41,18 +41,18 @@ a note.
 Row totals: 31 rules mapped -- 7 envelope (3.1), 9 body (3.2 table rows 1-7
 plus the two rules of the closing closed-set paragraph), 3 digest rules
 (4.2), 4 predecessor rules (4.3), 8 removal rules (section 7 table rows 1-7
-plus the removal-is-validation rule). Summary: 10 conforms, 7 differs,
-14 missing.
+plus the removal-is-validation rule). Summary: 15 conforms, 9 differs,
+7 missing.
 
 ## 3.1 The manifest envelope (pin lines 181-187) -- 7 rules
 
 | Pin rule (ptr) | Where (file:line) | Verdict | Note |
 |---|---|---|---|
-| `policy_revision`: string, required; join key to section 5 config and section 2 schema version; a manifest not matching the revision in force is stale and must not be consumed (L181) | manifest.py:264-272 (`_require_scope_binding`: a document's `policy_revision` must equal the trusted handoff's), applied at manifest.py:467 and manifest.py:512 | differs | Enforced as a handoff-pinned scope key compared for exact equality, not as a typed envelope field on the manifest; no join to any config surface or schema-version rule is performed. |
-| `schema_version`: string, required; version of the manifest's own field set, governed by section 2 (L182) | manifest.py:47 (`SCHEMA_ID`), manifest.py:258-261 (`_require_schema`) | missing | The only schema id in the library is the trusted handoff's (`trusted-handoff/v2`); no manifest carries a `schema_version` for its own field set and nothing checks one. |
-| `base_digest`: string, required; the trusted base content digest (L183) | manifest.py:232 (`TrustedHandoff.expected_base`), manifest.py:469-479 (base identity, sequence and content vs the trusted base), manifest.py:170 and 518-519 (each delta continues from the previous link) | differs | The trusted-base relationship is enforced, but as equality against a trusted `{checkpoint_id, sequence, digest}` triple on the handoff plus a per-delta `predecessor_digest`; no manifest envelope field named `base_digest` exists. |
-| `terminal_content_digest`: string, required; digest of the manifest's own content (L184) | manifest.py:88-98 (`document_digest`), manifest.py:136-138 and 196-197 (`computed_digest`), manifest.py:475-477 and 521-523 (recomputed and compared, never trusted as carried) | differs | The self-excluding content digest exists, but the field is named `digest` and only the `digest` key is excluded; the pinned name and its meaning (covers the pinned 3.1 + 3.2 field set) are absent because most of those fields are themselves missing below. |
-| `predecessor_digest`: string or null, required; digest of the immediately preceding manifest, null for the chain head (L185) | manifest.py:170 (`DeltaManifest.predecessor_digest`), manifest.py:518-519 (must equal the predecessor's recomputed content digest) | differs | Enforced for deltas as a non-null string; the chain head is a `CheckpointManifest` (manifest.py:117-122) that has no `predecessor_digest` field at all, so "string or null, required on every manifest" does not hold. |
+| `policy_revision`: string, required; join key to section 5 config and section 2 schema version; a manifest not matching the revision in force is stale and must not be consumed (L181) | 367-375 (`_require_scope_binding`: a document's `policy_revision` must equal the trusted handoff's), applied at 614 and manifest.py:904 | differs | Enforced as a handoff-pinned scope key compared for exact equality, not as a typed envelope field on the manifest; no join to any config surface or schema-version rule is performed. |
+| `schema_version`: string, required; version of the manifest's own field set, governed by section 2 (L182) | manifest.py:47 (`SCHEMA_ID`), 361-364 (`_require_schema`) | missing | The only schema id in the library is the trusted handoff's (`trusted-handoff/v2`); no manifest carries a `schema_version` for its own field set and nothing checks one. |
+| `base_digest`: string, required; the trusted base content digest (L183) | 335 (`TrustedHandoff.expected_base`), 654-661 and 857-872 (base identity, sequence, self-digest and content vs the trusted base), 273 and 915-917 (each delta continues from the previous link) | differs | The trusted-base relationship is enforced, but as equality against a trusted `{checkpoint_id, sequence, digest}` triple on the handoff plus a per-delta `predecessor_digest`; no manifest envelope field named `base_digest` exists. |
+| `terminal_content_digest`: string, required; digest of the manifest's own content (L184) | 191-201 (`document_digest`), 239-241 and 297-298 (`computed_digest`), 659-661 and 921-923 (recomputed and compared, never trusted as carried) | differs | The self-excluding content digest exists, but the field is named `digest` and only the `digest` key is excluded; the pinned name and its meaning (covers the pinned 3.1 + 3.2 field set) are absent because most of those fields are themselves missing below. |
+| `predecessor_digest`: string or null, required; digest of the immediately preceding manifest, null for the chain head (L185) | 273 (`DeltaManifest.predecessor_digest`), 916-919 (must equal the predecessor's recomputed content digest) | differs | Enforced for deltas as a non-null string; the chain head is a `CheckpointManifest` (210-225) that has no `predecessor_digest` field at all, so "string or null, required on every manifest" does not hold. |
 | `created_at`: timestamp (UTC), required; when the manifest was produced; not a trust anchor (L186) | none | missing | No manifest field and no validation records or checks production time. |
 | `producer`: string, required; logical producing component in stable component/task id form (L187) | none | missing | No manifest field and no validation names the producing component. |
 
@@ -60,32 +60,32 @@ plus the removal-is-validation rule). Summary: 10 conforms, 7 differs,
 
 | Pin rule (ptr) | Where (file:line) | Verdict | Note |
 |---|---|---|---|
-| 1. `task`: object, required; `task_id`, `requirement_ids`, `attempt_id`; stable ids (L199) | manifest.py:268-272 (`task_id` is one of the three scope keys every document must carry and must equal the trusted scope) | missing | Only `task_id` exists, as a scope-binding key; there is no `task` object, no `requirement_ids`, no `attempt_id`. |
+| 1. `task`: object, required; `task_id`, `requirement_ids`, `attempt_id`; stable ids (L199) | 371-375 (`task_id` is one of the three scope keys every document must carry and must equal the trusted scope) | missing | Only `task_id` exists, as a scope-binding key; there is no `task` object, no `requirement_ids`, no `attempt_id`. |
 | 2. `revision`: object, required; `policy_revision` and `schema_version` mirrored from the envelope, plus `source_revision`; mirrored fields disagreeing with the envelope make the manifest invalid (L200) | none | missing | No `revision` object and no envelope-mirror agreement check anywhere in the library. |
 | 3. `config`: object, required; immutable, named, digest-covered value map; key set fixed by the W-2 store inventory, shape pinned here (L201) | none | missing | No `config` field; nothing binds, checks or digests a named configuration map. |
-| 4. `cursor`: object, required; `scope`, `position`, `epoch`; a cursor with no epoch or a superseded epoch is stale and must be rejected (L202) | manifest.py:121 (`CheckpointManifest.cursor`), manifest.py:129 (serialized into the digested document) | differs | A `cursor` exists and is digest-covered, but it is typed `Any`: no required `scope`/`position`/`epoch` subfields and no staleness or epoch-supersession rule. |
-| 5. `question`: object or null, conditional; present exactly when the work item has an open question; `question_id`, `asker`, `answerer`, `request_scope`, `state` (`open` / `answered` / `withdrawn`), `answer` (L203) | manifest.py:613-651 (inside the envelope block: null is well-formed; a non-null value must be a Mapping carrying the six pinned subfields, and its `state` must be one of exactly `open` / `answered` / `withdrawn`; either refusal names the field) | conforms | -- |
+| 4. `cursor`: object, required; `scope`, `position`, `epoch`; a cursor with no epoch or a superseded epoch is stale and must be rejected (L202) | manifest.py:224 (`CheckpointManifest.cursor`), manifest.py:232 (serialized into the digested document) | differs | A `cursor` exists and is digest-covered, but it is typed `Any`: no required `scope`/`position`/`epoch` subfields and no staleness or epoch-supersession rule. |
+| 5. `question`: object or null, conditional; present exactly when the work item has an open question; `question_id`, `asker`, `answerer`, `request_scope`, `state` (`open` / `answered` / `withdrawn`), `answer` (L203) | 776-815 (inside the envelope block: null is well-formed; a non-null value must be a Mapping carrying the six pinned subfields, and its `state` must be one of exactly `open` / `answered` / `withdrawn`; either refusal names the field) | conforms | -- |
 | 6. `action`: object, required; `action_id`, `kind`, `arguments_digest`, `dispatch_state`, `receipt_ref`; stable action ids (L204) | none | missing | No `action` field of any kind. |
-| 7. `child`: object or null, conditional; present exactly when a child is spawned; `child_id`, `child_kind`, `parent_manifest_digest`, `child_state` (`running` / `completed` / `failed` / `reaped`), `child_receipt_ref` (L205) | manifest.py:653-692 (inside the envelope block: null is well-formed; a non-null value must be a Mapping carrying the five pinned subfields, and its `child_state` must be one of exactly `running` / `completed` / `failed` / `reaped`; either refusal names the field) | conforms | -- |
-| 8a. closed set, coverage: every body field is inside the digest-covered content; no body field may be excluded from the content digest (L207-208) | manifest.py:88-98 (`document_digest` hashes every key except the digest key itself), manifest.py:124-134 and 182-194 (every typed field plus any scope keys are serialized into the digested document) | conforms | -- |
-| 8b. closed set, closure: the manifest field set is a closed set; a manifest may not carry a field outside it; adding a field requires a new `schema_version` (L208-210) | none | missing | Unknown fields are accepted and digested, not rejected -- the scope merge at manifest.py:131 and manifest.py:191 injects arbitrary keys into the digested document, and raw mappings are accepted at manifest.py:462-466 and manifest.py:511; no closed-set or `schema_version` gate exists. |
+| 7. `child`: object or null, conditional; present exactly when a child is spawned; `child_id`, `child_kind`, `parent_manifest_digest`, `child_state` (`running` / `completed` / `failed` / `reaped`), `child_receipt_ref` (L205) | 816-855 (inside the envelope block: null is well-formed; a non-null value must be a Mapping carrying the five pinned subfields, and its `child_state` must be one of exactly `running` / `completed` / `failed` / `reaped`; either refusal names the field) | conforms | -- |
+| 8a. closed set, coverage: every body field is inside the digest-covered content; no body field may be excluded from the content digest (L207-208) | 191-201 (`document_digest` hashes every key except the digest key itself), 227-238 and 283-295 (every typed field plus any scope keys are serialized into the digested document) | conforms | -- |
+| 8b. closed set, closure: the manifest field set is a closed set; a manifest may not carry a field outside it; adding a field requires a new `schema_version` (L208-210) | 55-153 (the closed sets quoted from the pin with its line numbers: `PINNED_STATE_FIELDS` L102-123 = 3.1 envelope L181-187 + 3.2 body L199-205; `PINNED_SCOPE_KEYS` L125-127; `CHECKPOINT_DOCUMENT_FIELDS` L129-139; `DELTA_DOCUMENT_FIELDS` L141-153), 378-414 (`_require_closed_field_set`: reads `keys()`, names the first offending key `match=<key>` with the closed-set message, raises, never edits), called at 646-651 (checkpoint: after the scope merge and the raw-mapping copy at L612, before the self-digest at L659 and the trusted-base comparison at L857; the state set only on the envelope plane, L649-650) and 906-912 (delta: the same point on the delta path, before its self-digest at L921) | conforms | L3 (easybutt0n-171, spec c1op-171-rows817-spec-20261201T2203Z). Placed at the ONE point every key-entry path converges on -- the scope merge at manifest.py:234 and manifest.py:294 (`document.update(self.scope)`), raw-mapping acceptance (`dict(checkpoint)` at L612, `dict(delta)` at L903), and the `validate_chain` re-copies at L974/L990 -- so none bypasses it (M2 proof: `test_l3_closed_set_refuses_an_unknown_key_arriving_via_the_scope_merge`, `..._via_a_raw_mapping`, `..._on_a_delta`). Raised before `document_digest` so an unlisted key is refused BY NAME, never as a content mismatch naming `base_digest` (M1 proof: without the rule the document falls through to "checkpoint content does not match trusted base", recorded in the PR body). Removal is a validation, not a deletion: the document is never edited (M3 proof: `test_l3_removal_is_a_validation_not_a_deletion_the_document_is_not_mutated`). No `schema_version` is added: the rule refuses the key and says a new version is required; the L1 version gate (666-673) refuses an unaccepted version on its own. |
 
 ## 4.2 Terminal content digest (pin lines 229-241) -- 3 rules
 
 | Pin rule (ptr) | Where (file:line) | Verdict | Note |
 |---|---|---|---|
-| Every manifest carries a digest over its full content -- the 3.2 body field set and the 3.1 envelope -- except the digest field itself, which cannot contain its own digest (L229-232) | manifest.py:88-98 (`document_digest`: the document minus its own `digest` key), computed at manifest.py:136-138 and 196-197, enforced at manifest.py:475-477 and 521-523 | conforms | The digest field is named `digest` (see the 3.1 `terminal_content_digest` row); the exclusion-by-self rule itself is exactly this rule. |
-| The digest is computed over a canonical serialization; deterministic -- same content, same digest on every producer; a re-ordered or re-formatted but equal body must not change the digest; the hash function is the implementation's choice (L233-237) | manifest.py:70-85 (`canonical_bytes`: sorted keys, compact separators, `allow_nan=False`), manifest.py:50 (`CANONICAL_JSON_VERSION` pins the serializer version) | conforms | -- |
-| Any change to a body field changes the digest; any change that does not change a body field must not change the digest (L238-241) | manifest.py:96-98 (the digest covers the full unsigned document, so any content change changes it), refusals at manifest.py:475-477 and 521-523 | conforms | -- |
+| Every manifest carries a digest over its full content -- the 3.2 body field set and the 3.1 envelope -- except the digest field itself, which cannot contain its own digest (L229-232) | 191-201 (`document_digest`: the document minus its own `digest` key), computed at 239-241 and 297-298, enforced at 659-661 and 916-918 | conforms | The digest field is named `digest` (see the 3.1 `terminal_content_digest` row); the exclusion-by-self rule itself is exactly this rule. |
+| The digest is computed over a canonical serialization; deterministic -- same content, same digest on every producer; a re-ordered or re-formatted but equal body must not change the digest; the hash function is the implementation's choice (L233-237) | 173-188 (`canonical_bytes`: sorted keys, compact separators, `allow_nan=False`), manifest.py:50 (`CANONICAL_JSON_VERSION` pins the serializer version) | conforms | -- |
+| Any change to a body field changes the digest; any change that does not change a body field must not change the digest (L238-241) | 199-201 (the digest covers the full unsigned document, so any content change changes it), refusals at 659-661 and 916-918 | conforms | -- |
 
 ## 4.3 Predecessor digest links (pin lines 245-256) -- 4 rules
 
 | Pin rule (ptr) | Where (file:line) | Verdict | Note |
 |---|---|---|---|
-| Every manifest carries `predecessor_digest`: the terminal content digest of the manifest it follows, or null for the chain head (L245-246) | manifest.py:170 and 518-519 (deltas); chain head is `CheckpointManifest` at manifest.py:117-122 | differs | The rule holds for deltas; the head is modelled as a different manifest type with the field absent rather than an envelope field that is null. |
-| The chain is a hash-linked sequence: each manifest's `predecessor_digest` names the previous manifest's terminal content digest, and each manifest's `base_digest` names the trusted base it continues from (L247-249) | manifest.py:514-519 (contiguity, predecessor identity, predecessor digest), manifest.py:580-582 and 598-600 and 659-662 (each link validated against the previous link's recomputed digest), manifest.py:469-479 (the base continues from the trusted base) | conforms | Under the library's names: `predecessor_digest`, and the trusted base carried as `TrustedHandoff.expected_base` (manifest.py:232) rather than an envelope `base_digest`. |
-| A predecessor link resolving to a manifest whose stored terminal content digest does not equal the linking value is a broken link and makes the whole chain segment from that point untrusted (L250-253) | manifest.py:518-519 (the link value must equal the predecessor's recomputed content digest, not a stored claim), manifest.py:521-523 (a stored digest disagreeing with recomputed content is refused) | conforms | -- |
-| Restore must perform content/predecessor/terminal digest validation (T4.3 wording carried into the pin, L254-256) | manifest.py:521-523 (content/self digest), manifest.py:518-519 (predecessor), manifest.py:861-862 (terminal triple vs the trusted receipt) | conforms | The validation half only: restoration is T4.3 and is deliberately absent from this library (see `__init__.py:12-17`); no restore exists or is claimed here. |
+| Every manifest carries `predecessor_digest`: the terminal content digest of the manifest it follows, or null for the chain head (L245-246) | 273 and 915-917 (deltas); chain head is `CheckpointManifest` at 210-225 | differs | The rule holds for deltas; the head is modelled as a different manifest type with the field absent rather than an envelope field that is null. |
+| The chain is a hash-linked sequence: each manifest's `predecessor_digest` names the previous manifest's terminal content digest, and each manifest's `base_digest` names the trusted base it continues from (L247-249) | 914-919 (contiguity, predecessor identity, predecessor digest), manifest.py:752-762 and 808-818 and 844-855 (each link validated against the previous link's recomputed digest), 654-661 (the base continues from the trusted base) | conforms | Under the library's names: `predecessor_digest`, and the trusted base carried as `TrustedHandoff.expected_base` (335) rather than an envelope `base_digest`. |
+| A predecessor link resolving to a manifest whose stored terminal content digest does not equal the linking value is a broken link and makes the whole chain segment from that point untrusted (L250-253) | 916-919 (the link value must equal the predecessor's recomputed content digest, not a stored claim), 921-923 (a stored digest disagreeing with recomputed content is refused) | conforms | -- |
+| Restore must perform content/predecessor/terminal digest validation (T4.3 wording carried into the pin, L254-256) | 921-923 (content/self digest), 916-919 (predecessor), 1032-1033 (terminal triple vs the trusted receipt) | conforms | The validation half only: restoration is T4.3 and is deliberately absent from this library (see `__init__.py:12-17`); no restore exists or is claimed here. |
 
 ## 7. Explicit removals (pin lines 286-304) -- 8 rules
 
@@ -96,27 +96,37 @@ deletion.
 
 | Pin rule (ptr) | Where (file:line) | Verdict | Note |
 |---|---|---|---|
-| Free-form narrative / summary text removed (L293) | none | missing | Nothing rejects non-pinned narrative content; this is the closed-set gap of rule 3.2 8b. |
-| Secret material, credential values or private key material removed (L294) | none | missing | No rule rejects secret-looking keys or values anywhere in validation. |
-| Latency, timing or performance values removed (L295) | none | missing | No rejection rule. |
-| Threshold values, targets or SLOs removed (L296) | none | missing | No rejection rule. |
-| Host identifiers, node names or session identifiers removed (L297) | none | missing | Nothing forbids environment-identifying keys; the scope binding (manifest.py:268) requires only `tenant_id`/`task_id`/`policy_revision` and the scope merge (manifest.py:131, manifest.py:191) admits anything else. |
-| The predecessor's content itself removed; linking is by digest only (L298) | manifest.py:167-174 (`DeltaManifest` carries the predecessor digest only, never the predecessor body) | differs | The typed delta cannot express it, but raw-mapping validation (manifest.py:511) does not reject a document that embeds predecessor content; only the missing closed-set rule would. |
-| An unlisted or extension field removed; any extension requires a new `schema_version` (L299) | none | missing | Extra keys are accepted and digested (manifest.py:96-98, manifest.py:131, manifest.py:191); there is no `schema_version` gate. |
-| Removal is a validation, not a deletion: a manifest carrying a removed element is invalid and must be refused, never edited to strip the element, because editing would change its digest and break the link that referenced it (L301-304) | manifest.py:53-59 (`IncompleteContext`: a chain that cannot be trusted is visibly incomplete, never partially repaired); every check in the module raises instead of mutating, and the module is pure (manifest.py:34-36) | conforms | Refuse-not-repair is the module's single failure mode; it becomes operative for the rows above only once their detection rules exist. |
+| Free-form narrative / summary text removed (L293) | 378-414 (`_require_closed_field_set`, called at 646-651) | conforms | L3: a narrative field arriving as its own key (the pin test's `summary`) is outside the pinned field set, so the closed-set rule refuses it BY NAME (`match='summary'`); proven by `test_neg26_removed_narrative_text_is_refused` and `test_l3_m4_a_named_section_7_element_is_refused_by_name`. Section 7's first row is enforced through its seventh: the field set has no slot for narrative text. Narrative text placed INSIDE a pinned free-string field is a value scan this layer does not perform (see the secret/latency/threshold rows). Status test: `test_l3_status_row11_narrative_text_is_refused_by_name`. |
+| Secret material, credential values or private key material removed (L294) | 378-414 (a KEY rule; `action.receipt_ref` is a pinned key, so the closed set admits it) | differs | The secret in the pin test sits INSIDE a pinned free-string field (`action.receipt_ref`), so it is a named library field carrying a value the library does not scan; the closed-set rule is a key rule and must not refuse a pinned key. The document validates on this boundary; a value scan is a later slice. Status test: `test_l3_status_row12_secret_material_is_a_value_inside_a_pinned_field` (proves the closed-set rule does NOT fire). |
+| Latency, timing or performance values removed (L295) | 378-414 (a KEY rule; `config` is a pinned key) | differs | The latency value sits INSIDE the pinned `config` object (`dispatch_latency_ms`), a named library field whose members the library does not scan. Status test: `test_l3_status_row13_latency_values_are_values_inside_a_pinned_field`. |
+| Threshold values, targets or SLOs removed (L296) | 378-414 (a KEY rule; `config` is a pinned key) | differs | Same as the latency row: the threshold sits INSIDE the pinned `config` object. Status test: `test_l3_status_row14_threshold_values_are_values_inside_a_pinned_field`. |
+| Host identifiers, node names or session identifiers removed (L297) | 378-414 (`_require_closed_field_set`, called at 646-651; the scope keys admitted at the top level are exactly `tenant_id`/`task_id`/`policy_revision`, manifest.py:127, so a host key in the scope merge is refused on the document plane too) | conforms | L3: `host` and `session_id` arrive as their own keys outside the pinned set and the closed-set rule refuses the first BY NAME (`match='host'`); proven by `test_neg26_removed_host_or_session_identifiers_are_refused`. Status test: `test_l3_status_row15_host_or_session_identifiers_are_refused_by_name`. |
+| The predecessor's content itself removed; linking is by digest only (L298) | 378-414 (`_require_closed_field_set`, called at 646-651 and manifest.py:912) | conforms | L3: an embedded predecessor arrives as its own key (`predecessor`) inside `state`, outside the pinned set, and the closed-set rule refuses it naming the key; on the delta path the typed `DeltaManifest` carries the predecessor digest only (268-278) and the delta closed set (142-153) admits no body key. Linking remains by digest: `predecessor_digest` is in both closed sets. Status test: `test_l3_status_row16_embedded_predecessor_content_is_refused_by_name`. |
+| An unlisted or extension field removed; any extension requires a new `schema_version` (L299) | 378-414 (`_require_closed_field_set`, called at 646-651 and manifest.py:906-912); the L1 version gate at 664-670 | conforms | L3 row 17: this row IS rule 3.2 8b restated as a removal, and the SAME mechanism enforces it -- `test_neg26_removed_unlisted_or_extension_field_is_refused` asserts `match='x_extension'` with the closed-set message. A future `schema_version` with no extension is still refused by the version gate naming `schema_version` (asserted in the same test), so no new `schema_version` is introduced. |
+| Removal is a validation, not a deletion: a manifest carrying a removed element is invalid and must be refused, never edited to strip the element, because editing would change its digest and break the link that referenced it (L301-304) | 378-414 (`_require_closed_field_set` iterates `keys()` and raises; it never pops, strips or edits), 156-162 (`IncompleteContext`: visibly incomplete, never partially repaired); the module is pure (manifest.py:136-138) | conforms | L3: now OPERATIVE, not only in mechanism. With the host row enforced, `test_edge20_removal_is_validation_not_deletion` runs its non-mutation assertion and it holds: the refused pinned document equals its pristine deep copy and the key is still in the adapted document. M3 proof: `test_l3_removal_is_a_validation_not_a_deletion_the_document_is_not_mutated` (digest unchanged, key still present, input keys unchanged). Status test: `test_l3_status_row18_removal_is_validation_not_deletion_is_enforced`. |
 
 ## Summary
 
-- 31 pinned rules mapped, none skipped: 10 conforms, 7 differs, 14 missing.
+- 31 pinned rules mapped, none skipped: 15 conforms, 9 differs, 7 missing
+  (arithmetic closed: 15 + 9 + 7 = 31).
 - The library's digest spine (canonical serialization, self-excluding
   content digest, hash-linked predecessor chain, trusted base and terminal
   triples, refuse-not-repair) already conforms to pin sections 4.2 and 4.3
   in mechanism.
-- The gaps concentrate in the pinned field set: the envelope fields
-  `schema_version`, `created_at`, `producer`; the body objects `task`
-  (beyond a scope-bound `task_id`), `revision`, `config`, `question`,
-  `action`, `child`; the typed shape and epoch rule of `cursor`; and the
-  closed-set / removed-element rejection rules of 3.2 8b and section 7.
+- Leaf L3 (2026-12-01) closes the closed-set rule (3.2 8b) and, through
+  it, the section 7 rows whose removed element arrives as its own key:
+  8b, section 7 rows 1 (narrative), 5 (host/session), 6 (embedded
+  predecessor) and 7 (unlisted/extension) move to conforms, and the
+  removal-is-validation row becomes operative (its non-mutation assertion
+  now runs). Section 7 rows 2-4 (secret, latency, threshold) move from
+  missing to differs: on this boundary each can only arrive INSIDE a
+  pinned free-value field, which is a value scan the library does not
+  perform; the closed-set rule is a key rule and does not refuse a pinned
+  key (one status test per row proves the claimed status).
+- The remaining gaps concentrate in the pinned field set: the body objects
+  `task` (beyond a scope-bound `task_id`), `config`; the typed shape and
+  epoch rule of `cursor`; and the value scans for secret, latency and
+  threshold material inside pinned fields.
 - These verdicts are the input to step 3 (pin tests, red before the library
   changes) and step 5 (change manifest.py only as far as needed to go
   green) of this leaf. Nothing in this file changes code.
@@ -134,16 +144,16 @@ The LIBRARY is the decided native shape; the PIN stays the pinned exchange
 contract; the ADAPTER is a permanent named boundary, not scaffolding.
 Four standing guards: (a) digests are recomputed at the boundary on the
 native form, never copied across; (b) scope keys are equality-checked
-against the trusted handoff, never trusted from the document alone; (c) the adapter fails on a missing REQUIRED field by deferring: the field crosses as None and the LIBRARY refuses it, naming the field. An unnamed or extension field crosses into state verbatim and is refused by the library's closed-set rule (easybutt0n-171, rows 8/17 - L3, OPEN). The adapter never drops a field. The test boundary maps PIN->LIBRARY only; no LIBRARY->PIN adapter exists in it.
+against the trusted handoff, never trusted from the document alone; (c) the adapter fails on a missing REQUIRED field by deferring: the field crosses as None and the LIBRARY refuses it, naming the field. An unnamed or extension field crosses into state verbatim and is refused by the library's closed-set rule (easybutt0n-171, rows 8/17 - L3, ~~OPEN~~ CLOSED 2026-12-01, 378-414 at the convergence point 646-651 / :907). The adapter never drops a field. The test boundary maps PIN->LIBRARY only; no LIBRARY->PIN adapter exists in it.
 (d) this section carries the decision receipt above.
 Re-slice B (2026-11-16) moved the 31 pin tests onto the adapter. As a REPORT,
 not a pass: 4 ENFORCED, 22 GAP (strict xfail naming the rule), 5
 ADAPTER-LIMIT (left red with the reason). No manifest.py change is part of
 this decision; library changes for the GAP rows are separate work.
 Leaf L1 (2026-11-17) closes four of those GAP rows: the library boundary
-(manifest.py:500-542) now enforces the envelope mandatory-field rules
+(646-651) now enforces the envelope mandatory-field rules
 `schema_version` (with accepted-version compatibility), `base_digest`
-(binding the trusted base via the recomputed comparison at manifest.py:694),
+(binding the trusted base via the recomputed comparison at manifest.py:844),
 `created_at` and `producer`, so their four pin tests pass; the other 18 GAP
 rows and the 5 ADAPTER-LIMIT rows are unchanged.
 Leaf L2 (2026-12-01) closes rows 6 and 2 of that GAP set in the same block:
@@ -182,18 +192,47 @@ split test passes with no xfail mark, and the child enum leg rides inside
 `test_body_child_conditional_and_well_formed`. Row 5 ends with "see section
 6.2"; the pin has no section 6.2 (section 6 is one mapping table with no
 subsections), so no cross-field rule rides along with the enum.
+Leaf L3 (2026-12-01) closes rows 8 and 17 under spec
+c1op-171-rows817-spec-20261201T2203Z: the pin's field set is quoted into
+the library (55-153, with the pin's line numbers -- 3.1
+envelope L181-187, 3.2 body L199-205, the 3.2 closing paragraph L207-210
+and section 7 L284-305), and `_require_closed_field_set`
+(378-414) refuses a key outside it BY NAME
+(`match=<key>`, closed-set message) at the ONE point every key-entry path
+converges on -- after the scope merge (234, :294), the
+raw-mapping copy (612, :903) and the `validate_chain`
+re-copies (:974, :990) -- and BEFORE the self-digest (:659, :921) and the
+trusted-base comparison (:857), so an unlisted key is never refused as a
+content mismatch. The document is never edited (section 7: removal is a
+validation, not a deletion). The rule is one mechanism with two texts: pin
+3.2's closed set (row 8) and section 7's seventh removed element (row 17).
+Through the same mechanism section 7 rows 1, 5 and 6 (narrative as its own
+key, host/session identifiers, an embedded predecessor) are refused by
+name and the removal-is-validation law becomes operative; rows 2-4
+(secret, latency, threshold) can only arrive inside a pinned free-value
+field on this boundary, which is a value scan, not a key rule, and they
+read differs. `policy_revision` (pin 3.1 L181) is admitted as a top-level
+scope key (the scope binding reads it, 367-375) and `cursor`
+(pin 3.2 #4 L202) as the dedicated slot (manifest.py:224); both are pin
+fields, not library additions. The adapter docstring's carried list
+(schema_version, base_digest, predecessor_digest, created_at, producer,
+task, revision, config, question, action, child) cross-checks against the
+pin name by name with no difference: the three pin names it does not list
+-- policy_revision, cursor, terminal_content_digest -- are exactly the
+three the adapter re-homes (scope key :1649, cursor slot :1654, recomputed
+digest :1656-1665), each documented at its re-homing line.
 
 Two rows name absences on the pin side, not library defects: the pin has
 no tenant field and no checkpoint identity of its own. The library renders
 a document's scope keys at the top level because `as_document` merges the
-scope mapping into the rendered document (manifest.py:131).
+scope mapping into the rendered document (manifest.py:234).
 
 | Field | Pin form | Library form | file:line in manifest.py |
 |---|---|---|---|
-| `tenant_id` | absent: the pin has no tenant field; the pinned trusted handoff carries `tenant_id` as a scope fact | top-level scope key; the document's value must equal the trusted handoff scope's value | manifest.py:268-272 |
-| `task_id` | nested: `task.task_id` inside the pinned `task` body object | top-level scope key; must equal the trusted handoff scope's value | manifest.py:268-272 |
-| `policy_revision` | envelope field on the manifest (pin 3.1) | top-level scope key read by the scope binding, not as an envelope field; must equal the trusted handoff scope's value | manifest.py:264-272 |
-| `checkpoint_id`, `sequence` | absent: the pin carries no checkpoint identity or sequence; the pinned handoff's `expected_base` names them | required document fields, compared for identity and sequence against the trusted base triple | manifest.py:117-118, manifest.py:469-473 |
-| remaining pinned fields (`schema_version`, `base_digest`, `predecessor_digest`, `created_at`, `producer`, `task`, `revision`, `config`, `question`, `action`, `child`) | top-level fields on the pinned manifest | carried inside `state`, which the validator requires to be present and an object | manifest.py:119, manifest.py:481-484 |
-| `cursor` | top-level pinned body field (pin 3.2 rule 4) | dedicated `cursor` slot on the rendered document, digest-covered like the rest | manifest.py:121, manifest.py:129 |
-| digest field | `terminal_content_digest`: sha256 over the full pinned content minus that key | `digest`: sha256 over the document minus its own `digest` key, recomputed by the validator and only compared as carried | manifest.py:88-98, manifest.py:475-477 |
+| `tenant_id` | absent: the pin has no tenant field; the pinned trusted handoff carries `tenant_id` as a scope fact | top-level scope key; the document's value must equal the trusted handoff scope's value | 371-375 |
+| `task_id` | nested: `task.task_id` inside the pinned `task` body object | top-level scope key; must equal the trusted handoff scope's value | 371-375 |
+| `policy_revision` | envelope field on the manifest (pin 3.1) | top-level scope key read by the scope binding, not as an envelope field; must equal the trusted handoff scope's value | 367-375 |
+| `checkpoint_id`, `sequence` | absent: the pin carries no checkpoint identity or sequence; the pinned handoff's `expected_base` names them | required document fields, compared for identity and sequence against the trusted base triple | manifest.py:220-221, 654-657 |
+| remaining pinned fields (`schema_version`, `base_digest`, `predecessor_digest`, `created_at`, `producer`, `task`, `revision`, `config`, `question`, `action`, `child`) | top-level fields on the pinned manifest | carried inside `state`, which the validator requires to be present and an object | 224, 874-876 |
+| `cursor` | top-level pinned body field (pin 3.2 rule 4) | dedicated `cursor` slot on the rendered document, digest-covered like the rest | manifest.py:224, manifest.py:232 |
+| digest field | `terminal_content_digest`: sha256 over the full pinned content minus that key | `digest`: sha256 over the document minus its own `digest` key, recomputed by the validator and only compared as carried | 191-201, 659-661 |

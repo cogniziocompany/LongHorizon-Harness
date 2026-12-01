@@ -50,6 +50,109 @@ SCHEMA_ID = "trusted-handoff/v2"
 CANONICAL_JSON_VERSION = "canonical-json/v1"
 
 
+# --------------------------------------------------------------------------
+# L3 (rows 8/17): the closed field set
+#
+# Quoted from the pin: claude-code-teams@cognizio-overseer,
+# docs/v15/t0.3/w3-schema-version-compatibility-pin.md @ 6271815ff, section
+# 3.2 closing paragraph (L207-210): "Every field listed above is inside the
+# digest-covered content of the manifest.  No field of the body may be
+# excluded from the content digest; a manifest field set is a closed set,
+# and adding a field requires a new schema_version (section 2)."  Section 7
+# (L284-305) restates the same rule as its seventh removed element -- "An
+# unlisted or extension field: any extension requires a new schema_version;
+# the field set is closed (section 3.2)" -- and closes with the law that
+# "removal is a validation, not a deletion": a manifest carrying a removed
+# element is invalid and must be refused, never edited to strip it.
+#
+# The pin's field set is the union of the 3.1 envelope (L181-187) and the
+# 3.2 body table (rows 1-7, L199-205).  Both are listed here under the
+# pin's own line numbers; nothing in this block is a library addition.
+#
+#   3.1 envelope (L181-187):
+#     policy_revision (L181), schema_version (L182), base_digest (L183),
+#     terminal_content_digest (L184), predecessor_digest (L185),
+#     created_at (L186), producer (L187)
+#   3.2 body (L199-205):
+#     1 task (L199), 2 revision (L200), 3 config (L201), 4 cursor (L202),
+#     5 question (L203), 6 action (L204), 7 child (L205)
+#
+# On the library's document plane three of those names live somewhere other
+# than ``state`` on the adapted path, and each is admitted here by the line
+# that puts it there (all three stay in the state set as well, because each
+# is a pin field and a pin-shaped document carrying it in state is not an
+# extension):
+#   * ``policy_revision`` (pin 3.1 L181) is lifted to a top-level SCOPE key
+#     read by ``_require_scope_binding`` (the scope merge, ``as_document``);
+#     it is in both sets.
+#   * ``cursor`` (pin 3.2 #4 L202) is lifted to the dedicated top-level slot
+#     (``CheckpointManifest.cursor``); it is in both sets.
+#   * ``terminal_content_digest`` (pin 3.1 L184) is the library's ``digest``
+#     (recomputed, never carried); the pin's name stays in the state set so
+#     an adapted document that still carries it is not refused as an
+#     extension, which is what the L1 rule already assumes.
+#
+# The top-level sets are the library's own document shape (``as_document``):
+# the typed slots plus exactly the three scope keys the binding reads
+# (``tenant_id`` / ``task_id`` / ``policy_revision``).  The scope merge
+# (``document.update(self.scope)``) injects whatever the scope mapping
+# carries; this set is what closes that path.
+# --------------------------------------------------------------------------
+
+#: Pin 3.1 envelope fields (L181-187) + pin 3.2 body fields (L199-205):
+#: the closed ``state`` key set on the envelope plane.
+PINNED_STATE_FIELDS: frozenset[str] = frozenset(
+    {
+        # 3.1 envelope (L181-187)
+        "policy_revision",
+        "schema_version",
+        "base_digest",
+        "terminal_content_digest",
+        "predecessor_digest",
+        "created_at",
+        "producer",
+        # 3.2 body rows 1-7 (L199-205)
+        "task",
+        "revision",
+        "config",
+        "cursor",
+        "question",
+        "action",
+        "child",
+    }
+)
+
+#: The scope keys the binding reads (``_require_scope_binding``): the only
+#: names the scope merge may inject at the top level.
+PINNED_SCOPE_KEYS: tuple[str, ...] = ("tenant_id", "task_id", "policy_revision")
+
+#: Closed top-level key set for a checkpoint document (``as_document``).
+CHECKPOINT_DOCUMENT_FIELDS: frozenset[str] = frozenset(
+    {
+        "checkpoint_id",
+        "sequence",
+        "state",
+        "cursor",
+        "digest",
+        *PINNED_SCOPE_KEYS,
+    }
+)
+
+#: Closed top-level key set for a delta document (``as_document``).
+DELTA_DOCUMENT_FIELDS: frozenset[str] = frozenset(
+    {
+        "delta_id",
+        "sequence",
+        "base_checkpoint_id",
+        "predecessor_digest",
+        "changes",
+        "removals",
+        "digest",
+        *PINNED_SCOPE_KEYS,
+    }
+)
+
+
 class IncompleteContext(ValueError):
     """A checkpoint/delta chain cannot be trusted, so it is visibly incomplete.
 
@@ -272,6 +375,44 @@ def _require_scope_binding(
             raise IncompleteContext(f"document scope mismatch: {key}")
 
 
+def _require_closed_field_set(
+    document: Mapping[str, Any],
+    allowed: Mapping[str, frozenset[str]],
+) -> None:
+    """L3 (pin 3.2 L207-210; section 7 L284-305): the field set is closed.
+
+    A manifest whose digested content carries a key outside the pinned field
+    set carries "an unlisted or extension field" (section 7, row 7) and is
+    refused by name, here, before any canonicalisation and before the
+    trusted-base comparison -- an unknown key changes the digest, so a
+    refusal left to that comparison would name ``base_digest`` instead of
+    the key.  ``allowed`` maps each plane checked to its closed set: the
+    document's top level (the library's own ``as_document`` shape, which the
+    scope merge and raw-mapping acceptance both feed) and, on the envelope
+    plane only, ``state`` (where the pin's field set rides; the caller
+    supplies that entry only there, since native state is free-form).
+
+    This is a validation, not a deletion (section 7, closing law): the
+    function reads ``keys()`` and raises; it never pops, strips or edits the
+    document, so a refused document is left byte-for-byte as it arrived and
+    the digest a predecessor link referenced is untouched.  Deterministic
+    order: the first offending key in the document's own iteration order is
+    named, so a refusal is reproducible for a given document.
+    """
+    for plane, fields in allowed.items():
+        content = document if plane == "document" else document.get("state")
+        if not isinstance(content, Mapping):
+            continue
+        for key in content.keys():
+            if key not in fields:
+                raise IncompleteContext(
+                    "unlisted field: the manifest field set is closed "
+                    f"(pin 3.2 L207-210, section 7 L284-305): "
+                    f"match={key!r} is not a pinned field on the {plane} "
+                    "plane; adding a field requires a new schema_version"
+                )
+
+
 def _parts(path: str) -> list[str]:
     parts = path.split(".")
     if not all(parts):
@@ -453,13 +594,16 @@ def validate_checkpoint_manifest(
 ) -> str:
     """Validate the baseline against the trusted base; return its content digest.
 
-    Checks, in order: the pinned schema id, the scope binding, the base
-    identity and sequence, the self-digest (recomputed -- the carried
-    ``digest`` is only compared, never trusted), the envelope-plane field
-    rules (mandatory fields and the body ``task`` object), the base content
-    digest against the trusted handoff (which, on the envelope plane, is
-    also the carried ``terminal_content_digest``'s binding), and finally
-    the mandatory state schemas.
+    Checks, in order: the pinned schema id, the scope binding, the closed
+    field set (L3: every key of the digested document, and on the envelope
+    plane of ``state``, must be a pinned field; an unlisted key is refused
+    by name before anything is digested), the base identity and sequence,
+    the self-digest (recomputed -- the carried ``digest`` is only compared,
+    never trusted), the envelope-plane field rules (mandatory fields and
+    the body ``task`` object), the base content digest against the trusted
+    handoff (which, on the envelope plane, is also the carried
+    ``terminal_content_digest``'s binding), and finally the mandatory state
+    schemas.
     """
     _require_schema(handoff)
     document = (
@@ -468,16 +612,6 @@ def validate_checkpoint_manifest(
         else dict(checkpoint)
     )
     _require_scope_binding(document, handoff.scope)
-
-    expected_base = handoff.expected_base
-    if document.get("checkpoint_id") != expected_base.get("checkpoint_id"):
-        raise IncompleteContext("checkpoint identity does not match trusted base")
-    if document.get("sequence", 0) != expected_base.get("sequence"):
-        raise IncompleteContext("checkpoint sequence does not match trusted base")
-
-    computed = document_digest(document)
-    if document.get("digest") != computed:
-        raise IncompleteContext("checkpoint self-digest mismatch")
 
     # L1: a state carrying any pinned envelope field is on the envelope
     # plane, where the envelope's own field rules apply.  The native
@@ -497,6 +631,35 @@ def validate_checkpoint_manifest(
             "terminal_content_digest",
         )
     )
+
+    # L3 (rows 8/17): the closed-set refusal.  This is the ONE point every
+    # key-entry path converges on -- the scope merge (``as_document``'s
+    # ``document.update(self.scope)``), raw-mapping acceptance (``dict(
+    # checkpoint)`` above), and the re-copies ``validate_chain`` makes all
+    # land in ``document`` here -- and it sits before the self-digest, the
+    # canonicalisation it performs and the trusted-base comparison below,
+    # so an unlisted key is refused BY NAME instead of surfacing as a
+    # content mismatch.  The document is never edited: a refused document
+    # leaves with the key still in it (section 7: removal is a validation,
+    # not a deletion).  The state set rides only on the envelope plane,
+    # where the pin's field set applies; native state is free-form.
+    closed: dict[str, frozenset[str]] = {
+        "document": CHECKPOINT_DOCUMENT_FIELDS,
+    }
+    if envelope:
+        closed["state"] = PINNED_STATE_FIELDS
+    _require_closed_field_set(document, closed)
+
+    expected_base = handoff.expected_base
+    if document.get("checkpoint_id") != expected_base.get("checkpoint_id"):
+        raise IncompleteContext("checkpoint identity does not match trusted base")
+    if document.get("sequence", 0) != expected_base.get("sequence"):
+        raise IncompleteContext("checkpoint sequence does not match trusted base")
+
+    computed = document_digest(document)
+    if document.get("digest") != computed:
+        raise IncompleteContext("checkpoint self-digest mismatch")
+
     if envelope:
         # EDGE-20: schema_version is mandatory, and only an accepted
         # version validates at all.
@@ -739,6 +902,14 @@ def validate_delta_manifest(
     _require_schema(handoff)
     document = delta.as_document() if isinstance(delta, DeltaManifest) else dict(delta)
     _require_scope_binding(document, handoff.scope)
+
+    # L3 (rows 8/17): the same closed-set refusal at the delta's own
+    # convergence point (scope merge at ``as_document``, raw-mapping
+    # acceptance above, and the ``validate_chain`` re-copy), before the
+    # self-digest.  A delta has no envelope plane here -- its pinned body
+    # rides inside ``changes``, which the mandatory-projection rules check
+    # -- so only the document's top level is closed.
+    _require_closed_field_set(document, {"document": DELTA_DOCUMENT_FIELDS})
 
     if document.get("sequence") != previous_sequence + 1:
         raise IncompleteContext("noncontiguous delta sequence")
