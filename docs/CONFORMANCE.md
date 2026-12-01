@@ -41,8 +41,8 @@ a note.
 Row totals: 31 rules mapped -- 7 envelope (3.1), 9 body (3.2 table rows 1-7
 plus the two rules of the closing closed-set paragraph), 3 digest rules
 (4.2), 4 predecessor rules (4.3), 8 removal rules (section 7 table rows 1-7
-plus the removal-is-validation rule). Summary: 8 conforms, 7 differs,
-16 missing.
+plus the removal-is-validation rule). Summary: 10 conforms, 7 differs,
+14 missing.
 
 ## 3.1 The manifest envelope (pin lines 181-187) -- 7 rules
 
@@ -64,9 +64,9 @@ plus the removal-is-validation rule). Summary: 8 conforms, 7 differs,
 | 2. `revision`: object, required; `policy_revision` and `schema_version` mirrored from the envelope, plus `source_revision`; mirrored fields disagreeing with the envelope make the manifest invalid (L200) | none | missing | No `revision` object and no envelope-mirror agreement check anywhere in the library. |
 | 3. `config`: object, required; immutable, named, digest-covered value map; key set fixed by the W-2 store inventory, shape pinned here (L201) | none | missing | No `config` field; nothing binds, checks or digests a named configuration map. |
 | 4. `cursor`: object, required; `scope`, `position`, `epoch`; a cursor with no epoch or a superseded epoch is stale and must be rejected (L202) | manifest.py:121 (`CheckpointManifest.cursor`), manifest.py:129 (serialized into the digested document) | differs | A `cursor` exists and is digest-covered, but it is typed `Any`: no required `scope`/`position`/`epoch` subfields and no staleness or epoch-supersession rule. |
-| 5. `question`: object or null, conditional; present exactly when the work item has an open question; `question_id`, `asker`, `answerer`, `request_scope`, `state`, `answer` (L203) | none | missing | No `question` field and no conditional-presence predicate. |
+| 5. `question`: object or null, conditional; present exactly when the work item has an open question; `question_id`, `asker`, `answerer`, `request_scope`, `state` (`open` / `answered` / `withdrawn`), `answer` (L203) | manifest.py:613-651 (inside the envelope block: null is well-formed; a non-null value must be a Mapping carrying the six pinned subfields, and its `state` must be one of exactly `open` / `answered` / `withdrawn`; either refusal names the field) | conforms | -- |
 | 6. `action`: object, required; `action_id`, `kind`, `arguments_digest`, `dispatch_state`, `receipt_ref`; stable action ids (L204) | none | missing | No `action` field of any kind. |
-| 7. `child`: object or null, conditional; present exactly when a child is spawned; `child_id`, `child_kind`, `parent_manifest_digest`, `child_state`, `child_receipt_ref` (L205) | none | missing | No `child` field; the `parent_manifest_digest` link does not exist. |
+| 7. `child`: object or null, conditional; present exactly when a child is spawned; `child_id`, `child_kind`, `parent_manifest_digest`, `child_state` (`running` / `completed` / `failed` / `reaped`), `child_receipt_ref` (L205) | manifest.py:653-692 (inside the envelope block: null is well-formed; a non-null value must be a Mapping carrying the five pinned subfields, and its `child_state` must be one of exactly `running` / `completed` / `failed` / `reaped`; either refusal names the field) | conforms | -- |
 | 8a. closed set, coverage: every body field is inside the digest-covered content; no body field may be excluded from the content digest (L207-208) | manifest.py:88-98 (`document_digest` hashes every key except the digest key itself), manifest.py:124-134 and 182-194 (every typed field plus any scope keys are serialized into the digested document) | conforms | -- |
 | 8b. closed set, closure: the manifest field set is a closed set; a manifest may not carry a field outside it; adding a field requires a new `schema_version` (L208-210) | none | missing | Unknown fields are accepted and digested, not rejected -- the scope merge at manifest.py:131 and manifest.py:191 injects arbitrary keys into the digested document, and raw mappings are accepted at manifest.py:462-466 and manifest.py:511; no closed-set or `schema_version` gate exists. |
 
@@ -85,7 +85,7 @@ plus the removal-is-validation rule). Summary: 8 conforms, 7 differs,
 | Every manifest carries `predecessor_digest`: the terminal content digest of the manifest it follows, or null for the chain head (L245-246) | manifest.py:170 and 518-519 (deltas); chain head is `CheckpointManifest` at manifest.py:117-122 | differs | The rule holds for deltas; the head is modelled as a different manifest type with the field absent rather than an envelope field that is null. |
 | The chain is a hash-linked sequence: each manifest's `predecessor_digest` names the previous manifest's terminal content digest, and each manifest's `base_digest` names the trusted base it continues from (L247-249) | manifest.py:514-519 (contiguity, predecessor identity, predecessor digest), manifest.py:580-582 and 598-600 and 659-662 (each link validated against the previous link's recomputed digest), manifest.py:469-479 (the base continues from the trusted base) | conforms | Under the library's names: `predecessor_digest`, and the trusted base carried as `TrustedHandoff.expected_base` (manifest.py:232) rather than an envelope `base_digest`. |
 | A predecessor link resolving to a manifest whose stored terminal content digest does not equal the linking value is a broken link and makes the whole chain segment from that point untrusted (L250-253) | manifest.py:518-519 (the link value must equal the predecessor's recomputed content digest, not a stored claim), manifest.py:521-523 (a stored digest disagreeing with recomputed content is refused) | conforms | -- |
-| Restore must perform content/predecessor/terminal digest validation (T4.3 wording carried into the pin, L254-256) | manifest.py:521-523 (content/self digest), manifest.py:518-519 (predecessor), manifest.py:827-828 (terminal triple vs the trusted receipt) | conforms | The validation half only: restoration is T4.3 and is deliberately absent from this library (see `__init__.py:12-17`); no restore exists or is claimed here. |
+| Restore must perform content/predecessor/terminal digest validation (T4.3 wording carried into the pin, L254-256) | manifest.py:521-523 (content/self digest), manifest.py:518-519 (predecessor), manifest.py:861-862 (terminal triple vs the trusted receipt) | conforms | The validation half only: restoration is T4.3 and is deliberately absent from this library (see `__init__.py:12-17`); no restore exists or is claimed here. |
 
 ## 7. Explicit removals (pin lines 286-304) -- 8 rules
 
@@ -107,7 +107,7 @@ deletion.
 
 ## Summary
 
-- 31 pinned rules mapped, none skipped: 8 conforms, 7 differs, 16 missing.
+- 31 pinned rules mapped, none skipped: 10 conforms, 7 differs, 14 missing.
 - The library's digest spine (canonical serialization, self-excluding
   content digest, hash-linked predecessor chain, trusted base and terminal
   triples, refuse-not-repair) already conforms to pin sections 4.2 and 4.3
@@ -143,7 +143,7 @@ this decision; library changes for the GAP rows are separate work.
 Leaf L1 (2026-11-17) closes four of those GAP rows: the library boundary
 (manifest.py:500-542) now enforces the envelope mandatory-field rules
 `schema_version` (with accepted-version compatibility), `base_digest`
-(binding the trusted base via the recomputed comparison at manifest.py:660),
+(binding the trusted base via the recomputed comparison at manifest.py:694),
 `created_at` and `producer`, so their four pin tests pass; the other 18 GAP
 rows and the 5 ADAPTER-LIMIT rows are unchanged.
 Leaf L2 (2026-12-01) closes rows 6 and 2 of that GAP set in the same block:
@@ -169,10 +169,19 @@ so the scope equality and the trusted-base digest are checked against a
 base the refused document did not derive, and the tautology no longer
 holds. It is still not a runtime trust boundary: the trusted side in a test
 is built by the test, and this text keeps saying so. The `question` rule
-ships presence + shape only; the state-outside-the-pinned-set leg is split
-out as `test_body_question_state_outside_pinned_set_is_refused` and stays a
-GAP (strict xfail) because the allowed set for `question.state` is in the
-pin text, not in this repo.
+shipped presence + shape only at first; the state-outside-the-pinned-set
+leg is split out as `test_body_question_state_outside_pinned_set_is_refused`.
+Leaf L2 enum (2026-12-01) closes that leg under ruling
+c1op-171-enum-slices-20261201T1740Z: the allowed set for `question.state`
+(exactly `open` / `answered` / `withdrawn`, pin 3.2 #5 L203) and for
+`child.child_state` (exactly `running` / `completed` / `failed` / `reaped`,
+pin 3.2 #7 L205) are quoted into the library inside the same envelope
+block, so a present `question` or `child` carrying a value outside its set
+is refused naming the field while a MISSING one is still not refused. The
+split test passes with no xfail mark, and the child enum leg rides inside
+`test_body_child_conditional_and_well_formed`. Row 5 ends with "see section
+6.2"; the pin has no section 6.2 (section 6 is one mapping table with no
+subsections), so no cross-field rule rides along with the enum.
 
 Two rows name absences on the pin side, not library defects: the pin has
 no tenant field and no checkpoint identity of its own. The library renders

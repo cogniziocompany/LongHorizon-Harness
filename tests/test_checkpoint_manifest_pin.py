@@ -283,7 +283,7 @@ RULE_STATUS = {
         "CLOSED-BY-87773a3 (was ADAPTER-LIMIT): the boundary recomputes "
         "the digest and never carries the pin digest value, and the "
         "envelope trusted-base refusal now names terminal_content_digest "
-        "alongside base_digest (manifest.py:669-674), so the leg is "
+        "alongside base_digest (manifest.py:703-708), so the leg is "
         "refused with the pin's wording (native self-digest rule "
         "manifest.py:478-480)"
     ),
@@ -340,15 +340,16 @@ RULE_STATUS = {
         "child) with a per-test trusted source)"
     ),
     "test_body_question_state_outside_pinned_set_is_refused": (
-        "GAP: the allowed set for question.state is in the pin text "
-        "(w3-schema-version-compatibility-pin.md L203, "
-        "claude-code-teams@cognizio-overseer), not in this repo; the set "
-        "must be quoted into the library from the pin before this row can "
-        "be enforced.  The question rule ships presence + shape only "
-        "(manifest.py:613-635); the limbo leg rides inside state and is "
-        "refused only by the trusted-base comparison (manifest.py:669-674), "
-        "which never names question (easybutt0n-171: L2 rows 5 and 7 "
-        "(question, child) with a per-test trusted source)"
+        "ENFORCED: L2 row 5 enum -- the allowed set for question.state is "
+        "quoted into the library from the pin (w3-schema-version-"
+        "compatibility-pin.md L203, claude-code-teams@cognizio-overseer): "
+        "exactly open / answered / withdrawn.  A present question whose "
+        "state is outside that set is refused by the question rule "
+        "(manifest.py:613-651) naming question and state, against a "
+        "trusted handoff built from a fresh _head(question=<the well-formed "
+        "answered question>) -- never the document under test "
+        "(easybutt0n-171: L2 enum sets for question.state and child_state "
+        "(pin rows 5 and 7))"
     ),
     "test_body_action_mandatory_with_stable_action_id": (
         "ENFORCED: L2 row 6 -- state.action is a required Mapping carrying "
@@ -365,7 +366,14 @@ RULE_STATUS = {
         "against a trusted handoff built from a fresh _head(child=<the "
         "well-formed spawned child>) -- the positive leg's own document, "
         "never the document under test (easybutt0n-171: L2 rows 5 and 7 "
-        "(question, child) with a per-test trusted source)"
+        "(question, child) with a per-test trusted source).  L2 row 7 "
+        "enum: the allowed set for child_state is quoted into the library "
+        "from the pin (w3-schema-version-compatibility-pin.md L205, "
+        "claude-code-teams@cognizio-overseer) -- exactly running / "
+        "completed / failed / reaped -- and the limbo leg rides inside "
+        "this test, refused by the child rule (manifest.py:653-692) naming "
+        "child and child_state (easybutt0n-171: L2 enum sets for "
+        "question.state and child_state (pin rows 5 and 7))"
     ),
     "test_body_field_set_is_fully_digest_covered": (
         "ENFORCED: every body field rides inside state (or the cursor "
@@ -385,7 +393,7 @@ RULE_STATUS = {
         "by the native chain validation (manifest.py:478-480); the "
         "garbage-digest leg rides inside state, changes the recomputed "
         "digest, and is refused by the envelope trusted-base comparison "
-        "naming terminal_content_digest (manifest.py:669-674); the "
+        "naming terminal_content_digest (manifest.py:703-708); the "
         "missing leg is dropped by the boundary and covered by the native "
         "self-digest rule (manifest.py:478-480)"
     ),
@@ -425,10 +433,10 @@ RULE_STATUS = {
     "test_pos16_restore_side_validation_covers_content_predecessor_and_terminal": (
         "CLOSED-BY-87773a3 (was ADAPTER-LIMIT): the content-tamper leg is "
         "refused by the envelope trusted-base comparison with the pin's "
-        "terminal_content_digest wording (manifest.py:669-674); the "
+        "terminal_content_digest wording (manifest.py:703-708); the "
         "stored-digest-tamper leg is dropped by the boundary (the digest "
         "is recomputed, native self-digest rule manifest.py:478-480); the "
-        "native terminal rule is manifest.py:827-828"
+        "native terminal rule is manifest.py:861-862"
     ),
     # Batch 6: the section 7 removed-element rules (8).
     "test_neg26_removed_narrative_text_is_refused": (
@@ -830,8 +838,8 @@ def test_body_question_conditional_and_well_formed():
     the positive leg's own document, never the document under test
     (ENFORCED; see RULE_STATUS).  The state-outside-the-pinned-set leg is
     split out into
-    ``test_body_question_state_outside_pinned_set_is_refused`` (GAP: the
-    allowed set lives in the pin text, not in this repo).
+    ``test_body_question_state_outside_pinned_set_is_refused`` (ENFORCED:
+    the allowed set is quoted into the library from the pin).
     """
     head = _head()
     handoff = _adapter_handoff(
@@ -875,25 +883,19 @@ def test_body_question_conditional_and_well_formed():
     assert summary.terminal_digest == _adapt_pinned_to_library(answered)["digest"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="GAP: the allowed set for question.state is in the pin text "
-    "(w3-schema-version-compatibility-pin.md L203, "
-    "claude-code-teams@cognizio-overseer), not in this repo; the set must "
-    "be quoted into the library from the pin before this row can be "
-    "enforced.",
-)
 def test_body_question_state_outside_pinned_set_is_refused():
     """3.2 #5 L203: a question whose ``state`` is outside the pinned set is
     refused.
 
     Split out of ``test_body_question_conditional_and_well_formed`` by
-    ruling c1op-171-rows57-gate-ii-a-20261201T1710Z (E): the question rule
-    ships presence + shape only, and the allowed set for ``question.state``
-    is in the pin text, not in this repo, so this leg cannot be enforced
-    yet.  The leg is byte-identical to the one it leaves behind; it rides
-    inside ``state`` and today is refused only by the trusted-base
-    comparison, which never names ``question`` (GAP; see RULE_STATUS).
+    ruling c1op-171-rows57-gate-ii-a-20261201T1710Z (E).  The leg is
+    byte-identical to the one it leaves behind; it rides inside ``state``.
+    The allowed set for ``question.state`` (exactly ``open`` / ``answered``
+    / ``withdrawn``) is now quoted into the library from the pin under
+    ruling c1op-171-enum-slices-20261201T1740Z, so the question rule
+    refuses the limbo leg naming ``question`` and ``state`` against a
+    trusted handoff built from a fresh well-formed answered question --
+    never the document under test (ENFORCED; see RULE_STATUS).
     """
     head = _head()
     handoff = _adapter_handoff(
@@ -965,6 +967,11 @@ def test_body_child_conditional_and_well_formed():
     refuses a malformed object naming the field, against a trusted handoff
     built from a fresh well-formed spawned child -- the positive leg's own
     document, never the document under test (ENFORCED; see RULE_STATUS).
+    The enum leg (ruling c1op-171-enum-slices-20261201T1740Z): a present
+    child whose ``child_state`` is outside the pinned set (exactly
+    ``running`` / ``completed`` / ``failed`` / ``reaped``, quoted into the
+    library from the pin) is refused naming ``child``, same shape as the
+    question limbo leg.
     """
     head = _head()
     handoff = _adapter_handoff(
@@ -989,6 +996,18 @@ def test_body_child_conditional_and_well_formed():
     )
     with pytest.raises(IncompleteContext, match="child"):
         validate_checkpoint_manifest(_adapt_pinned_to_library(partial), handoff)
+
+    bad_state = _head(
+        child={
+            "child_id": "c-1",
+            "child_kind": "subtask",
+            "parent_manifest_digest": "sha256:" + "2" * 64,
+            "child_state": "limbo",
+            "child_receipt_ref": "rcpt-c-1",
+        }
+    )
+    with pytest.raises(IncompleteContext, match="child"):
+        validate_checkpoint_manifest(_adapt_pinned_to_library(bad_state), handoff)
 
     spawned = _head(
         child={
