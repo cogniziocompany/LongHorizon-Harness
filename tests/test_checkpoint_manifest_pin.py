@@ -1838,7 +1838,7 @@ def _adapt_pinned_to_library(pinned: dict) -> dict:
     * the digest is recomputed the library's way: field name ``digest``
       (the pin calls it ``terminal_content_digest``) and value from
       ``with_digest()`` -- sha256 over canonical-json/v1 of the document
-      with its own ``digest`` key excluded (manifest.py[def with_digest(self) -> "CheckpointManifest":]).
+      with its own ``digest`` key excluded (manifest.py[def document_digest]).
     """
     task_object = pinned.get("task")
     scope = {
