@@ -1816,7 +1816,7 @@ def _adapt_pinned_to_library(pinned: dict) -> dict:
     base, and a self-digest under the library's field name.
 
     * ``policy_revision`` (pin envelope) is promoted to a top-level scope
-      key, where ``_require_scope_binding`` reads it (manifest.py L268-272).
+      key, where ``_require_scope_binding`` reads it (manifest.py[def _require_scope_binding(]).
       A pinned document with the field deleted crosses with the key absent
       (``None``), not as a crash: the refusal is the library's to make, so
       the leg reaches validation and is refused there, naming the field.
@@ -1828,7 +1828,7 @@ def _adapt_pinned_to_library(pinned: dict) -> dict:
     * ``checkpoint_id``/``sequence`` have no pinned form either; they come
       from the trusted base the pinned handoff declares.
     * ``cursor`` (pin body #4) rides in the library document's dedicated
-      ``cursor`` slot (``CheckpointManifest.cursor``, manifest.py L121).
+      ``cursor`` slot (``CheckpointManifest.cursor``, manifest.py[cursor: Any = None]).
     * every remaining pinned field -- envelope ``schema_version``,
       ``base_digest``, ``predecessor_digest``, ``created_at``, ``producer``
       and body ``task``, ``revision``, ``config``, ``question``, ``action``,
@@ -1838,7 +1838,7 @@ def _adapt_pinned_to_library(pinned: dict) -> dict:
     * the digest is recomputed the library's way: field name ``digest``
       (the pin calls it ``terminal_content_digest``) and value from
       ``with_digest()`` -- sha256 over canonical-json/v1 of the document
-      with its own ``digest`` key excluded (manifest.py L88-98).
+      with its own ``digest`` key excluded (manifest.py[def document_digest]).
     """
     task_object = pinned.get("task")
     scope = {
