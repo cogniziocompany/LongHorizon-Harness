@@ -80,9 +80,11 @@ import pytest
 from lh_harness.checkpoint import (
     ChainSummary,
     CheckpointManifest,
+    DeltaManifest,
     IncompleteContext,
     TrustedHandoff,
     canonical_bytes,
+    document_digest,
     validate_chain,
     validate_checkpoint_manifest,
 )
@@ -383,10 +385,12 @@ RULE_STATUS = {
     ),
     # Batch 4: the 3.2 closed-set rule and the 4.2 digest rules.
     "test_neg26_body_field_set_is_closed_unlisted_field_refused": (
-        "GAP: the closed-set scan is not native -- an unlisted field "
-        "crosses inside state with no rule refusing it; would live at a "
-        "state-field allowlist beside require_mandatory "
-        "(manifest.py:481-484)"
+        "ENFORCED: L3 row 8 -- the closed-set rule (manifest.py "
+        "_require_closed_field_set, at the convergence point before the "
+        "self-digest) refuses an unlisted state key BY NAME with the "
+        "closed-set message, never the trusted-base fall-through "
+        "(easybutt0n-171: L3 closed-set rule for unnamed and extension "
+        "fields (rows 8/17))"
     ),
     "test_pos05_digest_covers_full_content_except_the_digest_field_itself": (
         "CLOSED-BY-87773a3 (was ADAPTER-LIMIT): the honest leg is enforced "
@@ -440,9 +444,11 @@ RULE_STATUS = {
     ),
     # Batch 6: the section 7 removed-element rules (8).
     "test_neg26_removed_narrative_text_is_refused": (
-        "GAP: no rule scans state values for narrative text; would live at "
-        "a removed-element scan beside require_mandatory "
-        "(manifest.py:481-484)"
+        "ENFORCED: L3 -- the narrative field is its own key outside the "
+        "pinned set, so the closed-set rule refuses it naming summary "
+        "(same mechanism as row 7); narrative INSIDE a pinned free-string "
+        "field is a value scan, not yet a rule (easybutt0n-171: L3 "
+        "closed-set rule for unnamed and extension fields (rows 8/17))"
     ),
     "test_neg26_removed_secret_material_is_refused": (
         "GAP: no rule scans state values for secret material; would live "
@@ -460,27 +466,33 @@ RULE_STATUS = {
         "(manifest.py:481-484)"
     ),
     "test_neg26_removed_host_or_session_identifiers_are_refused": (
-        "GAP: no rule scans state keys/values for host or session "
-        "identifiers; would live at a removed-element scan beside "
-        "require_mandatory (manifest.py:481-484)"
+        "ENFORCED: L3 -- host and session_id are their own keys outside "
+        "the pinned set; the closed-set rule refuses naming host "
+        "(same mechanism as row 7) (easybutt0n-171: L3 closed-set rule "
+        "for unnamed and extension fields (rows 8/17)); "
+        "key form enforced; the same element inside a pinned free-value field is a value scan this layer does not perform, see rows 12-14"
     ),
     "test_neg26_removed_embedded_predecessor_content_is_refused": (
-        "GAP: no rule refuses an embedded predecessor document inside "
-        "state; would live at a removed-element scan beside "
-        "require_mandatory (manifest.py:481-484)"
+        "ENFORCED: L3 -- the embedded predecessor is its own key "
+        "(predecessor) outside the pinned set; the closed-set rule "
+        "refuses naming it (same mechanism as row 7) (easybutt0n-171: "
+        "L3 closed-set rule for unnamed and extension fields (rows 8/17)); "
+        "key form enforced; the same element inside a pinned free-value field is a value scan this layer does not perform, see rows 12-14"
     ),
     "test_neg26_removed_unlisted_or_extension_field_is_refused": (
-        "GAP: the closed-set scan is not native -- an unlisted or "
-        "extension field crosses inside state and validates, and the "
-        "future-schema leg has no version gate; would live at a "
-        "state-field allowlist beside require_mandatory "
-        "(manifest.py:481-484)"
+        "ENFORCED: L3 row 17 -- section 7's seventh row IS the closed set "
+        "(pin 3.2 L207-210); the extension key is refused BY NAME by the "
+        "same rule as row 8, and the future-schema leg without an "
+        "extension is still refused by the L1 version gate naming "
+        "schema_version (easybutt0n-171: L3 closed-set rule for unnamed "
+        "and extension fields (rows 8/17))"
     ),
     "test_edge20_removal_is_validation_not_deletion": (
-        "GAP: no removed-element rule fires, so the offending document is "
-        "not refused and the non-mutation assertion never runs; the "
-        "validation-not-deletion rule would live beside "
-        "require_mandatory (manifest.py:481-484)"
+        "ENFORCED: L3 -- the offending host field is refused BY NAME by "
+        "the closed-set rule and the non-mutation assertion runs and "
+        "holds: the refused document equals its pristine copy and the "
+        "key is still in it (easybutt0n-171: L3 closed-set rule for "
+        "unnamed and extension fields (rows 8/17))"
     ),
 }
 
@@ -1248,29 +1260,56 @@ def test_body_field_set_is_fully_digest_covered():
             validate_checkpoint_manifest(adapted_mutated, mutated_handoff)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="GAP: the closed-set scan is not native -- an unlisted field "
-    "crosses inside state and validates (would live at a state-field "
-    "allowlist beside require_mandatory, manifest.py:481-484)",
-)
+CLOSED_SET_MESSAGE = "unlisted field: the manifest field set is closed"
+TRUSTED_BASE_MESSAGE = "checkpoint content does not match trusted base"
+
+
+def _refusal(document, handoff) -> str:
+    """The message ``validate_checkpoint_manifest`` refuses ``document`` with.
+
+    A helper for the L3 rows: it fails the test if the document is NOT
+    refused, and returns the message so the caller can assert on it -- in
+    particular that it is the closed-set message naming the key and NOT the
+    trusted-base message (the fall-through an unlisted key would otherwise
+    take, since an unknown key changes the digest).
+    """
+    with pytest.raises(IncompleteContext) as excinfo:
+        validate_checkpoint_manifest(document, handoff)
+    return str(excinfo.value)
+
+
 def test_neg26_body_field_set_is_closed_unlisted_field_refused():
     """3.2 8b L208-210: the manifest field set is a closed set.
 
     A field outside the pinned set is refused, whatever its shape; adding a
     field requires a new schema_version, not an extension of this one.
-    Adapted: the unlisted field crosses inside ``state`` and the adapted
-    document validates against its own derived handoff -- the closed-set
-    scan is not native (GAP; see RULE_STATUS).
+    Adapted: the unlisted field crosses inside ``state`` verbatim
+    (``_adapt_pinned_to_library`` drops nothing) and the library's
+    closed-set rule (manifest.py ``_require_closed_field_set``, called at
+    the convergence point before the self-digest) refuses it BY NAME.  The
+    assertion is deliberately on the closed-set message and
+    ``match='evidence_bundle'``: the same document, refused only by the
+    trusted-base comparison, would be the wrong mechanism -- an unknown key
+    changes the digest, so "refused" alone proves nothing (ENFORCED: L3
+    rows 8/17, spec c1op-171-rows817-spec-20261201T2203Z).
     """
     head = _head()
 
     extra = _head(evidence_bundle={"note": "not a pinned field"})
     adapted_extra = _adapt_pinned_to_library(extra)
-    with pytest.raises(IncompleteContext, match="unlisted"):
-        validate_checkpoint_manifest(
-            adapted_extra, _adapter_handoff(_head())
-        )
+    assert "evidence_bundle" in adapted_extra["state"]
+    message = _refusal(adapted_extra, _adapter_handoff(_head()))
+    assert CLOSED_SET_MESSAGE in message
+    assert "match='evidence_bundle'" in message
+    assert TRUSTED_BASE_MESSAGE not in message
+
+    # A differently shaped extension (a scalar, an empty object) is the
+    # same offence and is named the same way.
+    for shape in (1, {}, ["x"]):
+        scalar = _adapt_pinned_to_library(_head(evidence_bundle=shape))
+        message = _refusal(scalar, _adapter_handoff(_head()))
+        assert "match='evidence_bundle'" in message
+        assert TRUSTED_BASE_MESSAGE not in message
 
 
 # --------------------------------------------------------------------------
@@ -1519,22 +1558,25 @@ def test_pos16_restore_side_validation_covers_content_predecessor_and_terminal()
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="GAP: no rule scans state values for narrative text (would "
-    "live at a removed-element scan beside require_mandatory, "
-    "manifest.py:481-484)",
-)
 def test_neg26_removed_narrative_text_is_refused():
     """Section 7 L293: free-form narrative or summary text is removed.
 
-    Adapted: the narrative field crosses inside ``state`` with no rule
-    scanning for it (GAP; see RULE_STATUS).
+    Adapted: the narrative field crosses inside ``state`` as its own key,
+    the pin's field set has no slot for it, and the library's closed-set
+    rule (pin 3.2 L207-210; section 7 L284-305) refuses it BY NAME -- this
+    is section 7's seventh row (the closed set) refusing its first, which
+    is the same mechanism the M4 test records.  The refusal names the key
+    with the closed-set message, never the trusted-base fall-through
+    (ENFORCED: L3 rows 8/17, spec c1op-171-rows817-spec-20261201T2203Z).
+    What is NOT scanned is narrative text placed inside a pinned free-string
+    field (a value scan, row 12's status).
     """
     narrative = _head(summary="the run went well and everyone was happy")
     adapted = _adapt_pinned_to_library(narrative)
-    with pytest.raises(IncompleteContext, match="narrative"):
-        validate_checkpoint_manifest(adapted, _adapter_handoff(_head()))
+    message = _refusal(adapted, _adapter_handoff(_head()))
+    assert CLOSED_SET_MESSAGE in message
+    assert "match='summary'" in message
+    assert TRUSTED_BASE_MESSAGE not in message
 
 
 @pytest.mark.xfail(
@@ -1612,87 +1654,117 @@ def test_neg26_removed_threshold_or_slo_values_are_refused():
         validate_checkpoint_manifest(adapted, _adapter_handoff(_head()))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="GAP: no rule scans state keys/values for host or session "
-    "identifiers (would live at a removed-element scan beside "
-    "require_mandatory, manifest.py:481-484)",
-)
 def test_neg26_removed_host_or_session_identifiers_are_refused():
     """Section 7 L297: host identifiers, node names or session identifiers
     are removed; the manifest is environment-independent.
 
-    Adapted: the identifiers ride inside ``state`` with no rule scanning
-    for them (GAP; see RULE_STATUS).
+    Adapted: ``host`` and ``session_id`` cross inside ``state`` as their
+    own keys, the pin's field set has no slot for either, and the
+    closed-set rule refuses the first by NAME with the closed-set message
+    -- the trusted-base fall-through is explicitly excluded (ENFORCED: L3
+    rows 8/17; the same mechanism as row 7, which is what section 7's
+    closing paragraph makes of every removed element that is not a
+    pinned field).
     """
     identified = _head(host="worker-7", session_id="s-9")
     adapted = _adapt_pinned_to_library(identified)
-    with pytest.raises(IncompleteContext, match="host"):
-        validate_checkpoint_manifest(adapted, _adapter_handoff(_head()))
+    message = _refusal(adapted, _adapter_handoff(_head()))
+    assert CLOSED_SET_MESSAGE in message
+    assert "match='host'" in message
+    assert TRUSTED_BASE_MESSAGE not in message
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="GAP: no rule refuses an embedded predecessor document inside "
-    "state (would live at a removed-element scan beside "
-    "require_mandatory, manifest.py:481-484)",
-)
 def test_neg26_removed_embedded_predecessor_content_is_refused():
     """Section 7 L298: linking is by digest only; the predecessor's content
     itself is removed.
 
-    Adapted: the embedded predecessor rides inside ``state`` with no rule
-    refusing it (GAP; see RULE_STATUS).
+    Adapted: the embedded predecessor document crosses as its own key
+    (``predecessor``) inside ``state``, outside the pinned field set, and
+    the closed-set rule refuses it naming the key (ENFORCED: L3 rows 8/17;
+    same mechanism as row 7).  Linking remains by digest: the pinned
+    ``predecessor_digest`` envelope field is what the pin admits, and it
+    is in the closed set.
     """
     head = _head()
     embedding = _delta(head["terminal_content_digest"], 1)
     embedding["predecessor"] = dict(head)
     embedding["terminal_content_digest"] = _pinned_digest(embedding)
     adapted = _adapt_pinned_to_library(embedding)
-    with pytest.raises(IncompleteContext, match="predecessor content"):
-        validate_checkpoint_manifest(adapted, _adapter_handoff(_head()))
+    message = _refusal(adapted, _adapter_handoff(_head()))
+    assert CLOSED_SET_MESSAGE in message
+    assert "match='predecessor'" in message
+    assert TRUSTED_BASE_MESSAGE not in message
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="GAP: the closed-set scan is not native and there is no version "
-    "gate (would live at a state-field allowlist beside require_mandatory, "
-    "manifest.py:481-484)",
-)
 def test_neg26_removed_unlisted_or_extension_field_is_refused():
     """Section 7 L299: an unlisted or extension field is removed; any
     extension requires a new schema_version.
 
-    Adapted: the extension field crosses inside ``state`` and validates,
-    and the future-schema leg has no version gate to refuse it (GAP; see
-    RULE_STATUS).
+    Adapted: the extension field crosses inside ``state`` verbatim and the
+    library's closed-set rule (pin 3.2 L207-210, restated as section 7's
+    seventh removed element) refuses it BY NAME with the closed-set
+    message, not the trusted-base fall-through.  This is the SAME
+    mechanism as row 8 (3.2 8b): section 7's seventh row is rule A's
+    closed set restated as a removal, so the field set has no slot for
+    ``x_extension`` and the unknown-key refusal is what the pin asks for
+    (ENFORCED: L3 rows 8/17, spec c1op-171-rows817-spec-20261201T2203Z).
+
+    The future-schema leg: a manifest declaring an unaccepted
+    ``schema_version`` is refused by the L1 version gate (``schema_version``
+    named) when it carries no extension; when it carries one too, the
+    closed-set refusal fires first and names the KEY, which is the pin's
+    own order of law -- "any extension requires a new schema_version" is
+    the reason the extension is refused, and the version gate is what
+    refuses the version.  Both legs are asserted so the version gate is
+    proven to survive the closed-set rule.
     """
     extension = _head(x_extension=1)
     adapted = _adapt_pinned_to_library(extension)
-    with pytest.raises(IncompleteContext, match="unlisted"):
-        validate_checkpoint_manifest(adapted, _adapter_handoff(_head()))
+    message = _refusal(adapted, _adapter_handoff(_head()))
+    assert CLOSED_SET_MESSAGE in message
+    assert "match='x_extension'" in message
+    assert TRUSTED_BASE_MESSAGE not in message
 
+    # A future schema_version WITHOUT an extension is the version gate's
+    # to refuse, naming schema_version.
+    future_only = _head(
+        schema_version="w3-f12-manifest/v2",
+        revision={
+            "policy_revision": POLICY_REVISION,
+            "schema_version": "w3-f12-manifest/v2",
+            "source_revision": "35ea475f",
+        },
+    )
+    message = _refusal(
+        _adapt_pinned_to_library(future_only), _adapter_handoff(_head())
+    )
+    assert "schema_version" in message
+    assert CLOSED_SET_MESSAGE not in message
+
+    # The future schema_version WITH an extension: refused by name, the
+    # extension key first; never the trusted-base fall-through.
     future = _head(schema_version="w3-f12-manifest/v2", x_extension=1)
     adapted_future = _adapt_pinned_to_library(future)
-    with pytest.raises(IncompleteContext, match="schema_version"):
-        validate_checkpoint_manifest(
-            adapted_future, _adapter_handoff(_head())
-        )
+    message = _refusal(adapted_future, _adapter_handoff(_head()))
+    assert CLOSED_SET_MESSAGE in message
+    assert "match='x_extension'" in message
+    assert TRUSTED_BASE_MESSAGE not in message
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="GAP: no removed-element rule fires, so the offending document "
-    "is not refused and the non-mutation check never runs (would live "
-    "beside require_mandatory, manifest.py:481-484)",
-)
 def test_edge20_removal_is_validation_not_deletion():
     """Section 7 L301-304: a manifest carrying a removed element is refused,
     never edited to strip the element (editing would change its digest and
     break the link that referenced it).
 
-    Adapted: the offending host field rides inside ``state`` with no rule
-    refusing it, so the refusal leg never fires (GAP; see RULE_STATUS).
+    Adapted: the offending ``host`` field crosses inside ``state`` and the
+    closed-set rule refuses it BY NAME; the non-mutation assertion then
+    runs and holds -- the refused document equals its pristine deep copy,
+    so the library refused it without stripping the element (ENFORCED: L3
+    rows 8/17; removal is a validation, not a deletion).  The refusal
+    message is the closed-set one naming ``host``; the library has no
+    separate "removed element" wording because section 7's seventh row
+    makes every removed element that is not a pinned field an unlisted
+    field.
     """
     head = _head()
     offending = _delta(head["terminal_content_digest"], 1)
@@ -1701,9 +1773,14 @@ def test_edge20_removal_is_validation_not_deletion():
     pristine = json.loads(json.dumps(offending))
 
     adapted = _adapt_pinned_to_library(offending)
-    with pytest.raises(IncompleteContext, match="removed element"):
-        validate_checkpoint_manifest(adapted, _adapter_handoff(_head()))
+    message = _refusal(adapted, _adapter_handoff(_head()))
+    assert CLOSED_SET_MESSAGE in message
+    assert "match='host'" in message
+    assert TRUSTED_BASE_MESSAGE not in message
     assert offending == pristine, "refusal must not strip or mutate the document"
+    assert adapted["state"]["host"] == "worker-7", (
+        "the refusal must leave the element in the adapted document too"
+    )
 
 
 # --------------------------------------------------------------------------
@@ -1850,6 +1927,362 @@ def test_positive_control_adapted_document_validates():
 
 
 # --------------------------------------------------------------------------
+# L3 (rows 8/17): the closed-set rule at its convergence point, and the
+# section 7 status tests.
+#
+# Spec c1op-171-rows817-spec-20261201T2203Z.  Rows 8 and 17 are enforced by
+# the library's ``_require_closed_field_set`` (manifest.py), called at the
+# ONE point every key-entry path converges on -- after the scope merge
+# (``as_document``'s ``document.update(self.scope)``), after raw-mapping
+# acceptance (``dict(checkpoint)``) and after the ``validate_chain``
+# re-copies -- and BEFORE the self-digest (canonicalisation) and the
+# trusted-base comparison.  The tests below prove the placement (one per
+# bypass path), the non-mutation law, and the status of section 7 rows
+# 11-16 and 18.
+# --------------------------------------------------------------------------
+
+
+def _scope_path_document(extra_scope_key, extra_scope_value="x"):
+    """An envelope-plane checkpoint carrying an unknown key via the SCOPE merge.
+
+    The key is injected through ``CheckpointManifest.scope``, which
+    ``as_document`` merges into the digested document (``document.update(
+    self.scope)``) -- the bypass path a check placed only on ``state`` would
+    miss.  The trusted handoff is built from THIS document's own digest so
+    the only possible refusal is the closed-set one: if the library did not
+    close the scope path, the document would validate (its self-digest and
+    trusted base agree), and if the check were placed only on ``state`` the
+    scope key would escape it.
+    """
+    pinned = _head()
+    scope = {
+        "tenant_id": ADAPTER_TENANT_ID,
+        "task_id": TASK_ID,
+        "policy_revision": POLICY_REVISION,
+        extra_scope_key: extra_scope_value,
+    }
+    state = {
+        key: value
+        for key, value in pinned.items()
+        if key not in ("policy_revision", "cursor")
+    }
+    checkpoint = CheckpointManifest(
+        checkpoint_id=ADAPTER_BASE_CHECKPOINT_ID,
+        sequence=ADAPTER_BASE_SEQUENCE,
+        state=json.loads(json.dumps(state)),
+        scope=scope,
+        cursor=json.loads(json.dumps(pinned["cursor"])),
+    ).with_digest()
+    document = checkpoint.as_document()
+    assert extra_scope_key in document, "the scope merge must carry the key"
+    assert extra_scope_key not in document["state"]
+    handoff = TrustedHandoff(
+        scope={
+            "tenant_id": document["tenant_id"],
+            "task_id": document["task_id"],
+            "policy_revision": document["policy_revision"],
+        },
+        required_state_schemas={},
+        expected_base={
+            "checkpoint_id": document["checkpoint_id"],
+            "sequence": document["sequence"],
+            "digest": document["digest"],
+        },
+        expected_terminal={
+            "delta_id": document["checkpoint_id"],
+            "sequence": document["sequence"],
+            "digest": document["digest"],
+        },
+    )
+    return document, handoff
+
+
+def test_l3_closed_set_refuses_an_unknown_key_arriving_via_the_scope_merge():
+    """M2 proof: a closed-set check placed only on ``state`` (or after the
+    scope merge) lets a scope-injected key escape.
+
+    ``rogue_scope_key`` arrives through ``CheckpointManifest.scope`` and the
+    ``as_document`` merge, never through ``state``.  The trusted base is
+    this document's own digest, so the ONLY refusal available is the
+    closed-set rule; it must name the key on the document plane.
+    """
+    document, handoff = _scope_path_document("rogue_scope_key")
+    message = _refusal(document, handoff)
+    assert CLOSED_SET_MESSAGE in message
+    assert "match='rogue_scope_key'" in message
+    assert "document plane" in message
+    assert TRUSTED_BASE_MESSAGE not in message
+
+
+def test_l3_closed_set_refuses_an_unknown_key_arriving_via_a_raw_mapping():
+    """The raw-mapping path: ``dict(checkpoint)`` accepts any mapping whole,
+    so the check must close the document plane for raw mappings too."""
+    adapted = _adapt_pinned_to_library(_head())
+    raw = dict(adapted)
+    raw["unlisted_top_level"] = 1
+    # Re-digest so the self-digest agrees and the trusted base is this very
+    # document: again the only possible refusal is the closed-set one.
+    raw["digest"] = document_digest(raw)
+    handoff = TrustedHandoff(
+        scope={
+            "tenant_id": raw["tenant_id"],
+            "task_id": raw["task_id"],
+            "policy_revision": raw["policy_revision"],
+        },
+        required_state_schemas={},
+        expected_base={
+            "checkpoint_id": raw["checkpoint_id"],
+            "sequence": raw["sequence"],
+            "digest": raw["digest"],
+        },
+        expected_terminal={
+            "delta_id": raw["checkpoint_id"],
+            "sequence": raw["sequence"],
+            "digest": raw["digest"],
+        },
+    )
+    message = _refusal(raw, handoff)
+    assert CLOSED_SET_MESSAGE in message
+    assert "match='unlisted_top_level'" in message
+    assert TRUSTED_BASE_MESSAGE not in message
+
+
+def test_l3_closed_set_refuses_an_unknown_scope_key_on_a_delta():
+    """The delta's convergence point: ``DeltaManifest.scope`` merges into the
+    delta document the same way, and ``validate_chain`` re-copies it."""
+    base = _adapt_pinned_to_library(_head())
+    base_handoff = _adapter_handoff(_head())
+    delta = DeltaManifest(
+        delta_id="d-1",
+        sequence=1,
+        base_checkpoint_id=base["checkpoint_id"],
+        predecessor_digest=base["digest"],
+        changes={},
+        removals=(),
+        scope={
+            "tenant_id": ADAPTER_TENANT_ID,
+            "task_id": TASK_ID,
+            "policy_revision": POLICY_REVISION,
+            "delta_scope_key": "x",
+        },
+    ).with_digest()
+    document = delta.as_document()
+    assert "delta_scope_key" in document
+    message = _refusal_delta(document, base_handoff, base)
+    assert CLOSED_SET_MESSAGE in message
+    assert "match='delta_scope_key'" in message
+
+
+def _refusal_delta(document, handoff, base) -> str:
+    """Refuse ``document`` (a delta) through ``validate_chain``; return the message."""
+    with pytest.raises(IncompleteContext) as excinfo:
+        validate_chain(base, [document], handoff=handoff)
+    return str(excinfo.value)
+
+
+def test_l3_removal_is_a_validation_not_a_deletion_the_document_is_not_mutated():
+    """M3 proof: the refusal must not strip the key or change the digest.
+
+    Pin section 7 closing law (L301-304): a manifest carrying a removed
+    element is refused, never edited to strip it.  The offending document is
+    deep-copied before validation; after the refusal the input's keys, its
+    content and its digest are asserted unchanged and the key still present.
+    A library that STRIPPED the key instead of refusing would fail the
+    key-still-present assertion (and, if it stripped before digesting, the
+    digest-unchanged assertion).
+    """
+    offending = _head(evidence_bundle={"note": "not a pinned field"})
+    adapted = _adapt_pinned_to_library(offending)
+    before = json.loads(json.dumps(adapted))
+    before_digest = document_digest(adapted)
+
+    message = _refusal(adapted, _adapter_handoff(_head()))
+    assert CLOSED_SET_MESSAGE in message
+
+    assert adapted == before, "refusal must not mutate the adapted document"
+    assert "evidence_bundle" in adapted["state"], (
+        "refusal must not strip the offending key (removal is a validation, "
+        "not a deletion)"
+    )
+    assert set(adapted["state"].keys()) == set(before["state"].keys())
+    assert document_digest(adapted) == before_digest
+    assert adapted["digest"] == before["digest"]
+    # The pinned input the adapter read is untouched as well.
+    assert offending == _head(evidence_bundle={"note": "not a pinned field"})
+
+
+def test_l3_m4_a_named_section_7_element_is_refused_by_name():
+    """M4: a KNOWN section 7 removed element that is not an unknown key in
+    the library's eyes -- the narrative ``summary`` field -- is refused BY
+    NAME.  On this boundary the pin's field set has no slot for ``summary``
+    (3.2 body rows 1-7 are task/revision/config/cursor/question/action/
+    child), so section 7 row 1 is the SAME mechanism as row 7: the closed
+    set refuses it, naming ``summary``.  The test says so.
+    """
+    narrative = _head(summary="the run went well and everyone was happy")
+    adapted = _adapt_pinned_to_library(narrative)
+    message = _refusal(adapted, _adapter_handoff(_head()))
+    assert CLOSED_SET_MESSAGE in message
+    assert "match='summary'" in message
+    assert TRUSTED_BASE_MESSAGE not in message
+
+
+# --------------------------------------------------------------------------
+# Section 7 rows 11-16 and 18: one STATUS test per row.
+#
+# Each test proves the status CONFORMANCE.md claims for its row:
+#   * refused-by-name -- the element is an unknown key on this boundary and
+#     the closed-set rule refuses it (the same mechanism as row 7);
+#   * a named library field, not removable at this layer -- the element can
+#     only arrive INSIDE a pinned free-value field, which is a value scan
+#     the library does not perform (a later slice), so the status is
+#     "differs" with that reason;
+#   * cannot arrive through this adapter -- the adapter's shape cannot
+#     express the element at all.
+# --------------------------------------------------------------------------
+
+
+def test_l3_status_row11_narrative_text_is_refused_by_name():
+    """Section 7 row 1 (L293): free-form narrative / summary text.
+
+    Status: REFUSED-BY-NAME when it arrives as its own key (the closed set
+    has no slot for it -- same mechanism as row 7).  The pin test
+    ``test_neg26_removed_narrative_text_is_refused`` carries exactly this
+    shape (``_head(summary=...)``), so the row is enforced on this
+    boundary.  What is NOT scanned is narrative text placed INSIDE a pinned
+    free-string field; that is a value scan (see row 12).
+    """
+    adapted = _adapt_pinned_to_library(_head(summary="free text"))
+    message = _refusal(adapted, _adapter_handoff(_head()))
+    assert "match='summary'" in message
+
+
+def test_l3_status_row12_secret_material_is_a_value_inside_a_pinned_field():
+    """Section 7 row 2 (L294): secret material, credential or private key
+    material.
+
+    Status: DIFFERS -- the secret in the pin test sits INSIDE a pinned
+    free-string field (``action.receipt_ref``), so it is a named library
+    field carrying a value the library does not scan; the closed-set rule
+    (a KEY rule) does not and must not refuse a pinned key.  The document
+    therefore validates on this boundary, which is the status claimed.
+    """
+    secret = _head(
+        action={
+            "action_id": "act-1",
+            "kind": "checkpoint",
+            "arguments_digest": "sha256:" + "1" * 64,
+            "dispatch_state": "completed",
+            "receipt_ref": "-----BEGIN PRIVATE KEY-----",
+        }
+    )
+    adapted = _adapt_pinned_to_library(secret)
+    computed = validate_checkpoint_manifest(adapted, _adapter_handoff(secret))
+    assert computed == adapted["digest"], (
+        "a secret INSIDE a pinned field is a value scan, not a key rule: "
+        "the closed-set rule must not refuse a pinned key"
+    )
+
+
+def test_l3_status_row13_latency_values_are_values_inside_a_pinned_field():
+    """Section 7 row 3 (L295): latency, timing or performance values.
+
+    Status: DIFFERS -- the latency value sits INSIDE the pinned ``config``
+    object (``dispatch_latency_ms``), a named library field whose VALUES
+    the library does not scan; the closed-set rule is a key rule on the
+    manifest's own field set, not a scan of a pinned object's members.
+    """
+    latency = _head(
+        config={
+            "retention": "until-acceptance",
+            "channel": "stable",
+            "dispatch_latency_ms": 42,
+        }
+    )
+    adapted = _adapt_pinned_to_library(latency)
+    computed = validate_checkpoint_manifest(adapted, _adapter_handoff(latency))
+    assert computed == adapted["digest"]
+
+
+def test_l3_status_row14_threshold_values_are_values_inside_a_pinned_field():
+    """Section 7 row 4 (L296): threshold values, targets or SLOs.
+
+    Status: DIFFERS -- same as row 13: the threshold sits INSIDE the pinned
+    ``config`` object; a value scan of a pinned object's members is the
+    missing rule, not the closed set.
+    """
+    threshold = _head(
+        config={
+            "retention": "until-acceptance",
+            "channel": "stable",
+            "error_threshold": 3,
+        }
+    )
+    adapted = _adapt_pinned_to_library(threshold)
+    computed = validate_checkpoint_manifest(adapted, _adapter_handoff(threshold))
+    assert computed == adapted["digest"]
+
+
+def test_l3_status_row15_host_or_session_identifiers_are_refused_by_name():
+    """Section 7 row 5 (L297): host identifiers, node names or session
+    identifiers.
+
+    Status: REFUSED-BY-NAME -- ``host`` and ``session_id`` arrive as their
+    own keys (the pin test's shape), the pin's field set has no slot for
+    them, and the closed-set rule refuses the first one by name.  This is
+    the shape ``test_edge20_removal_is_validation_not_deletion`` uses for
+    its offending document (``host``), so that row's refusal leg now
+    fires.
+    """
+    identified = _head(host="worker-7", session_id="s-9")
+    adapted = _adapt_pinned_to_library(identified)
+    message = _refusal(adapted, _adapter_handoff(_head()))
+    assert CLOSED_SET_MESSAGE in message
+    assert "match='host'" in message
+    assert TRUSTED_BASE_MESSAGE not in message
+
+
+def test_l3_status_row16_embedded_predecessor_content_is_refused_by_name():
+    """Section 7 row 6 (L298): the predecessor's content itself.
+
+    Status: REFUSED-BY-NAME -- the embedded predecessor arrives as its own
+    key (``predecessor``) inside ``state``, which is outside the pinned
+    field set; the closed-set rule refuses it naming ``predecessor``.  The
+    pin test's shape is exactly this, so the row is enforced on this
+    boundary by the same mechanism as row 7.
+    """
+    head = _head()
+    embedding = _delta(head["terminal_content_digest"], 1)
+    embedding["predecessor"] = dict(head)
+    embedding["terminal_content_digest"] = _pinned_digest(embedding)
+    adapted = _adapt_pinned_to_library(embedding)
+    message = _refusal(adapted, _adapter_handoff(_head()))
+    assert CLOSED_SET_MESSAGE in message
+    assert "match='predecessor'" in message
+    assert TRUSTED_BASE_MESSAGE not in message
+
+
+def test_l3_status_row18_removal_is_validation_not_deletion_is_enforced():
+    """Section 7 closing law (L301-304): removal is a validation, not a
+    deletion.
+
+    Status: ENFORCED -- the offending document (the pin test's ``host``
+    field) is now refused by name, and the non-mutation assertion runs and
+    holds: the pinned input equals its pristine deep copy after the
+    refusal.  With row 15 enforced, both halves of the law are operative
+    on this boundary (refuse; do not strip).
+    """
+    head = _head()
+    offending = _delta(head["terminal_content_digest"], 1)
+    offending["host"] = "worker-7"
+    offending["terminal_content_digest"] = _pinned_digest(offending)
+    pristine = json.loads(json.dumps(offending))
+
+    adapted = _adapt_pinned_to_library(offending)
+    message = _refusal(adapted, _adapter_handoff(_head()))
+    assert "removed element" in message or CLOSED_SET_MESSAGE in message
+    assert "match='host'" in message
+    assert offending == pristine, "refusal must not strip or mutate the document"
 # Boundary-direct tests for the envelope rules (review findings F4 on #233 and
 # the three L1 survivors from the #207 review, easybutt0n-171).
 #
