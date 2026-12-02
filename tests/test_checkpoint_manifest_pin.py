@@ -469,13 +469,15 @@ RULE_STATUS = {
         "ENFORCED: L3 -- host and session_id are their own keys outside "
         "the pinned set; the closed-set rule refuses naming host "
         "(same mechanism as row 7) (easybutt0n-171: L3 closed-set rule "
-        "for unnamed and extension fields (rows 8/17))"
+        "for unnamed and extension fields (rows 8/17)); "
+        "key form enforced; the same element inside a pinned free-value field is a value scan this layer does not perform, see rows 12-14"
     ),
     "test_neg26_removed_embedded_predecessor_content_is_refused": (
         "ENFORCED: L3 -- the embedded predecessor is its own key "
         "(predecessor) outside the pinned set; the closed-set rule "
         "refuses naming it (same mechanism as row 7) (easybutt0n-171: "
-        "L3 closed-set rule for unnamed and extension fields (rows 8/17))"
+        "L3 closed-set rule for unnamed and extension fields (rows 8/17)); "
+        "key form enforced; the same element inside a pinned free-value field is a value scan this layer does not perform, see rows 12-14"
     ),
     "test_neg26_removed_unlisted_or_extension_field_is_refused": (
         "ENFORCED: L3 row 17 -- section 7's seventh row IS the closed set "
