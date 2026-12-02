@@ -270,47 +270,47 @@ RULE_STATUS = {
         "CLOSED-BY-87773a3 (was ADAPTER-LIMIT): the missing-policy_revision "
         "leg crosses the boundary as a None scope key (the tolerant adapter "
         "lift no longer KeyErrors) and the library refuses it; the stale "
-        "leg is enforced by the native scope binding (manifest.py:271-272)"
+        "leg is enforced by the native scope binding (manifest.py[def _require_scope_binding])"
     ),
     "test_edge20_envelope_schema_version_mandatory_and_version_compatibility_enforced": (
         "GAP: no rule requires state.schema_version or gates its version; "
-        "would live at require_mandatory (manifest.py:481-484)"
+        "would live at require_mandatory (manifest.py[def require_mandatory])"
     ),
     "test_edge17_envelope_base_digest_mandatory_and_binds_the_trusted_base": (
         "GAP: no rule reads state.base_digest (the native binding at "
-        "manifest.py:478-479 compares the recomputed document digest); a "
-        "state-field rule would sit at manifest.py:481-484"
+        "manifest.py[computed != expected_base.get] compares the recomputed document digest); a "
+        "state-field rule would sit at manifest.py[def require_mandatory]"
     ),
     "test_pos05_envelope_terminal_content_digest_mandatory": (
         "CLOSED-BY-87773a3 (was ADAPTER-LIMIT): the boundary recomputes "
         "the digest and never carries the pin digest value, and the "
         "envelope trusted-base refusal now names terminal_content_digest "
-        "alongside base_digest (manifest.py:703-708), so the leg is "
+        "alongside base_digest (manifest.py[envelope terminal_content_digest does not match]), so the leg is "
         "refused with the pin's wording (native self-digest rule "
-        "manifest.py:478-480)"
+        "manifest.py[checkpoint self-digest mismatch])"
     ),
     "test_edge16_envelope_predecessor_digest_null_only_for_the_chain_head": (
         "GAP: no rule reads state.predecessor_digest; the native link rule "
-        "(manifest.py:518-519) is unreachable because every pinned "
+        "(manifest.py[delta predecessor content digest mismatch]) is unreachable because every pinned "
         "manifest maps to a base checkpoint; a state rule would sit at "
-        "manifest.py:481-484"
+        "manifest.py[def require_mandatory]"
     ),
     # Batch 2: the remaining 3.1 envelope rules (2) and 3.2 rules 1-3.
     "test_edge18_envelope_created_at_mandatory": (
         "GAP: no rule requires state.created_at -- null is not presence; "
-        "would live at require_mandatory (manifest.py:481-484)"
+        "would live at require_mandatory (manifest.py[def require_mandatory])"
     ),
     "test_edge18_envelope_producer_mandatory": (
         "GAP: no rule requires state.producer -- null is not presence; "
-        "would live at require_mandatory (manifest.py:481-484)"
+        "would live at require_mandatory (manifest.py[def require_mandatory])"
     ),
     "test_body_task_object_mandatory_with_stable_ids": (
         "CLOSED-BY-87773a3 (was ADAPTER-LIMIT): the deleted-task leg "
         "crosses the boundary with the scope key absent (the tolerant "
         "adapter lift no longer KeyErrors) and the task rule refuses it; "
         "the partial-task and foreign-task_id legs are refused by the "
-        "task object rule (manifest.py:534-542) and the native scope "
-        "binding (manifest.py:268-272)"
+        "task object rule (manifest.py[envelope body task object is mandatory]) and the native scope "
+        "binding (manifest.py[def _require_scope_binding])"
     ),
     "test_edge20_body_revision_mirrors_the_envelope_exactly": (
         "ENFORCED: L2 row 2 -- state.revision is a required Mapping carrying "
@@ -323,13 +323,13 @@ RULE_STATUS = {
     "test_edge35_body_config_mandatory_named_and_matching_config_in_force": (
         "GAP: no rule requires state.config or checks it against the "
         "trusted config in force; would live at require_mandatory + a "
-        "trusted-value check (manifest.py:481-484)"
+        "trusted-value check (manifest.py[def require_mandatory])"
     ),
     # Batch 3: the 3.2 rules 4-7 and 8a.
     "test_neg39_body_cursor_requires_epoch_and_stale_epoch_is_refused": (
         "GAP: the cursor crosses in the library's dedicated slot "
-        "(manifest.py:121) but no rule checks its shape or epoch; would "
-        "live beside require_mandatory (manifest.py:481-484)"
+        "(manifest.py[cursor: Any = None]) but no rule checks its shape or epoch; would "
+        "live beside require_mandatory (manifest.py[def require_mandatory])"
     ),
     "test_body_question_conditional_and_well_formed": (
         "ENFORCED: L2 row 5 -- state.question is conditional: null is "
@@ -347,7 +347,7 @@ RULE_STATUS = {
         "compatibility-pin.md L203, claude-code-teams@cognizio-overseer): "
         "exactly open / answered / withdrawn.  A present question whose "
         "state is outside that set is refused by the question rule "
-        "(manifest.py:613-651) naming question and state, against a "
+        "(manifest.py[envelope body question state is outside the pinned]) naming question and state, against a "
         "trusted handoff built from a fresh _head(question=<the well-formed "
         "answered question>) -- never the document under test "
         "(easybutt0n-171: L2 enum sets for question.state and child_state "
@@ -373,7 +373,7 @@ RULE_STATUS = {
         "from the pin (w3-schema-version-compatibility-pin.md L205, "
         "claude-code-teams@cognizio-overseer) -- exactly running / "
         "completed / failed / reaped -- and the limbo leg rides inside "
-        "this test, refused by the child rule (manifest.py:653-692) naming "
+        "this test, refused by the child rule (manifest.py[envelope body child child_state is outside the]) naming "
         "child and child_state (easybutt0n-171: L2 enum sets for "
         "question.state and child_state (pin rows 5 and 7))"
     ),
@@ -381,7 +381,7 @@ RULE_STATUS = {
         "ENFORCED: every body field rides inside state (or the cursor "
         "slot) of the digested document, so each mutation changes the "
         "recomputed digest and the trusted-base comparison refuses it "
-        "(manifest.py:475-479)"
+        "(manifest.py[computed != expected_base.get])"
     ),
     # Batch 4: the 3.2 closed-set rule and the 4.2 digest rules.
     "test_neg26_body_field_set_is_closed_unlisted_field_refused": (
@@ -394,53 +394,53 @@ RULE_STATUS = {
     ),
     "test_pos05_digest_covers_full_content_except_the_digest_field_itself": (
         "CLOSED-BY-87773a3 (was ADAPTER-LIMIT): the honest leg is enforced "
-        "by the native chain validation (manifest.py:478-480); the "
+        "by the native chain validation (manifest.py[checkpoint self-digest mismatch]); the "
         "garbage-digest leg rides inside state, changes the recomputed "
         "digest, and is refused by the envelope trusted-base comparison "
-        "naming terminal_content_digest (manifest.py:703-708); the "
+        "naming terminal_content_digest (manifest.py[envelope terminal_content_digest does not match]); the "
         "missing leg is dropped by the boundary and covered by the native "
-        "self-digest rule (manifest.py:478-480)"
+        "self-digest rule (manifest.py[checkpoint self-digest mismatch])"
     ),
     "test_pos05_digest_deterministic_under_reordering_and_reformatting": (
         "ENFORCED: both pin renderings adapt to the same library document "
         "and validate against the same recomputed digest; the boundary's "
-        "canonical-json/v1 serializer (manifest.py:70-98) is what makes "
+        "canonical-json/v1 serializer (manifest.py[def canonical_bytes]) is what makes "
         "re-ordering and re-formatting digest-neutral"
     ),
     "test_neg38_any_body_field_change_changes_the_digest_and_only_content_changes_do": (
         "ENFORCED: the changed receipt_ref rides inside state, the "
         "recomputed digest differs and the trusted-base comparison "
         "refuses it; the re-rendered pin document adapts to the same "
-        "bytes and validates (manifest.py:475-479)"
+        "bytes and validates (manifest.py[computed != expected_base.get])"
     ),
     # Batch 5: the 4.3 predecessor-link rules.
     "test_edge16_predecessor_digest_carried_by_every_manifest_and_null_at_head": (
         "GAP: no rule reads state.predecessor_digest -- the head/delta "
         "distinction is erased by the boundary (every pinned manifest "
         "maps to a base checkpoint), and the malformed legs ride as state "
-        "content; a state rule would sit at manifest.py:481-484, the "
-        "native link rule is manifest.py:518-519"
+        "content; a state rule would sit at manifest.py[def require_mandatory], the "
+        "native link rule is manifest.py[delta predecessor content digest mismatch]"
     ),
     "test_pos16_chain_is_hash_linked_by_predecessor_terminal_digests": (
         "ENFORCED: the pin-side linking assertions hold on the fixture "
         "and the adapted terminal manifest validates against its own "
-        "recomputed digest and trusted base (manifest.py:475-479); the "
-        "native hash-link rule (manifest.py:516-519) applies to library "
+        "recomputed digest and trusted base (manifest.py[computed != expected_base.get]); the "
+        "native hash-link rule (manifest.py[delta predecessor content digest mismatch]) applies to library "
         "deltas, which this boundary never produces"
     ),
     "test_neg25_broken_predecessor_link_is_refused": (
         "GAP: a broken predecessor link rides inside state with no rule "
-        "refusing it; the native link rule (manifest.py:518-519) is "
+        "refusing it; the native link rule (manifest.py[delta predecessor content digest mismatch]) is "
         "unreachable because the boundary maps every pinned manifest to a "
-        "base checkpoint; a state rule would sit at manifest.py:481-484"
+        "base checkpoint; a state rule would sit at manifest.py[def require_mandatory]"
     ),
     "test_pos16_restore_side_validation_covers_content_predecessor_and_terminal": (
         "CLOSED-BY-87773a3 (was ADAPTER-LIMIT): the content-tamper leg is "
         "refused by the envelope trusted-base comparison with the pin's "
-        "terminal_content_digest wording (manifest.py:703-708); the "
+        "terminal_content_digest wording (manifest.py[envelope terminal_content_digest does not match]); the "
         "stored-digest-tamper leg is dropped by the boundary (the digest "
-        "is recomputed, native self-digest rule manifest.py:478-480); the "
-        "native terminal rule is manifest.py:861-862"
+        "is recomputed, native self-digest rule manifest.py[checkpoint self-digest mismatch]); the "
+        "native terminal rule is manifest.py[terminal content does not match trusted receipt]"
     ),
     # Batch 6: the section 7 removed-element rules (8).
     "test_neg26_removed_narrative_text_is_refused": (
@@ -453,17 +453,17 @@ RULE_STATUS = {
     "test_neg26_removed_secret_material_is_refused": (
         "GAP: no rule scans state values for secret material; would live "
         "at a removed-element scan beside require_mandatory "
-        "(manifest.py:481-484)"
+        "(manifest.py[def require_mandatory])"
     ),
     "test_neg26_removed_latency_or_timing_values_are_refused": (
         "GAP: no rule scans state values for latency or timing values; "
         "would live at a removed-element scan beside require_mandatory "
-        "(manifest.py:481-484)"
+        "(manifest.py[def require_mandatory])"
     ),
     "test_neg26_removed_threshold_or_slo_values_are_refused": (
         "GAP: no rule scans state values for threshold or SLO values; "
         "would live at a removed-element scan beside require_mandatory "
-        "(manifest.py:481-484)"
+        "(manifest.py[def require_mandatory])"
     ),
     "test_neg26_removed_host_or_session_identifiers_are_refused": (
         "ENFORCED: L3 -- host and session_id are their own keys outside "
@@ -561,7 +561,7 @@ def test_edge17_envelope_base_digest_mandatory_and_binds_the_trusted_base():
     base digest and the head's terminal content digest are the same trust
     anchor, and the head must validate against it.  Adapted: the binding
     the library performs is the recomputed document digest
-    (manifest.py:478-479); the carried state field has no rule (GAP; see
+    (manifest.py[computed != expected_base.get]); the carried state field has no rule (GAP; see
     RULE_STATUS).
     """
     head = _head()
@@ -610,8 +610,8 @@ def test_pos05_envelope_terminal_content_digest_mandatory():
 @pytest.mark.xfail(
     strict=True,
     reason="GAP: no rule reads state.predecessor_digest; the native link rule "
-    "(manifest.py:518-519) is unreachable, a state rule would sit at "
-    "manifest.py:481-484",
+    "(manifest.py[delta predecessor content digest mismatch]) is unreachable, a state rule would sit at "
+    "manifest.py[def require_mandatory]",
 )
 def test_edge16_envelope_predecessor_digest_null_only_for_the_chain_head():
     """3.1 L185: predecessor_digest is required on every manifest.
@@ -768,7 +768,7 @@ def test_edge20_body_revision_mirrors_the_envelope_exactly():
     strict=True,
     reason="GAP: no rule requires state.config or checks it against the "
     "trusted config in force (would live at require_mandatory + trusted-value "
-    "check, manifest.py:481-484)",
+    "check, manifest.py[def require_mandatory])",
 )
 def test_edge35_body_config_mandatory_named_and_matching_config_in_force():
     """3.2 #3 L201 with section 5: config is required as a named value map.
@@ -809,7 +809,7 @@ def test_edge35_body_config_mandatory_named_and_matching_config_in_force():
 @pytest.mark.xfail(
     strict=True,
     reason="GAP: no rule checks the cursor slot's shape or epoch (would "
-    "live beside require_mandatory, manifest.py:481-484)",
+    "live beside require_mandatory, manifest.py[def require_mandatory])",
 )
 def test_neg39_body_cursor_requires_epoch_and_stale_epoch_is_refused():
     """3.2 #4 L202: cursor is required with scope, position and epoch.
@@ -1411,7 +1411,7 @@ def test_neg38_any_body_field_change_changes_the_digest_and_only_content_changes
 @pytest.mark.xfail(
     strict=True,
     reason="GAP: no rule reads state.predecessor_digest; the head/delta "
-    "distinction is erased by the boundary (would sit at manifest.py:481-484)",
+    "distinction is erased by the boundary (would sit at manifest.py[def require_mandatory])",
 )
 def test_edge16_predecessor_digest_carried_by_every_manifest_and_null_at_head():
     """4.3 L245-246: every manifest carries predecessor_digest; null marks
@@ -1467,7 +1467,7 @@ def test_pos16_chain_is_hash_linked_by_predecessor_terminal_digests():
 @pytest.mark.xfail(
     strict=True,
     reason="GAP: a broken predecessor link rides inside state with no rule "
-    "refusing it; the native link rule (manifest.py:518-519) is unreachable "
+    "refusing it; the native link rule (manifest.py[delta predecessor content digest mismatch]) is unreachable "
     "through the boundary",
 )
 def test_neg25_broken_predecessor_link_is_refused():
@@ -1583,7 +1583,7 @@ def test_neg26_removed_narrative_text_is_refused():
     strict=True,
     reason="GAP: no rule scans state values for secret material (would "
     "live at a removed-element scan beside require_mandatory, "
-    "manifest.py:481-484)",
+    "manifest.py[def require_mandatory])",
 )
 def test_neg26_removed_secret_material_is_refused():
     """Section 7 L294: secret, credential or private key material is removed.
@@ -1610,7 +1610,7 @@ def test_neg26_removed_secret_material_is_refused():
     strict=True,
     reason="GAP: no rule scans state values for latency or timing values "
     "(would live at a removed-element scan beside require_mandatory, "
-    "manifest.py:481-484)",
+    "manifest.py[def require_mandatory])",
 )
 def test_neg26_removed_latency_or_timing_values_are_refused():
     """Section 7 L295: latency, timing or performance values are removed.
@@ -1634,7 +1634,7 @@ def test_neg26_removed_latency_or_timing_values_are_refused():
     strict=True,
     reason="GAP: no rule scans state values for threshold or SLO values "
     "(would live at a removed-element scan beside require_mandatory, "
-    "manifest.py:481-484)",
+    "manifest.py[def require_mandatory])",
 )
 def test_neg26_removed_threshold_or_slo_values_are_refused():
     """Section 7 L296: threshold values, targets or SLOs are removed.
