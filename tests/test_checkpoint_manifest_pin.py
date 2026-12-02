@@ -1036,6 +1036,131 @@ def test_body_child_conditional_and_well_formed():
     assert summary.terminal_digest == _adapt_pinned_to_library(spawned)["digest"]
 
 
+def _question(state: str) -> dict:
+    """A well-formed question object carrying ``state``."""
+    return {
+        "question_id": "q-1",
+        "asker": "executor",
+        "answerer": "manager",
+        "request_scope": "leaf-b",
+        "state": state,
+        "answer": None,
+    }
+
+
+def _child(child_state: str) -> dict:
+    """A well-formed child object carrying ``child_state``."""
+    return {
+        "child_id": "c-1",
+        "child_kind": "subtask",
+        "parent_manifest_digest": "sha256:" + "2" * 64,
+        "child_state": child_state,
+        "child_receipt_ref": "rcpt-c-1",
+    }
+
+
+# The exact sets pinned for the two conditional body objects (pin 3.2 #5
+# L203 and #7 L205).  Each case is ``(value, accepted)``: an accepted value
+# validates against a trusted handoff built from its own positive document;
+# a refused one is raised naming the object and the field.  The existing
+# limbo legs prove the enum rules EXIST; these two tests pin the sets as
+# EXACT -- every member is accepted and an arbitrary outsider is refused
+# (review finding F5 on #234).
+QUESTION_STATES = (
+    ("open", True),
+    ("answered", True),
+    ("withdrawn", True),
+    ("limbo", False),
+    ("", False),
+    ("OPEN", False),
+    ("closed", False),
+)
+CHILD_STATES = (
+    ("running", True),
+    ("completed", True),
+    ("failed", True),
+    ("reaped", True),
+    ("limbo", False),
+    ("", False),
+    ("RUNNING", False),
+    ("pending", False),
+)
+
+
+@pytest.mark.parametrize(
+    ("value", "accepted"),
+    QUESTION_STATES,
+    ids=[
+        f"question-state={value!r}-{'accepted' if accepted else 'refused'}"
+        for value, accepted in QUESTION_STATES
+    ],
+)
+def test_body_question_state_set_is_exact(value, accepted):
+    """3.2 #5 L203: the ``question.state`` set is EXACTLY ``open`` /
+    ``answered`` / ``withdrawn``.
+
+    Every member validates against a trusted handoff built from a FRESH
+    ``_head(question=_question(value))`` -- the case's own positive document,
+    never the mutated one -- and each outsider is refused naming
+    ``question`` and ``state`` against a handoff built from a FRESH
+    well-formed answered question (``_question("answered")``), never the
+    document under test.  Same per-test trusted source as the conditional
+    test above (see RULE_STATUS).
+    """
+    document = _head(question=_question(value))
+    if accepted:
+        handoff = _adapter_handoff(_head(question=_question(value)))
+        summary = validate_chain(
+            _adapt_pinned_to_library(document), [], handoff=handoff
+        )
+        assert summary.terminal_digest == _adapt_pinned_to_library(document)["digest"]
+    else:
+        handoff = _adapter_handoff(_head(question=_question("answered")))
+        with pytest.raises(
+            IncompleteContext, match=r"question state is outside the pinned set"
+        ):
+            validate_checkpoint_manifest(
+                _adapt_pinned_to_library(document), handoff
+            )
+
+
+@pytest.mark.parametrize(
+    ("value", "accepted"),
+    CHILD_STATES,
+    ids=[
+        f"child-state={value!r}-{'accepted' if accepted else 'refused'}"
+        for value, accepted in CHILD_STATES
+    ],
+)
+def test_body_child_state_set_is_exact(value, accepted):
+    """3.2 #7 L205: the ``child_state`` set is EXACTLY ``running`` /
+    ``completed`` / ``failed`` / ``reaped``.
+
+    Every member validates against a trusted handoff built from a FRESH
+    ``_head(child=_child(value))`` -- the case's own positive document,
+    never the mutated one -- and each outsider is refused naming ``child``
+    and ``child_state`` against a handoff built from a FRESH well-formed
+    running child (``_child("running")``), never the document under test.
+    Same per-test trusted source as the conditional test above (see
+    RULE_STATUS).
+    """
+    document = _head(child=_child(value))
+    if accepted:
+        handoff = _adapter_handoff(_head(child=_child(value)))
+        summary = validate_chain(
+            _adapt_pinned_to_library(document), [], handoff=handoff
+        )
+        assert summary.terminal_digest == _adapt_pinned_to_library(document)["digest"]
+    else:
+        handoff = _adapter_handoff(_head(child=_child("running")))
+        with pytest.raises(
+            IncompleteContext, match=r"child child_state is outside the pinned set"
+        ):
+            validate_checkpoint_manifest(
+                _adapt_pinned_to_library(document), handoff
+            )
+
+
 def test_body_field_set_is_fully_digest_covered():
     """3.2 8a L207-208: no body field may be excluded from the content digest.
 
@@ -2158,3 +2283,90 @@ def test_l3_status_row18_removal_is_validation_not_deletion_is_enforced():
     assert "removed element" in message or CLOSED_SET_MESSAGE in message
     assert "match='host'" in message
     assert offending == pristine, "refusal must not strip or mutate the document"
+# Boundary-direct tests for the envelope rules (review findings F4 on #233 and
+# the three L1 survivors from the #207 review, easybutt0n-171).
+#
+# Every document below carries a correctly RECOMPUTED digest (the adapter does
+# that), so the trusted-base comparison cannot be what refuses it; each case is
+# matched on the EXACT message of the rule under test, so removing the rule
+# changes the message (a later rule or the generic trusted-base refusal fires
+# instead) and the case fails.  The trusted side is a FRESH builder call, never
+# the document under test.
+# --------------------------------------------------------------------------
+
+
+def _refused_naming(bad_pinned: dict, trusted_pinned: dict, message: str) -> None:
+    """``bad_pinned`` is refused by the rule whose message matches ``message``."""
+    with pytest.raises(IncompleteContext, match=message):
+        validate_checkpoint_manifest(
+            _adapt_pinned_to_library(bad_pinned), _adapter_handoff(trusted_pinned)
+        )
+
+
+def test_envelope_schema_version_outside_the_accepted_set_is_refused_by_the_gate():
+    """EDGE-20 (L1): a version outside the accepted set is refused naming
+    ``schema_version``.  The ``revision`` mirror is left at the pinned version
+    on purpose: with the gate removed the mirror rule would fire with a
+    DIFFERENT message, so the case pins the gate itself."""
+    bad = _head(schema_version=UNACCEPTED_SCHEMA_VERSION)
+    _refused_naming(bad, _head(), r"envelope schema_version is not accepted")
+
+
+def test_envelope_base_digest_absent_is_refused_by_the_presence_rule():
+    """EDGE-17 (L1): a manifest without ``base_digest`` is refused naming the
+    field (presence only; the value is recomputed, guard (a))."""
+    bad = _head()
+    del bad["base_digest"]
+    _refused_naming(bad, _head(), r"envelope base_digest is mandatory")
+
+
+def test_envelope_task_that_is_not_an_object_is_refused_by_the_object_rule():
+    """3.2 #1 (L1): ``task`` must be an object.  The scope binding refuses a
+    task whose lifted ``task_id`` differs from the trusted one BEFORE this rule
+    runs, so the trusted side here is a fresh document carrying the SAME
+    non-object ``task``: the scopes agree and only the object rule can refuse."""
+    _refused_naming(
+        _head(task="not-an-object"),
+        _head(task="not-an-object"),
+        r"envelope body task object is mandatory",
+    )
+
+
+_NON_OBJECTS = ("open", 7, True, ["question_id"])
+
+
+@pytest.mark.parametrize("value", _NON_OBJECTS, ids=[repr(v) for v in _NON_OBJECTS])
+def test_envelope_question_that_is_not_an_object_is_refused(value):
+    """3.2 #5 (L2 row 5): a present ``question`` must be an object; anything
+    else is refused naming ``question`` as malformed (not as a missing field)."""
+    trusted = _head(
+        question={
+            "question_id": "q-1",
+            "asker": "executor",
+            "answerer": "manager",
+            "request_scope": "leaf-b",
+            "state": "answered",
+            "answer": "proceed",
+        }
+    )
+    _refused_naming(
+        _head(question=value), trusted, r"envelope body question object is malformed"
+    )
+
+
+@pytest.mark.parametrize("value", _NON_OBJECTS, ids=[repr(v) for v in _NON_OBJECTS])
+def test_envelope_child_that_is_not_an_object_is_refused(value):
+    """3.2 #7 (L2 row 7): a present ``child`` must be an object; anything else
+    is refused naming ``child`` as malformed (not as a missing field)."""
+    trusted = _head(
+        child={
+            "child_id": "c-1",
+            "child_kind": "subtask",
+            "parent_manifest_digest": "sha256:" + "2" * 64,
+            "child_state": "running",
+            "child_receipt_ref": "rcpt-c-1",
+        }
+    )
+    _refused_naming(
+        _head(child=value), trusted, r"envelope body child object is malformed"
+    )
