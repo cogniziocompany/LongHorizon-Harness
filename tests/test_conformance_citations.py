@@ -28,6 +28,7 @@ MANIFEST_FILE = _TESTS_DIR.parent / "src" / "lh_harness" / "checkpoint" / "manif
 
 _ANCHOR_CITE = re.compile(r"manifest\.py\[([^\[\]]+)\]")
 _NUMERIC_CITE = re.compile(r"manifest\.py:\d+(?:-\d+)?")
+_LNUMERIC_CITE = re.compile(r"manifest\.py L\d+(?:-\d+)?")
 
 
 def test_conformance_citations_of_the_pin_test():
@@ -51,4 +52,10 @@ def test_conformance_citations_of_the_pin_test():
     assert leftovers == [], (
         f"numeric manifest.py cites remain in {PIN_FILE.name}: "
         f"{sorted(set(leftovers))}"
+    )
+
+    l_leftovers = _LNUMERIC_CITE.findall(pin_text)
+    assert l_leftovers == [], (
+        f"numeric manifest.py L-form cites remain in {PIN_FILE.name}: "
+        f"{sorted(set(l_leftovers))}"
     )
