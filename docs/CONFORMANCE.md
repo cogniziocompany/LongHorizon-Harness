@@ -103,7 +103,7 @@ deletion.
 | Host identifiers, node names or session identifiers removed (L297) | 378-414 (`_require_closed_field_set`, called at 646-651; the scope keys admitted at the top level are exactly `tenant_id`/`task_id`/`policy_revision`, manifest.py[PINNED_SCOPE_KEYS: tuple[str, ...] = ("tenant_id", "task_id", "policy_revision")], so a host key in the scope merge is refused on the document plane too) | conforms | L3: `host` and `session_id` arrive as their own keys outside the pinned set and the closed-set rule refuses the first BY NAME (`match='host'`); proven by `test_neg26_removed_host_or_session_identifiers_are_refused`. Status test: `test_l3_status_row15_host_or_session_identifiers_are_refused_by_name`. key form enforced; the same element inside a pinned free-value field is a value scan this layer does not perform, see rows 12-14 |
 | The predecessor's content itself removed; linking is by digest only (L298) | 378-414 (`_require_closed_field_set`, called at 646-651 and manifest.py[_require_closed_field_set(document, {"document": DELTA_DOCUMENT_FIELDS})]) | conforms | L3: an embedded predecessor arrives as its own key (`predecessor`) inside `state`, outside the pinned set, and the closed-set rule refuses it naming the key; on the delta path the typed `DeltaManifest` carries the predecessor digest only (268-278) and the delta closed set (142-153) admits no body key. Linking remains by digest: `predecessor_digest` is in both closed sets. Status test: `test_l3_status_row16_embedded_predecessor_content_is_refused_by_name`. key form enforced; the same element inside a pinned free-value field is a value scan this layer does not perform, see rows 12-14 |
 | An unlisted or extension field removed; any extension requires a new `schema_version` (L299) | 378-414 (`_require_closed_field_set`, called at 646-651 and manifest.py[_require_closed_field_set(document, {"document": DELTA_DOCUMENT_FIELDS})]); the L1 version gate at 664-670 | conforms | L3 row 17: this row IS rule 3.2 8b restated as a removal, and the SAME mechanism enforces it -- `test_neg26_removed_unlisted_or_extension_field_is_refused` asserts `match='x_extension'` with the closed-set message. A future `schema_version` with no extension is still refused by the version gate naming `schema_version` (asserted in the same test), so no new `schema_version` is introduced. |
-| Removal is a validation, not a deletion: a manifest carrying a removed element is invalid and must be refused, never edited to strip the element, because editing would change its digest and break the link that referenced it (L301-304) | 378-414 (`_require_closed_field_set` iterates `keys()` and raises; it never pops, strips or edits), 156-162 (`IncompleteContext`: visibly incomplete, never partially repaired); the module is pure (manifest.py:136-138) | conforms | L3: now OPERATIVE, not only in mechanism. With the host row enforced, `test_edge20_removal_is_validation_not_deletion` runs its non-mutation assertion and it holds: the refused pinned document equals its pristine deep copy and the key is still in the adapted document. M3 proof: `test_l3_removal_is_a_validation_not_a_deletion_the_document_is_not_mutated` (digest unchanged, key still present, input keys unchanged). Status test: `test_l3_status_row18_removal_is_validation_not_deletion_is_enforced`. |
+| Removal is a validation, not a deletion: a manifest carrying a removed element is invalid and must be refused, never edited to strip the element, because editing would change its digest and break the link that referenced it (L301-304) | 378-414 (`_require_closed_field_set` iterates `keys()` and raises; it never pops, strips or edits), 156-162 (`IncompleteContext`: visibly incomplete, never partially repaired); the module is pure (manifest.py[The module is pure: no I/O, no network, no clock, no global state]) | conforms | L3: now OPERATIVE, not only in mechanism. With the host row enforced, `test_edge20_removal_is_validation_not_deletion` runs its non-mutation assertion and it holds: the refused pinned document equals its pristine deep copy and the key is still in the adapted document. M3 proof: `test_l3_removal_is_a_validation_not_a_deletion_the_document_is_not_mutated` (digest unchanged, key still present, input keys unchanged). Status test: `test_l3_status_row18_removal_is_validation_not_deletion_is_enforced`. |
 
 ## Summary
 
@@ -153,7 +153,7 @@ this decision; library changes for the GAP rows are separate work.
 Leaf L1 (2026-11-17) closes four of those GAP rows: the library boundary
 (646-651) now enforces the envelope mandatory-field rules
 `schema_version` (with accepted-version compatibility), `base_digest`
-(binding the trusted base via the recomputed comparison at manifest.py:844),
+(binding the trusted base via the recomputed comparison at manifest.py[computed != expected_base.get("digest")]),
 `created_at` and `producer`, so their four pin tests pass; the other 18 GAP
 rows and the 5 ADAPTER-LIMIT rows are unchanged.
 Leaf L2 (2026-12-01) closes rows 6 and 2 of that GAP set in the same block:
@@ -213,7 +213,7 @@ name and the removal-is-validation law becomes operative; rows 2-4
 field on this boundary, which is a value scan, not a key rule, and they
 read differs. `policy_revision` (pin 3.1 L181) is admitted as a top-level
 scope key (the scope binding reads it, 367-375) and `cursor`
-(pin 3.2 #4 L202) as the dedicated slot (manifest.py:224); both are pin
+(pin 3.2 #4 L202) as the dedicated slot (manifest.py[cursor: Any = None]); both are pin
 fields, not library additions. The adapter docstring's carried list
 (schema_version, base_digest, predecessor_digest, created_at, producer,
 task, revision, config, question, action, child) cross-checks against the
@@ -225,14 +225,14 @@ digest :1656-1665), each documented at its re-homing line.
 Two rows name absences on the pin side, not library defects: the pin has
 no tenant field and no checkpoint identity of its own. The library renders
 a document's scope keys at the top level because `as_document` merges the
-scope mapping into the rendered document (manifest.py:234).
+scope mapping into the rendered document (manifest.py[class CheckpointManifest:]).
 
 | Field | Pin form | Library form | file:line in manifest.py |
 |---|---|---|---|
 | `tenant_id` | absent: the pin has no tenant field; the pinned trusted handoff carries `tenant_id` as a scope fact | top-level scope key; the document's value must equal the trusted handoff scope's value | 371-375 |
 | `task_id` | nested: `task.task_id` inside the pinned `task` body object | top-level scope key; must equal the trusted handoff scope's value | 371-375 |
 | `policy_revision` | envelope field on the manifest (pin 3.1) | top-level scope key read by the scope binding, not as an envelope field; must equal the trusted handoff scope's value | 367-375 |
-| `checkpoint_id`, `sequence` | absent: the pin carries no checkpoint identity or sequence; the pinned handoff's `expected_base` names them | required document fields, compared for identity and sequence against the trusted base triple | manifest.py:220-221, 654-657 |
+| `checkpoint_id`, `sequence` | absent: the pin carries no checkpoint identity or sequence; the pinned handoff's `expected_base` names them | required document fields, compared for identity and sequence against the trusted base triple | manifest.py[class CheckpointManifest:], 654-657 |
 | remaining pinned fields (`schema_version`, `base_digest`, `predecessor_digest`, `created_at`, `producer`, `task`, `revision`, `config`, `question`, `action`, `child`) | top-level fields on the pinned manifest | carried inside `state`, which the validator requires to be present and an object | 224, 874-876 |
 | `cursor` | top-level pinned body field (pin 3.2 rule 4) | dedicated `cursor` slot on the rendered document, digest-covered like the rest | manifest.py:224, manifest.py:232 |
 | digest field | `terminal_content_digest`: sha256 over the full pinned content minus that key | `digest`: sha256 over the document minus its own `digest` key, recomputed by the validator and only compared as carried | 191-201, 659-661 |
