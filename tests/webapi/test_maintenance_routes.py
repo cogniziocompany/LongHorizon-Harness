@@ -677,3 +677,88 @@ def test_resume_restores_a_reconciled_queue_entry_to_launched(tmp_path: Path) ->
     assert restored.status == "launched"
     assert restored.run_id == "run-a"
     assert ("run-a", "continue") in supervisor.resumed
+
+
+class _CleanupProbeSupervisor(_CheckpointSupervisor):
+    """Snapshots the suspend status the instant the rollback resumes a run.
+
+    The failed-suspend cleanup calls ``supervisor.resume()`` on its own
+    background thread while it is building the cleanup list; the probe uses
+    that call to read GET /api/maintenance/suspend/{id} from that same moment
+    through a second client, so the test sees exactly what any status-reading
+    client could see mid-cleanup — no polling, no timing.
+    """
+
+    def __init__(self, runs_root: Path, checkpoint_delays: dict[str, float]) -> None:
+        super().__init__(runs_root, checkpoint_delays)
+        self.probe_client: TestClient | None = None
+        self.probe_suspends: list[str] = []
+        self.snapshots: list[dict[str, Any]] = []
+
+    def resume(self, run_id: str, *, mode: str = "continue", **kwargs: Any) -> dict[str, Any]:
+        if self.probe_client is not None:
+            for suspend_id in self.probe_suspends:
+                response = self.probe_client.get(
+                    f"/api/maintenance/suspend/{suspend_id}", headers=_AUTH
+                )
+                assert response.status_code == 200, response.text
+                self.snapshots.append(response.json())
+        return super().resume(run_id, mode=mode, **kwargs)
+
+
+def test_suspend_writes_cleanup_list_before_cleanup_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A client that reads the suspend status mid-cleanup must never see
+    ``cleanup_done`` True while the cleanup list is still empty: the list is
+    the evidence the deploy client branches on, so it has to be written
+    BEFORE the done flag (or together with it), not after.  The probe reads
+    the status from inside the cleanup's own resume call, which the old order
+    ran after the flag was set and before the list was written."""
+    monkeypatch.setenv("LH_HARNESS_SUSPEND_RUN_GRACE_SECONDS", "8")
+    monkeypatch.setenv("LH_HARNESS_SUSPEND_DEADLINE_SECONDS", "1")
+    root = tmp_path / "runs"
+    root.mkdir(parents=True)
+    store = QueueStore(root)
+    supervisor = _CleanupProbeSupervisor(root, {"run-a": 0.0, "run-stuck": float("inf")})
+    app = create_app(
+        runs_root=root,
+        supervisor=supervisor,
+        auth_token="secret",
+        bind_host="testserver",
+        probe_open_pr=None,
+    )
+    client = TestClient(app)
+    supervisor.probe_client = TestClient(app)
+
+    supervisor.add_run("run-a", "./w1", status="running")
+    supervisor.add_run("run-stuck", "./w2", status="running")
+    store.set_drain(True, reason="deploy timeout")
+    suspend_id = _post_suspend(client, reason="deploy timeout")
+    supervisor.probe_suspends.append(suspend_id)
+
+    status = _wait_suspend(client, suspend_id)
+    # Settle on the finished window (done AND the list) so the setup never
+    # depends on the very ordering under test; the probe snapshot below is
+    # the only observation that matters.
+    cleanup_deadline = time.monotonic() + 10.0
+    while (
+        (not status["cleanup_done"] or not status["cleanup"])
+        and time.monotonic() < cleanup_deadline
+    ):
+        time.sleep(0.05)
+        status = client.get(f"/api/maintenance/suspend/{suspend_id}", headers=_AUTH).json()
+    assert status["state"] == "failed", status
+    assert status["cleanup_done"] is True
+    assert status["cleanup"] == [{"run_id": "run-a", "ok": True, "error": None}], status
+    assert supervisor.resumed == [("run-a", "continue")]
+
+    # The one resume the cleanup performed IS the observation: the status it
+    # read at that moment must keep the invariant the deploy client relies on
+    # — cleanup_done is True only once the cleanup list is in place.  The list
+    # is built from these very resume results, so mid-cleanup it may still be
+    # empty; what must never happen is done=True beside an empty list.
+    assert len(supervisor.snapshots) == 1, supervisor.snapshots
+    mid_cleanup = supervisor.snapshots[0]
+    observed = {"cleanup_done": mid_cleanup["cleanup_done"], "cleanup": mid_cleanup["cleanup"]}
+    assert mid_cleanup["cleanup_done"] == bool(mid_cleanup["cleanup"]), observed
