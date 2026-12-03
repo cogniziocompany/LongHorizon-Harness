@@ -180,7 +180,7 @@ def test_positive_empty_delta_chain_matches_base_terminal():
 
 @pytest.mark.xfail(
     strict=True,
-    reason="GAP: retention (POS-28/EDGE-19) - no manifest.py rule reads config_in_force",
+    reason="GAP: retention (POS-28/EDGE-19) - TrustedHandoff drops config_in_force; no manifest.py rule reads it",
 )
 def test_positive_retention_until_acceptance_keeps_chain_validatable():
     """POS-28/EDGE-19: a chain whose retention is ``until-acceptance`` validates.
