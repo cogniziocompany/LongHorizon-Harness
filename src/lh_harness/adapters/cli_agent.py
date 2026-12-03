@@ -66,14 +66,25 @@ _SECRET_VALUE = r"(?:'[^']*'|\"[^\"]*\"|\S+)"
 _SECRET_PATTERNS = (
     re.compile(rf"\b([A-Za-z0-9_]*{_SECRET_NAME}\s*=){_SECRET_VALUE}", re.I),
     re.compile(rf"(--[A-Za-z0-9-]*{_SECRET_NAME}[= ]){_SECRET_VALUE}", re.I),
+    # Credentials embedded in a URL: https://x-access-token:<tok>@host, https://user:<pw>@host
+    re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s/:@]+:)[^\s/@]+(?=@)", re.I),
 )
+# Bare token shapes with no NAME= in front. Deliberately NOT experience.redact's
+# long-hex rule: transcripts quote sha256 digests and 40-char commit ids.
+_BARE_TOKEN_PATTERNS = (
+    re.compile(r"(?<![\w])(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{20,})"),
+    re.compile(r"(?<![\w-])sk-[A-Za-z0-9][A-Za-z0-9_-]{15,}"),
+)
+_BEARER_PATTERN = re.compile(r"(\bbearer\b[ \t]*[:=]?[ \t]*[\"']?)[A-Za-z0-9][A-Za-z0-9._~+/=\"'-]{15,}", re.I)
 
 
 def redact_secrets(text: str) -> str:
     """Mask credential values in text before it is logged or shown to a role."""
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub(r"\1***REDACTED***", text)
-    return text
+    for pattern in _BARE_TOKEN_PATTERNS:
+        text = pattern.sub("***REDACTED***", text)
+    return _BEARER_PATTERN.sub(r"\1***REDACTED***", text)
 
 
 class CommandAgentAdapter:
@@ -155,9 +166,9 @@ class CommandAgentAdapter:
         else:
             status = "done" if result.exit_code == 0 else "error"
         stdout_log = result.stdout
-        actions_log = stdout_log
+        actions_log = redact_secrets(stdout_log)
         visible_output = (
-            self.visible_output_parser(stdout_log).strip()
+            redact_secrets(self.visible_output_parser(stdout_log).strip())
             if self.visible_output_parser is not None
             else ""
         )

@@ -1,0 +1,48 @@
+from __future__ import annotations
+
+import asyncio
+
+from lh_harness.adapters.cli_agent import CommandAgentAdapter, redact_secrets
+from lh_harness.environment.local import LocalEnvironment
+from lh_harness.types import EpisodeBudget
+
+MASK = "***REDACTED***"
+GHP = "ghp_" + "A" * 36
+PAT = "github_pat_" + "B" * 30
+XAT = "C" * 30
+SHA256 = "d" * 64
+COMMIT = "e" * 40
+
+
+def test_bare_github_tokens_and_url_credentials_are_masked() -> None:
+    text = (
+        f"saw {GHP} and {PAT}\n"
+        f"git clone https://x-access-token:{XAT}@github.com/o/r.git"
+    )
+    out = redact_secrets(text)
+    for secret in (GHP, PAT, XAT):
+        assert secret not in out
+    assert out.count(MASK) >= 3
+    assert "github.com/o/r.git" in out
+    assert redact_secrets(out) == out  # idempotent
+
+
+def test_hashes_and_commit_ids_are_not_masked() -> None:
+    text = f"sha256 {SHA256}\ncommit {COMMIT}\nhttps://example.com/a/b?c=1"
+    assert redact_secrets(text) == text
+
+
+def test_stored_transcript_is_redacted(tmp_path) -> None:
+    """The wiring: actions_log and the visible output go through redaction."""
+    adapter = CommandAgentAdapter(
+        command_template=f"printf '%s\\n' {GHP} {COMMIT}",
+        workspace_path=str(tmp_path),
+        visible_output_parser=lambda log: log,
+    )
+    budget = EpisodeBudget(max_duration_seconds=60, stall_seconds=30)
+    result = asyncio.run(adapter.run_episode("prompt", LocalEnvironment(), budget))
+    visible = result.metadata["assistant_visible_output"]
+    for stored in (result.actions_log, visible):
+        assert GHP not in stored
+        assert MASK in stored
+        assert COMMIT in stored
