@@ -2916,6 +2916,7 @@ def create_app(
             "errors": [],
             "cleanup_done": False,
             "cleanup": [],
+            "cleanup_claimed": False,
             "finished_at": None,
         }
         # One locked section makes the open-window check, the launch-pause
@@ -3151,14 +3152,19 @@ def create_app(
         """
 
         with _suspend_lock:
-            if record["cleanup_done"]:
+            if record["cleanup_claimed"]:
                 return
-            record["cleanup_done"] = True
+            # Claim the rollback under the lock (a replay must never resume
+            # twice), but do NOT publish cleanup_done yet: the done flag and
+            # the cleanup list are one status update below, so a client can
+            # never read done=True while the list is still empty.
+            record["cleanup_claimed"] = True
         suspend_id = str(record["id"])
         paused = [item for item in payload.get("runs", []) if isinstance(item, dict)]
         results, remaining = _resume_manifest_records(paused)
         with _suspend_lock:
             record["cleanup"] = results
+            record["cleanup_done"] = True
             for item in results:
                 if item.get("ok") and record["runs"].get(str(item.get("run_id"))):
                     record["runs"][str(item["run_id"])]["state"] = "resumed"
