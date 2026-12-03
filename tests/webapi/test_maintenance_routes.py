@@ -378,11 +378,16 @@ def test_suspend_timeout_auto_resumes_only_its_own_paused_runs(
     suspend_id = _post_suspend(client, reason="deploy timeout")
 
     status = _wait_suspend(client, suspend_id)
-    # The job's state flips to "failed" a beat before its cleanup lands; poll
-    # until the cleanup evidence is complete so the assertions see the final
-    # window (cleanup is local and fast, but its ordering is never assumed).
+    # The job's state flips to "failed" a beat before its cleanup lands, and
+    # ``cleanup_done`` can be set before the cleanup list is written; poll
+    # until the cleanup evidence is complete — done AND a non-empty list — so
+    # the assertions see the final window (cleanup is local and fast, but its
+    # ordering is never assumed).
     cleanup_deadline = time.monotonic() + 10.0
-    while not status["cleanup_done"] and time.monotonic() < cleanup_deadline:
+    while (
+        (not status["cleanup_done"] or not status["cleanup"])
+        and time.monotonic() < cleanup_deadline
+    ):
         time.sleep(0.05)
         status = client.get(f"/api/maintenance/suspend/{suspend_id}", headers=_AUTH).json()
     assert status["state"] == "failed", status
