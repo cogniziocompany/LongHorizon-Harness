@@ -23,6 +23,7 @@ from lh_harness.checkpoint import (
     validate_chain,
     validate_checkpoint_manifest,
 )
+from tests.test_checkpoint_manifest_pin import CONFIG_IN_FORCE
 
 SCOPE = {"tenant_id": "t-1", "task_id": "task-9", "policy_revision": "pol-7"}
 
@@ -175,6 +176,153 @@ def test_positive_empty_delta_chain_matches_base_terminal():
     summary = validate_chain(base, [], handoff=handoff)
     assert summary.terminal_id == "cp-base"
     assert summary.delta_ids == ()
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="GAP: retention (POS-28/EDGE-19) - no manifest.py rule reads config_in_force",
+)
+def test_positive_retention_until_acceptance_keeps_chain_validatable():
+    """POS-28/EDGE-19: a chain whose retention is ``until-acceptance`` validates.
+
+    The retention policy in force is trusted state that lives in the trusted
+    handoff (A1: never in the manifest).  The pinned value is
+    ``CONFIG_IN_FORCE`` (tests/test_checkpoint_manifest_pin.py:101) --
+    ``{"retention": "until-acceptance", "channel": "stable"}`` -- and a
+    manifest whose ``config`` carries the same values is the positive leg:
+    a base plus one delta must validate end to end, and the validator must
+    have *observed* the retention value to earn that verdict.
+
+    Mirror source: ``test_edge35_body_config_mandatory_named_and_matching_
+    config_in_force`` and the ``RULE_STATUS`` convention, both in
+    tests/test_checkpoint_manifest_pin.py (the edge35 row reads ``GAP: no
+    rule requires state.config or checks it against the trusted config in
+    force``).  The handoff is built through ``TrustedHandoff.from_document``
+    with ``config_in_force`` riding alongside the v2 keys, exactly as the
+    pin file's ``_handoff`` builds it.
+
+    GAP: ``grep -n -E 'config_in_force|retention' src/lh_harness/checkpoint/
+    manifest.py`` matches nothing -- ``TrustedHandoff`` has no ``config_
+    in_force`` field and ``from_document`` drops the key -- so no rule reads
+    the trusted retention at all (POS-28/EDGE-19, section 9; see RULE_STATUS
+    in the pin file).  The chain validates below only because nothing looks
+    at retention, which is why this test is ``xfail(strict=True)``: the
+    failing assertion is the observation leg, never the success leg.
+
+    Observation is read-tracking (a ``dict`` subclass recording every index,
+    ``.get`` and ``pop`` of ``retention``; it survives ``dict(state)`` and
+    canonical-json/v1 untouched, and the serializer itself never indexes) --
+    not an assertion on the fixture.  A future rule that copies the config
+    before comparing would bypass the tracker, so a second leg requires the
+    validator to refuse a deviating retention (``forever``) as well.
+    """
+    # --- the manifest's config carries the same values, read-tracked ---
+    class _RetentionReadTracker(dict):
+        """A ``dict`` that records every lookup of ``retention``.
+
+        A plain ``dict`` subclass so canonical-json/v1 still serializes it and
+        the digest stays reproducible; ``json.dumps(sort_keys=True)`` iterates
+        keys and never indexes, and ``CheckpointManifest.as_document`` copies
+        ``state`` shallowly, so the inner object reaching the validator is
+        this one.
+        """
+
+        def __init__(self, data):
+            super().__init__(data)
+            self.retention_reads = []
+
+        def __getitem__(self, key):
+            if key == "retention":
+                self.retention_reads.append("getitem")
+            return super().__getitem__(key)
+
+        def get(self, key, default=None):
+            if key == "retention":
+                self.retention_reads.append("get")
+            return super().get(key, default)
+
+        def pop(self, key, *args):
+            if key == "retention":
+                self.retention_reads.append("pop")
+            return super().pop(key, *args)
+
+    config = _RetentionReadTracker(dict(CONFIG_IN_FORCE))
+    state = json.loads(json.dumps(BASE_STATE))
+    state["config"] = config
+    base = _base(state=state)
+    d1 = _delta(base.digest, 1, changes={"budget": 6})
+
+    # --- the trusted handoff carries config_in_force == CONFIG_IN_FORCE ---
+    # The retention value is trusted state, so it rides in the handoff
+    # document alongside the v2 keys, never in the manifest's own claim; the
+    # expected triples come from the objects above, as ``_handoff`` derives
+    # them, and ``from_document`` is the pin file's own construction path.
+    handoff_document = {
+        "schema": "trusted-handoff/v2",
+        "scope": dict(SCOPE),
+        "required_state_schemas": dict(REQUIRED_SCHEMAS),
+        "expected_base": {
+            "checkpoint_id": base.checkpoint_id,
+            "sequence": base.sequence,
+            "digest": base.digest,
+        },
+        "expected_terminal": {
+            "delta_id": d1.delta_id,
+            "sequence": d1.sequence,
+            "digest": d1.digest,
+        },
+        "config_in_force": dict(CONFIG_IN_FORCE),
+    }
+    assert handoff_document["config_in_force"] == {
+        "retention": "until-acceptance",
+        "channel": "stable",
+    }
+    handoff = TrustedHandoff.from_document(handoff_document)
+
+    # --- the success leg: the chain validates against the trusted handoff ---
+    summary = validate_chain(base, [d1], handoff=handoff)
+    assert summary.base_digest == base.digest
+    assert summary.terminal_id == "d-1"
+    assert summary.delta_ids == ("d-1",)
+    assert base.state["config"] is config  # the tracked object reached the validator
+
+    # --- the observation leg: the validator must have read retention ---
+    # This is the GAP.  No manifest.py rule reads config_in_force, so the
+    # validator never looks at ``retention`` and never distinguishes the
+    # trusted value from a deviating one; both assertions below fail until a
+    # rule lands at manifest.py[def require_mandatory] + a trusted-value check.
+    assert config.retention_reads, (
+        "validator never observed config_in_force['retention']: "
+        f"reads={config.retention_reads!r}"
+    )
+
+    # A rule that copies the config before comparing (``dict(config)``) would
+    # bypass the tracker above, so the differential leg must also hold: a
+    # manifest whose retention deviates from the trusted value is refused.
+    deviating = json.loads(json.dumps(BASE_STATE))
+    deviating["config"] = {**CONFIG_IN_FORCE, "retention": "forever"}
+    deviating_base = _base(state=deviating)
+    deviating_d1 = _delta(deviating_base.digest, 1, changes={"budget": 6})
+    with pytest.raises(IncompleteContext, match="config"):
+        validate_chain(
+            deviating_base,
+            [deviating_d1],
+            handoff=TrustedHandoff.from_document(
+                {
+                    **handoff_document,
+                    "expected_base": {
+                        "checkpoint_id": deviating_base.checkpoint_id,
+                        "sequence": deviating_base.sequence,
+                        "digest": deviating_base.digest,
+                    },
+                    "expected_terminal": {
+                        "delta_id": deviating_d1.delta_id,
+                        "sequence": deviating_d1.sequence,
+                        "digest": deviating_d1.digest,
+                    },
+                }
+            ),
+        )
 
 
 # --------------------------------------------------------------------------
