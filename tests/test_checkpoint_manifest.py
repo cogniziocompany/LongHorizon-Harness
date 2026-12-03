@@ -325,6 +325,37 @@ def test_positive_retention_until_acceptance_keeps_chain_validatable():
         )
 
 
+def test_positive_delta_removes_optional_path_is_applied():
+    """A delta that removes a *non-mandatory* path is accepted and digested.
+
+    The NEG-37 negatives only prove that removing a mandatory path is
+    refused; none of them proves that a *valid* removal survives.  A mutant
+    that refuses every delta carrying a non-empty ``removals`` list would
+    pass all of those negatives, so this positive pins the other side: the
+    optional key is absent from the handoff's trusted schemas, so removing
+    it is allowed, the chain validates with the removal delta as the
+    terminal, and -- because the delta document includes its ``removals`` --
+    its recomputed digest differs from a no-op delta's over the same base.
+    Comparing against the no-op control proves the removal is applied and
+    digested rather than merely tolerated.
+    """
+    state = {**json.loads(json.dumps(BASE_STATE)), "notes": "scratch"}
+    assert "notes" not in REQUIRED_SCHEMAS  # genuinely optional
+    base = _base(state=state)
+    removing = _delta(base.digest, 1, delta_id="d-rm", removals=["notes"])
+    noop = _delta(base.digest, 1, delta_id="d-noop")
+
+    summary = validate_chain(base, [removing], handoff=_handoff(base, removing))
+    assert summary.terminal_id == "d-rm"
+    assert summary.delta_ids == ("d-rm",)
+
+    control = validate_chain(base, [noop], handoff=_handoff(base, noop))
+    assert control.terminal_id == "d-noop"
+    assert summary.terminal_digest == removing.digest
+    assert control.terminal_digest == noop.digest
+    assert summary.terminal_digest != control.terminal_digest
+
+
 # --------------------------------------------------------------------------
 # NEG-37: mandatory path removed / emptied / null
 # --------------------------------------------------------------------------
