@@ -40,6 +40,15 @@ _LNUMERIC_CITE = re.compile(r"manifest\.py L\d+(?:-\d+)?")
 def _citation_failures(text: str, manifest_text: str) -> list[str]:
     """Return one line per rule violation in ``text`` (empty = conforming)."""
     failures = []
+    # A cite whose anchor contains square brackets is not matched by _ANCHOR_CITE and would be
+    # skipped silently (the row-103 defect of the first B2a batch): every opening must parse.
+    opened = text.count("manifest.py[")
+    parsed = len(_ANCHOR_CITE.findall(text))
+    if opened != parsed:
+        failures.append(
+            f"{opened - parsed} manifest.py[ cite(s) the anchor pattern cannot parse "
+            "(square brackets inside an anchor?)"
+        )
     for anchor in dict.fromkeys(_ANCHOR_CITE.findall(text)):  # distinct, first-seen order
         count = manifest_text.count(anchor)
         if count != 1:
@@ -73,11 +82,12 @@ def test_checker_rejects_bad_citations():
     assert _citation_failures(good, manifest_text) == []
     bad = (
         "manifest.py[beta twice] manifest.py[not there] "
-        "manifest.py:12-14 manifest.py L99"
+        "manifest.py:12-14 manifest.py L99 manifest.py[a[0]]"
     )
     failures = _citation_failures(bad, manifest_text)
     assert any("'beta twice' occurs 2 times" in f for f in failures), failures
     assert any("'not there' occurs 0 times" in f for f in failures), failures
     assert any("numeric cite 'manifest.py:12-14'" in f for f in failures), failures
     assert any("numeric L-form cite 'manifest.py L99'" in f for f in failures), failures
-    assert len(failures) == 4, failures
+    assert any("cannot parse" in f for f in failures), failures
+    assert len(failures) == 5, failures
