@@ -265,13 +265,15 @@ written and no file was created or modified.**
 
 Rule for both slices: a proposed slice lands as a normal passing test **only if** a rule in `manifest.py` at d61b99ee supports its assertion. If, when written, it is found to require a new `manifest.py` rule (no current rule supports it), it must instead land as `xfail(strict=True)` with a `GAP:` reason mirroring `test_edge35_body_config_mandatory_named_and_matching_config_in_force` (L1609-1614 form: `strict=True, reason="GAP: <what is missing> (would live at <anchor>)"`), consistent with the file's RULE_STATUS convention — it must not be written to pass by asserting on the fixture alone. For P3 the supporting rule exists at source: `_apply` consumes `removals` and refuses only mandatory paths (`manifest.py` L550-559, `"delta removes mandatory state"`), so the P3 slice is expected to pass without a new rule; for P5 no rule reads `config_in_force` (0 hits), so the xfail form is the primary recommendation, not a fallback.
 
-Scope note for the slice: it deliberately stays on the library's existing public surface
-(`config_in_force` already rides on `TrustedHandoff.from_document` and `CONFIG_IN_FORCE` is
-already the pinned fixture value at `tests/test_checkpoint_manifest_pin.py:101`). If, when
-written, the slice is found to require a new `manifest.py` rule (because no current rule reads
-`config_in_force`), it should land as `xfail(strict=True)` with a `GAP:` reason mirroring
+Scope note for the P5 slice (corrected after review): `config_in_force` is NOT carried by the
+library. `TrustedHandoff` has no `config_in_force` field - `TrustedHandoff.from_document` accepts
+the key and silently drops it - and `manifest.py` never names `config_in_force` (0 hits). The
+value exists only on the pin file's INPUT dict (`_handoff`, `tests/test_checkpoint_manifest_pin.py`
+L200-227, `config_in_force` at L222-223; `CONFIG_IN_FORCE` at L101). A passing P5 test would
+therefore pass identically with any retention value, so the slice MUST land as
+`xfail(strict=True)` with a `GAP:` reason mirroring
 `test_edge35_body_config_mandatory_named_and_matching_config_in_force`, consistent with the
-file's RULE_STATUS convention — it must not be written to pass by asserting on the fixture alone.
+file's RULE_STATUS convention (landed as LongHorizon-Harness#257).
 
 ## 7. F3 — citation conformance
 
