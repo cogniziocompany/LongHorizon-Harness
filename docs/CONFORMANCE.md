@@ -144,7 +144,7 @@ The LIBRARY is the decided native shape; the PIN stays the pinned exchange
 contract; the ADAPTER is a permanent named boundary, not scaffolding.
 Four standing guards: (a) digests are recomputed at the boundary on the
 native form, never copied across; (b) scope keys are equality-checked
-against the trusted handoff, never trusted from the document alone; (c) the adapter fails on a missing REQUIRED field by deferring: the field crosses as None and the LIBRARY refuses it, naming the field. An unnamed or extension field crosses into state verbatim and is refused by the library's closed-set rule (easybutt0n-171, rows 8/17 - L3, ~~OPEN~~ CLOSED 2026-12-01, manifest.py[def _require_closed_field_set] at the convergence point manifest.py[_require_closed_field_set(document, closed)] / :907). The adapter never drops a field. The test boundary maps PIN->LIBRARY only; no LIBRARY->PIN adapter exists in it.
+against the trusted handoff, never trusted from the document alone; (c) the adapter fails on a missing REQUIRED field by deferring: the field crosses as None and the LIBRARY refuses it, naming the field. An unnamed or extension field crosses into state verbatim and is refused by the library's closed-set rule (easybutt0n-171, rows 8/17 - L3, ~~OPEN~~ CLOSED 2026-12-01, manifest.py[def _require_closed_field_set] at the convergence point manifest.py[_require_closed_field_set(document, closed)] / manifest.py[_require_closed_field_set(document, {"document": DELTA_DOCUMENT_FIELDS})]). The adapter never drops a field. The test boundary maps PIN->LIBRARY only; no LIBRARY->PIN adapter exists in it.
 (d) this section carries the decision receipt above.
 Re-slice B (2026-11-16) moved the 31 pin tests onto the adapter. As a REPORT,
 not a pass: 4 ENFORCED, 22 GAP (strict xfail naming the rule), 5
@@ -201,8 +201,8 @@ and section 7 L284-305), and `_require_closed_field_set`
 (`match=<key>`, closed-set message) at the ONE point every key-entry path
 converges on -- after the scope merge (manifest.py[class CheckpointManifest], manifest.py[class DeltaManifest]), the
 raw-mapping copy (manifest.py[def validate_checkpoint_manifest], manifest.py[def validate_delta_manifest]) and the `validate_chain`
-re-copies (:974, :990) -- and BEFORE the self-digest (:659, :921) and the
-trusted-base comparison (:857), so an unlisted key is never refused as a
+re-copies (manifest.py[def validate_chain]) -- and BEFORE the self-digest (manifest.py[checkpoint self-digest mismatch], manifest.py[delta self-digest mismatch]) and the
+trusted-base comparison (manifest.py[computed != expected_base.get("digest")]), so an unlisted key is never refused as a
 content mismatch. The document is never edited (section 7: removal is a
 validation, not a deletion). The rule is one mechanism with two texts: pin
 3.2's closed set (row 8) and section 7's seventh removed element (row 17).
@@ -219,8 +219,8 @@ fields, not library additions. The adapter docstring's carried list
 task, revision, config, question, action, child) cross-checks against the
 pin name by name with no difference: the three pin names it does not list
 -- policy_revision, cursor, terminal_content_digest -- are exactly the
-three the adapter re-homes (scope key :1649, cursor slot :1654, recomputed
-digest :1656-1665), each documented at its re-homing line.
+three the adapter re-homes (scope key, cursor slot, recomputed
+digest), each documented in the `_adapt_pinned_to_library` docstring.
 
 Two rows name absences on the pin side, not library defects: the pin has
 no tenant field and no checkpoint identity of its own. The library renders
