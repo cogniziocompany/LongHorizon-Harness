@@ -326,31 +326,36 @@ def test_positive_retention_until_acceptance_keeps_chain_validatable():
 
 
 def test_positive_delta_removes_optional_path_is_applied():
-    """A delta that removes a *non-mandatory* path is accepted and digested.
+    """A delta that removes a *non-mandatory* path is accepted.
 
     The NEG-37 negatives only prove that removing a mandatory path is
     refused; none of them proves that a *valid* removal survives.  A mutant
     that refuses every delta carrying a non-empty ``removals`` list would
     pass all of those negatives, so this positive pins the other side: the
     optional key is absent from the handoff's trusted schemas, so removing
-    it is allowed, the chain validates with the removal delta as the
-    terminal, and -- because the delta document includes its ``removals`` --
-    its recomputed digest differs from a no-op delta's over the same base.
-    Comparing against the no-op control proves the removal is applied and
-    digested rather than merely tolerated.
+    it is allowed and the chain validates with the removal delta as the
+    terminal.
+
+    The no-op control carries the SAME ``delta_id``, so the two terminal
+    digests differ only because the delta document includes ``removals``:
+    a mutant that drops ``removals`` from the digested document makes them
+    equal.  What this test cannot show: that the removal is *applied* to the
+    state.  ``ChainSummary`` exposes no state, and an optional path never
+    enters the mandatory view, so a mutant that ignores ``removals`` at the
+    apply site still passes (overseer1-op2 review lhh259-528d0885.md, F1).
     """
     state = {**json.loads(json.dumps(BASE_STATE)), "notes": "scratch"}
     assert "notes" not in REQUIRED_SCHEMAS  # genuinely optional
     base = _base(state=state)
     removing = _delta(base.digest, 1, delta_id="d-rm", removals=["notes"])
-    noop = _delta(base.digest, 1, delta_id="d-noop")
+    noop = _delta(base.digest, 1, delta_id="d-rm")  # same id: only removals differ
 
     summary = validate_chain(base, [removing], handoff=_handoff(base, removing))
     assert summary.terminal_id == "d-rm"
     assert summary.delta_ids == ("d-rm",)
 
     control = validate_chain(base, [noop], handoff=_handoff(base, noop))
-    assert control.terminal_id == "d-noop"
+    assert control.terminal_id == "d-rm"
     assert summary.terminal_digest == removing.digest
     assert control.terminal_digest == noop.digest
     assert summary.terminal_digest != control.terminal_digest
