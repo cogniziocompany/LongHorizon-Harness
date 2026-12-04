@@ -302,3 +302,13 @@ PR #254's merge commit is `d61b99ee86e8cb152aac548fda0b611f8bdbfb36` — the evi
 - Harness-owned run directories were not read, listed, or cited.
 - The PR carrying this packet must **not** be merged; it is an evidence record against main at
   d61b99ee.
+
+## 9. Follow-up 2026-12-04 (appended; sections 1-8 above are unchanged and record d61b99ee)
+
+| Category | At d61b99ee (section 4) | On main after the follow-ups | PR |
+|---|---|---|---|
+| P3 removal (optional path) | GAP | COVERED for the refusal gate and digest coverage of `removals`; NOT shown: that the removal is applied to state (ChainSummary exposes no state) | #259, renamed in #261 |
+| P5 retention | GAP | Strict xfail tripwire: fails today, passes only once retention is enforced (no manifest.py rule reads `config_in_force`) | #257 |
+| F3 citations | pin test + CONFORMANCE.md scanned | tests/test_checkpoint_manifest.py also scanned | #260, docstring #262 |
+
+Stages in section 5 are unchanged by these PRs: deployed schema read-back, native checkpoint and independent QA are still NOT YET.
