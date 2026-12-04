@@ -325,7 +325,7 @@ def test_positive_retention_until_acceptance_keeps_chain_validatable():
         )
 
 
-def test_positive_delta_removes_optional_path_is_applied():
+def test_positive_delta_removes_optional_path_is_accepted():
     """A delta that removes a *non-mandatory* path is accepted.
 
     The NEG-37 negatives only prove that removing a mandatory path is
