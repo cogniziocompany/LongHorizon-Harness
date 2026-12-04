@@ -30,6 +30,7 @@ from pathlib import Path
 _TESTS_DIR = Path(__file__).resolve().parent
 PIN_FILE = _TESTS_DIR / "test_checkpoint_manifest_pin.py"
 CONFORMANCE_FILE = _TESTS_DIR.parent / "docs" / "CONFORMANCE.md"
+CHECKPOINT_TEST_FILE = _TESTS_DIR / "test_checkpoint_manifest.py"
 MANIFEST_FILE = _TESTS_DIR.parent / "src" / "lh_harness" / "checkpoint" / "manifest.py"
 
 _ANCHOR_CITE = re.compile(r"manifest\.py\[([^\[\]]+)\]")
@@ -74,6 +75,10 @@ def test_conformance_citations_of_the_pin_test():
 
 def test_conformance_citations_of_conformance_md():
     _check_file(CONFORMANCE_FILE)
+
+
+def test_conformance_citations_of_the_checkpoint_manifest_tests():
+    _check_file(CHECKPOINT_TEST_FILE)
 
 
 def test_checker_rejects_bad_citations():
