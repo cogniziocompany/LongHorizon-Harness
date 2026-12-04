@@ -92,6 +92,7 @@ class _RecordingServer:
 
 class TickNotifyTest(unittest.TestCase):
     def setUp(self) -> None:
+        self._saved_environ = dict(os.environ)
         self._env_backup = {
             k: os.environ.get(k)
             for k in (
@@ -106,6 +107,8 @@ class TickNotifyTest(unittest.TestCase):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+        os.environ.clear()
+        os.environ.update(self._saved_environ)
 
     # -- redaction ---------------------------------------------------------
     def test_redact_covers_all_brief_patterns(self) -> None:
