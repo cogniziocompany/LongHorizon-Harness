@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from ..types import DEFAULT_LOG_DIR, MAX_ROUNDS
+from ..credential_mask import mask_credential_value
 from ..supervisor.control_bus import ControlBus, _ensure_dir_fd_nofollow, _open_private_regular_at
 from ..supervisor.lifecycle import ACTIVE_STATUSES, TERMINAL_STATUSES, canonical_lifecycle_status
 from ..utils.run_boundary import safe_run_dir, safe_run_logs, safe_run_role, safe_run_rounds
@@ -1113,7 +1114,12 @@ class DashboardState:
         fd: int | None = None
         parent_fd: int | None = None
         try:
-            line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+            # easybutt0n-415: the gate record carries the manager's question,
+            # task_state and the draft final_response, and a resolution carries
+            # the operator's free-text reply -- any of which can echo a
+            # credential.  This append bypasses the manager's ``_write_local``
+            # on purpose (anchored no-follow open), so it masks here.
+            line = json.dumps(mask_credential_value(record), ensure_ascii=False, sort_keys=True) + "\n"
             # Keep the parent descriptor returned by the anchored walk; a
             # path-based mkdir followed by open would permit a swapped
             # ``role_management`` directory to redirect this append.

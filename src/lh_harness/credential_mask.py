@@ -17,7 +17,10 @@ Two rules, applied in order:
     from the control-plane secrets :mod:`lh_harness.safe_subprocess` sealed
     into memory at service startup.  Values shorter than
     :data:`MIN_SECRET_LENGTH` are never masked (a short value would be a
-    common word and masking it would mangle every transcript).
+    common word and masking it would mangle every transcript).  The JSON-
+    escaped spellings of a value (``\"``, ``\\``, control characters, and the
+    ``\\uXXXX`` form ``ensure_ascii=True`` produces) are masked as well, so a
+    serialized payload cannot carry a value past the rule.
 (b) token-shaped strings, masked whether or not a variable holds them:
     ``gh[pousr]_[A-Za-z0-9]{20,}``, ``github_pat_[A-Za-z0-9_]{20,}``, and the
     ``<value>`` inside ``https://x-access-token:<value>@`` URLs (the URL
@@ -31,6 +34,7 @@ never logs or returns the values it masks.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from typing import Any, Mapping
@@ -84,6 +88,21 @@ def _held_secret_values() -> list[tuple[str, str]]:
     return sorted(held.items(), key=lambda item: len(item[1]), reverse=True)
 
 
+def _json_escaped_forms(secret: str) -> list[str]:
+    """Every way ``json.dumps`` can spell ``secret`` inside a serialized payload.
+
+    A write site that masks a mapping recursively (``mask_credential_value``)
+    already covers its own fields, but a site that masks an already-serialized
+    string -- or a raw trajectory line the provider serialized -- would see the
+    escaped spelling, not the raw value.  ``ensure_ascii=False`` escapes only
+    ``"`` and ``\\`` (plus control characters); ``ensure_ascii=True`` additionally
+    spells every non-ASCII character as ``\\uXXXX``.  Returning both spellings
+    means neither serialisation mode can carry a value past rule (a).
+    """
+    forms = {json.dumps(secret, ensure_ascii=False)[1:-1], json.dumps(secret)[1:-1]}
+    return sorted((form for form in forms if form and form != secret), key=len, reverse=True)
+
+
 def mask_credentials(text: str) -> str:
     """Mask credential values in ``text``.  Idempotent; never raises on ``str``.
 
@@ -95,10 +114,13 @@ def mask_credentials(text: str) -> str:
         return value
     # Rule (a): exact values of held secrets, longest first.  Each value is
     # replaced by its own named marker, so a reader can still tell WHICH
-    # credential was in the line without learning it.
+    # credential was in the line without learning it.  The JSON-escaped
+    # spellings of a value are masked too, so a serialized payload cannot
+    # carry it past this rule.
     for name, secret in _held_secret_values():
-        if secret in value:
-            value = value.replace(secret, f"[REDACTED:{name}]")
+        for form in (secret, *_json_escaped_forms(secret)):
+            if form in value:
+                value = value.replace(form, f"[REDACTED:{name}]")
     # Rule (b): token shapes.  The URL rule runs first so the value inside an
     # x-access-token URL is replaced as a unit; the bare-token rules then
     # catch any remaining gh[pousr]_/github_pat_ shapes.  Lambda replacements

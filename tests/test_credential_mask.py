@@ -191,6 +191,95 @@ def test_multiline_text_is_fully_masked(clean_secret_env) -> None:
     assert out.count(GH_TOKEN_MARKER) == 3
 
 
+def test_multiline_crlf_text_is_fully_masked(clean_secret_env) -> None:
+    # Windows-style line endings: every line is masked and the CRLF pairs survive.
+    clean_secret_env("GH_TOKEN", SYN_GH)
+    lines = (
+        f"first {SYN_GH}",
+        "plain line",
+        f'{{"pat": "{SYN_PAT}"}}',
+        f"clone https://x-access-token:{SYN_GH}@github.com/a/b",
+    )
+    out = mask_credentials("\r\n".join(lines))
+    assert SYN_GH not in out and SYN_PAT not in out
+    assert out == "\r\n".join(
+        (
+            f"first {GH_TOKEN_MARKER}",
+            "plain line",
+            f'{{"pat": "{GH_TOKEN_MARKER}"}}',
+            f"clone https://x-access-token:{GH_TOKEN_MARKER}@github.com/a/b",
+        )
+    )
+
+
+def test_env_value_that_spans_lines_is_masked(clean_secret_env) -> None:
+    # A multi-line value is still one exact value and must vanish whole.
+    multi = "part-one-1234\npart-two-5678"
+    clean_secret_env("GH_TOKEN", multi)
+    out = mask_credentials(f"before {multi} after")
+    assert "part-one-1234" not in out and "part-two-5678" not in out
+    assert out == "before [REDACTED:GH_TOKEN] after"
+
+
+# --- rule (a): serialized payloads cannot evade -------------------------------
+
+
+def test_json_escaped_env_value_is_masked(clean_secret_env) -> None:
+    # ensure_ascii=False escapes only " and \ -- both spellings must vanish.
+    import json
+
+    quoted = 'ab"cd\\efgh'
+    clean_secret_env("GH_TOKEN", quoted)
+    serialized = json.dumps({"token": quoted})
+    assert quoted not in serialized  # the raw form is not what is on the wire
+    out = mask_credentials(serialized)
+    assert 'ab\\"cd' not in out
+    assert 'cd\\\\efgh' not in out
+    assert json.loads(out) == {"token": "[REDACTED:GH_TOKEN]"}
+
+
+def test_non_ascii_env_value_is_masked_in_ascii_json(clean_secret_env) -> None:
+    # ensure_ascii=True spells every non-ASCII char as \uXXXX; the value must
+    # still be recognised in that spelling.
+    import json
+
+    value = "tökén-valüe-1234"
+    clean_secret_env("GH_TOKEN", value)
+    serialized = json.dumps({"v": value}, ensure_ascii=True)
+    assert value not in serialized
+    out = mask_credentials(serialized)
+    assert "\\u00f6" not in out and "\\u00fc" not in out
+    assert json.loads(out) == {"v": "[REDACTED:GH_TOKEN]"}
+    # the raw spelling is masked in plain text and in non-ascii JSON as well
+    assert mask_credentials(f"GH_TOKEN={value}") == "GH_TOKEN=[REDACTED:GH_TOKEN]"
+    assert mask_credentials(json.dumps({"v": value}, ensure_ascii=False)) == '{"v": "[REDACTED:GH_TOKEN]"}'
+
+
+def test_control_character_env_value_is_masked_in_json(clean_secret_env) -> None:
+    # \n and \t inside a value are escaped as two-character sequences by JSON.
+    import json
+
+    value = "line1\nline2\tend"
+    clean_secret_env("GH_TOKEN", value)
+    out = mask_credentials(json.dumps({"v": value}))
+    assert "line1\\nline2" not in out
+    assert json.loads(out) == {"v": "[REDACTED:GH_TOKEN]"}
+
+
+def test_masking_before_serialization_and_after_agree(clean_secret_env) -> None:
+    # The two write-site styles -- mask the mapping, or mask the serialized
+    # text -- must leave the same masked JSON.
+    import json
+
+    clean_secret_env("GH_TOKEN", 'ab"cd\\efgh')
+    payload = {"cmd": ['export GH_TOKEN=ab"cd\\efgh'], "n": 2}
+    before = json.dumps(mask_credential_value(payload), ensure_ascii=False)
+    after = mask_credentials(json.dumps(payload, ensure_ascii=False))
+    assert before == after
+    assert 'ab\\"cd' not in after
+    assert json.loads(before)["cmd"][0] == "export GH_TOKEN=[REDACTED:GH_TOKEN]"
+
+
 # --- idempotence and structure ---------------------------------------------
 
 
@@ -245,3 +334,62 @@ def test_mask_credentials_bytes_preserves_non_utf8(clean_secret_env) -> None:
     assert out == b"x \xff\xfe tok " + GH_TOKEN_MARKER.encode() + b"\n" + b"\xff\xfe plain\n"
     assert mask_credentials_bytes(b"") == b""
     assert mask_credentials_bytes(b"hello\n") == b"hello\n"
+
+
+def test_non_str_input_is_stringified_never_raised(clean_secret_env) -> None:
+    # Write sites pass ``str``; if one passes something else the function must
+    # not raise.  Scalars are stringified (str()), bytes use their repr, None
+    # becomes the literal "None".  A value carried in any of them is masked.
+    clean_secret_env("GH_TOKEN", SYN_GH)
+    assert mask_credentials(None) == "None"
+    assert mask_credentials(123) == "123"
+    assert mask_credentials(1.5) == "1.5"
+    assert mask_credentials(True) == "True"
+    assert mask_credentials([]) == "[]"
+    assert SYN_GH not in mask_credentials(f"{SYN_GH}")
+    assert SYN_GH not in mask_credentials([SYN_GH, 1])
+    assert mask_credentials(SYN_GH) == GH_TOKEN_MARKER
+    # bytes: str(b) is a repr, so the token still appears as text and is masked
+    assert SYN_GH not in mask_credentials(SYN_GH.encode())
+    # structured helper: non-str scalars pass through unchanged, not stringified
+    assert mask_credential_value(None) is None
+    assert mask_credential_value(7) == 7
+    assert mask_credential_value(2.5) == 2.5
+    assert mask_credential_value(True) is True
+    assert mask_credential_value(b"abc") == b"abc"
+    assert mask_credential_value(set()) == set()
+
+
+# --- write-site coverage: approval ledger ------------------------------------
+
+
+def test_persist_approval_masks_gate_record(tmp_path, clean_secret_env, monkeypatch) -> None:
+    # dashboard/state.py::DashboardState._persist_approval bypasses the
+    # manager's _write_local; it must mask the gate record itself.
+    from lh_harness.dashboard.state import DashboardState
+
+    clean_secret_env("GH_TOKEN", SYN_GH)
+    log_dir = tmp_path / "logs"
+    state = DashboardState(log_dir, runs_root=tmp_path / "runs")
+    role_dir = log_dir / "role_orchestration"
+    role_dir.mkdir(parents=True, exist_ok=True)
+    record = {
+        "approval_id": "abc123",
+        "title": "Continue?",
+        "message": f"Manager question:\n{SYN_GH}",
+        "context": {
+            "final_response": f"https://x-access-token:{SYN_GH}@github.com/x/y",
+            "question": f"{SYN_PAT}",
+            "task_state": "clean",
+        },
+        "user_input": SYN_GH,
+        "reason": f"ok {SYN_GH}",
+    }
+    state._persist_approval(record)
+    written = (role_dir / "approvals.jsonl").read_text(encoding="utf-8")
+    assert SYN_GH not in written and SYN_PAT not in written
+    assert written.count(GH_TOKEN_MARKER) == 5
+    assert "task_state\": \"clean\"" in written
+    # the in-memory record handed to the caller is not mutated
+    assert record["user_input"] == SYN_GH
+
