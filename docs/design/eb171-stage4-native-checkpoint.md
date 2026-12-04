@@ -272,7 +272,7 @@ itself is minutes of model time (`manager_budget` 300 s, L123–125), so this is
 for slice 2 but not free. Mitigations, in order: (a) the P2 self-check hashes only the
 *new* link by calling `validate_delta_manifest(delta, handoff=…, previous_id=…,
 previous_sequence=…, previous_digest=…)` (L880) against the previously sealed terminal,
-and runs the full `validate_chain` only at C1/C3; (b) `_append_jsonl` (the ledger primitive,
+and runs the full `validate_chain` only at C1/C3; (b) `_append_jsonl_nofollow` (the ledger primitive,
 L2948) is already the append pattern, so the delta log costs one `write` per round; (c) the
 flag is off by default, so no existing run pays anything. The per-round budget should be
 asserted in a later slice (`tests/test_native_checkpoint_perf.py`, section 5).
