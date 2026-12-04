@@ -1,11 +1,11 @@
-"""Anchor-citation conformance for the pin test and docs/CONFORMANCE.md.
+"""Anchor-citation conformance for the pin test, docs/CONFORMANCE.md and tests/test_checkpoint_manifest.py.
 
 Review F3: hand-written numeric ``manifest.py:NNN-MMM`` line cites rot with
-every edit, so the pin test (part B1) and docs/CONFORMANCE.md (part B2) cite
+every edit, so the pin test (part B1), docs/CONFORMANCE.md (part B2) and tests/test_checkpoint_manifest.py cite
 library code by ANCHOR -- ``manifest.py[<anchor>]`` where ``<anchor>`` is a
 literal substring that occurs EXACTLY ONCE in
 ``src/lh_harness/checkpoint/manifest.py`` and identifies the cited code.
-For each of the two files this test enforces:
+For each of the three files this test enforces:
 
 1. every ``manifest.py[...]`` anchor occurs exactly once in
    ``src/lh_harness/checkpoint/manifest.py``;
