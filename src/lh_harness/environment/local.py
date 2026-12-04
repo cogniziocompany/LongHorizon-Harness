@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 from ..types import DEFAULT_TMP_DIR, ExecResult
+from ..credential_mask import mask_credentials, mask_credentials_bytes
 from ..supervisor.control_bus import _ensure_dir_fd_nofollow, _open_private_regular_at
 from ..trajectory_artifacts import StreamingTrajectoryArtifactWriter
 from ..utils.process_group import (
@@ -212,7 +213,12 @@ class LocalEnvironment:
                 # The watchdog killed the child; _communicate_streaming saw EOF
                 # and is draining the tail.  Collect it before reporting.
                 await self._finish_io(io_task)
-                captured_stderr = bytes(stderr_chunks).decode("utf-8", errors="replace")
+                # easybutt0n-415: stderr is persisted as the episode's error /
+                # stderr_tail; mask the assembled text (chunk-wise masking
+                # could split a value across a read boundary).
+                captured_stderr = mask_credentials(
+                    bytes(stderr_chunks).decode("utf-8", errors="replace")
+                )
                 stall_seconds = float(no_output_stall_seconds or 0)
                 stall_message = (
                     f"Stalled execution detected: no output for {stall_seconds:g}s "
@@ -227,14 +233,16 @@ class LocalEnvironment:
                 )
             return ExecResult(
                 stdout=bytes(stdout_chunks).decode("utf-8", errors="replace"),
-                stderr=bytes(stderr_chunks).decode("utf-8", errors="replace"),
+                stderr=mask_credentials(bytes(stderr_chunks).decode("utf-8", errors="replace")),
                 exit_code=proc.returncode if proc.returncode is not None else -1,
                 duration_ms=int((time.monotonic() - start) * 1000),
             )
         except asyncio.TimeoutError:
             await self._terminate(proc)
             await self._finish_io(io_task)
-            captured_stderr = bytes(stderr_chunks).decode("utf-8", errors="replace")
+            captured_stderr = mask_credentials(
+                bytes(stderr_chunks).decode("utf-8", errors="replace")
+            )
             timeout_message = f"Command timed out after {timeout}s"
             return ExecResult(
                 stdout=bytes(stdout_chunks).decode("utf-8", errors="replace"),
@@ -322,11 +330,17 @@ class LocalEnvironment:
                     if stall_event is not None:
                         stall_event.set()
                     _append_bounded_tail(stdout_chunks, line, _MAX_STDOUT_CAPTURE_BYTES)
+                    # easybutt0n-415: the live trajectory file and the streaming
+                    # artifact writer are disk writes, so they receive the masked
+                    # line.  (The in-memory stdout above stays raw: adapters apply
+                    # their own redaction to it, and every manager write site masks
+                    # again before disk -- both layers are idempotent.)
+                    masked_line = mask_credentials_bytes(line)
                     if fh is not None:
                         try:
-                            _append_bounded_tail(tee_tail, line, _MAX_LIVE_TRAJECTORY_BYTES)
-                            fh.write(line)
-                            tee_size += len(line)
+                            _append_bounded_tail(tee_tail, masked_line, _MAX_LIVE_TRAJECTORY_BYTES)
+                            fh.write(masked_line)
+                            tee_size += len(masked_line)
                             if tee_size > compact_after:
                                 # Keep the most recent complete-ish JSONL tail.
                                 # The first retained line may be partial; all
