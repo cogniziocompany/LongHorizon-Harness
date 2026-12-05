@@ -122,13 +122,14 @@ class CuaHarnessClaudeCodeAgent(BaseAgent):
             **kwargs,
         )
 
-        # Harbor's factory passes ``extra_env`` into the agent constructor, but
-        # ``BaseAgent.__init__`` (Harbor >= 0.13) does not persist unknown kwargs,
-        # so ``self.extra_env`` is never set by ``super().__init__``. The reads
-        # below (and in subclasses) would then raise ``AttributeError``. Store it
-        # explicitly so env-driven configuration works regardless of the Harbor
-        # version in the environment.
-        self.extra_env = dict(extra_env or {})
+        # ``BaseAgent.extra_env`` (Harbor 0.18.0) is a read-only property with no
+        # setter, so the constructor must not assign it (that raised
+        # AttributeError at construction). ``super().__init__`` above already
+        # stored the same value on the private ``_extra_env`` attribute; keep it
+        # there and read that attribute for this class's own env lookups. The
+        # base property returns a copy of ``_extra_env``, so no override is
+        # needed.
+        self._extra_env = dict(extra_env or {})
 
         default_config = HarnessConfig()
         self._api_key = api_key
@@ -136,65 +137,65 @@ class CuaHarnessClaudeCodeAgent(BaseAgent):
         self._harness_model = _coerce_str(
             harness_model or agent_model,
             env_keys=("CUA_HARNESS_MODEL",),
-            env=self.extra_env,
+            env=self._extra_env,
         )
         self._verifier_model = _coerce_str(
             verifier_model,
             env_keys=("CUA_HARNESS_VERIFIER_MODEL",),
-            env=self.extra_env,
+            env=self._extra_env,
         )
         self._workspace_path = workspace_path
         self._harness_dir = _coerce_str(
             harness_dir,
             env_keys=("CUA_HARNESS_DIR",),
-            env=self.extra_env,
+            env=self._extra_env,
         )
         self._max_rounds = _coerce_int(
             max_rounds,
             env_keys=("CUA_HARNESS_MAX_ROUNDS", "CUA_HARNESS_MAX_EPISODES"),
-            env=self.extra_env,
+            env=self._extra_env,
             default=30,
         )
         self._episode_timeout_sec = _coerce_int(
             episode_timeout_sec,
             env_keys=("CUA_HARNESS_TASK_TIMEOUT_SECONDS", "CUA_HARNESS_EPISODE_TIMEOUT_SECONDS"),
-            env=self.extra_env,
+            env=self._extra_env,
             default=4200,
         )
         self._cli_task_timeout_sec = _coerce_int(
             cli_task_timeout_sec,
             env_keys=("CUA_HARNESS_CLI_TASK_TIMEOUT_SECONDS",),
-            env=self.extra_env,
+            env=self._extra_env,
             default=1800,
         )
         self._orchestrator_timeout_sec = _coerce_int(
             orchestrator_timeout_sec,
             env_keys=("CUA_HARNESS_ORCHESTRATOR_TIMEOUT_SECONDS",),
-            env=self.extra_env,
+            env=self._extra_env,
             default=min(self._episode_timeout_sec, 300),
         )
         self._verifier_timeout_sec = _coerce_int(
             verifier_timeout_sec,
             env_keys=("CUA_HARNESS_VERIFIER_TIMEOUT_SECONDS",),
-            env=self.extra_env,
+            env=self._extra_env,
             default=min(self._episode_timeout_sec, 300),
         )
         self._max_turns = _coerce_int(
             max_turns,
             env_keys=("CUA_HARNESS_ROLE_MAX_TURNS", "CLAUDE_CODE_MAX_TURNS"),
-            env=self.extra_env,
+            env=self._extra_env,
             default=20,
         )
         self._orchestrator_max_turns = _coerce_int(
             orchestrator_max_turns,
             env_keys=("CUA_HARNESS_ORCHESTRATOR_MAX_TURNS",),
-            env=self.extra_env,
+            env=self._extra_env,
             default=min(self._max_turns, 8),
         )
         self._verifier_max_turns = _coerce_int(
             verifier_max_turns,
             env_keys=("CUA_HARNESS_VERIFIER_MAX_TURNS",),
-            env=self.extra_env,
+            env=self._extra_env,
             default=min(self._max_turns, 8),
         )
         self._verifier_context_chars = max(
@@ -202,7 +203,7 @@ class CuaHarnessClaudeCodeAgent(BaseAgent):
             _coerce_int(
                 verifier_context_chars,
                 env_keys=("CUA_HARNESS_VERIFIER_CONTEXT_CHARS",),
-                env=self.extra_env,
+                env=self._extra_env,
                 default=default_config.verifier_context_chars,
             ),
         )
@@ -214,7 +215,7 @@ class CuaHarnessClaudeCodeAgent(BaseAgent):
                     "CUA_HARNESS_VERIFIER_TASK_OUTPUT_CHARS",
                     "CUA_HARNESS_VERIFIER_TRAJECTORY_CHARS",
                 ),
-                env=self.extra_env,
+                env=self._extra_env,
                 default=default_config.verifier_task_output_chars,
             ),
         )
@@ -223,7 +224,7 @@ class CuaHarnessClaudeCodeAgent(BaseAgent):
             _coerce_int(
                 verifier_prompt_chars,
                 env_keys=("CUA_HARNESS_VERIFIER_PROMPT_CHARS",),
-                env=self.extra_env,
+                env=self._extra_env,
                 default=default_config.verifier_prompt_chars,
             ),
         )
@@ -232,7 +233,7 @@ class CuaHarnessClaudeCodeAgent(BaseAgent):
             _coerce_int(
                 role_verified_context_chars,
                 env_keys=("CUA_HARNESS_ROLE_VERIFIED_CONTEXT_CHARS",),
-                env=self.extra_env,
+                env=self._extra_env,
                 default=default_config.role_verified_context_chars,
             ),
         )
@@ -241,7 +242,7 @@ class CuaHarnessClaudeCodeAgent(BaseAgent):
             _coerce_int(
                 role_history_chars,
                 env_keys=("CUA_HARNESS_ROLE_HISTORY_CHARS",),
-                env=self.extra_env,
+                env=self._extra_env,
                 default=default_config.role_history_chars,
             ),
         )
@@ -250,14 +251,14 @@ class CuaHarnessClaudeCodeAgent(BaseAgent):
             _coerce_int(
                 role_memory_chars,
                 env_keys=("CUA_HARNESS_ROLE_MEMORY_CHARS",),
-                env=self.extra_env,
+                env=self._extra_env,
                 default=default_config.role_memory_chars,
             ),
         )
         self._effort = _coerce_str(
             effort,
             env_keys=("CUA_HARNESS_CLAUDE_CODE_EFFORT", "CLAUDE_CODE_EFFORT_LEVEL"),
-            env=self.extra_env,
+            env=self._extra_env,
         )
         self._model_info = dict(model_info or {}) if model_info is not None else None
         self._claude_sampling_config = _build_claude_sampling_config(
@@ -270,7 +271,7 @@ class CuaHarnessClaudeCodeAgent(BaseAgent):
         self._dashscope_wait_timeout_sec = _coerce_optional_int(
             _first_non_none(
                 dashscope_wait_timeout_sec,
-                self.extra_env.get("CUA_HARNESS_DASHSCOPE_WAIT_TIMEOUT_SECONDS"),
+                self._extra_env.get("CUA_HARNESS_DASHSCOPE_WAIT_TIMEOUT_SECONDS"),
                 os.environ.get("CUA_HARNESS_DASHSCOPE_WAIT_TIMEOUT_SECONDS"),
             )
         )
@@ -278,7 +279,7 @@ class CuaHarnessClaudeCodeAgent(BaseAgent):
         self._claude_version = _coerce_str(
             claude_version,
             env_keys=("CUA_HARNESS_CLAUDE_CODE_VERSION", "CLAUDE_CODE_VERSION"),
-            env=self.extra_env,
+            env=self._extra_env,
         )
         self._installed_claude_code_proxy = False
 
@@ -295,7 +296,7 @@ class CuaHarnessClaudeCodeAgent(BaseAgent):
                 logs_dir=self.logs_dir / "claude_code_install",
                 model_name=self.model_name,
                 version=self._claude_version,
-                extra_env=self.extra_env,
+                extra_env=self._extra_env,
             )
             await installer.setup(environment)
 
@@ -586,9 +587,9 @@ class CuaHarnessClaudeCodeAgent(BaseAgent):
     def _resolve_api_key(self) -> str | None:
         return (
             self._api_key
-            or self.extra_env.get("ANTHROPIC_API_KEY")
-            or self.extra_env.get("ANTHROPIC_AUTH_TOKEN")
-            or self.extra_env.get("OPENAI_API_KEY")
+            or self._extra_env.get("ANTHROPIC_API_KEY")
+            or self._extra_env.get("ANTHROPIC_AUTH_TOKEN")
+            or self._extra_env.get("OPENAI_API_KEY")
             or os.environ.get("ANTHROPIC_API_KEY")
             or os.environ.get("ANTHROPIC_AUTH_TOKEN")
             or os.environ.get("OPENAI_API_KEY")
@@ -597,8 +598,8 @@ class CuaHarnessClaudeCodeAgent(BaseAgent):
     def _resolve_base_url(self) -> str | None:
         return (
             self._base_url
-            or self.extra_env.get("ANTHROPIC_BASE_URL")
-            or self.extra_env.get("OPENAI_BASE_URL")
+            or self._extra_env.get("ANTHROPIC_BASE_URL")
+            or self._extra_env.get("OPENAI_BASE_URL")
             or os.environ.get("ANTHROPIC_BASE_URL")
             or os.environ.get("OPENAI_BASE_URL")
         )
@@ -607,8 +608,8 @@ class CuaHarnessClaudeCodeAgent(BaseAgent):
         return (
             self._harness_model
             or self.model_name
-            or self.extra_env.get("CUA_HARNESS_MODEL")
-            or self.extra_env.get("ANTHROPIC_MODEL")
+            or self._extra_env.get("CUA_HARNESS_MODEL")
+            or self._extra_env.get("ANTHROPIC_MODEL")
             or os.environ.get("CUA_HARNESS_MODEL")
             or os.environ.get("ANTHROPIC_MODEL")
             or "claude-sonnet-4-20250514"
