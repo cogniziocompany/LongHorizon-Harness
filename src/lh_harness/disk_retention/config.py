@@ -37,6 +37,17 @@ under the node work root:
   have belonged only to TERMINAL runs before it is eligible (default
   ``336`` = 14 days).  ``0`` or a negative value disables the rule: no clone
   is ever old enough, so the sweep lists and removes nothing.
+
+Three further settings gate run-scratch ``/tmp`` cleanup (``scratch.py``,
+CT110 part B), which removes the scratch directory the harness recorded for
+a run once that run is terminal:
+
+* ``LH_HARNESS_DISK_SCRATCH_CLEANUP_ENABLED`` — explicit opt-in flag
+  (default ``false``).  With it unset/false nothing is ever removed.
+* ``LH_HARNESS_DISK_SCRATCH_CLEANUP_DRY_RUN`` — when ``true`` (the default)
+  the cleanup only logs what it would remove; set ``false`` to remove.
+* ``LH_HARNESS_DISK_SCRATCH_GRACE_HOURS`` — how long after a run's
+  ``finished_at`` its scratch is kept for audit reads (default ``4``).
 """
 
 from __future__ import annotations
@@ -61,6 +72,9 @@ SETTING_PAUSE_PCT = "LH_HARNESS_DISK_PAUSE_PCT"
 SETTING_RESUME_PCT = "LH_HARNESS_DISK_RESUME_PCT"
 SETTING_WORKSPACE_RETENTION_ENABLED = "LH_HARNESS_DISK_WORKSPACE_RETENTION_ENABLED"
 SETTING_WORKSPACE_MAX_AGE_HOURS = "LH_HARNESS_DISK_WORKSPACE_MAX_AGE_HOURS"
+SETTING_SCRATCH_CLEANUP_ENABLED = "LH_HARNESS_DISK_SCRATCH_CLEANUP_ENABLED"
+SETTING_SCRATCH_CLEANUP_DRY_RUN = "LH_HARNESS_DISK_SCRATCH_CLEANUP_DRY_RUN"
+SETTING_SCRATCH_GRACE_HOURS = "LH_HARNESS_DISK_SCRATCH_GRACE_HOURS"
 
 SETTING_NAMES: tuple[str, ...] = (
     SETTING_RUN_MAX_AGE_DAYS,
@@ -73,6 +87,9 @@ SETTING_NAMES: tuple[str, ...] = (
     SETTING_RESUME_PCT,
     SETTING_WORKSPACE_RETENTION_ENABLED,
     SETTING_WORKSPACE_MAX_AGE_HOURS,
+    SETTING_SCRATCH_CLEANUP_ENABLED,
+    SETTING_SCRATCH_CLEANUP_DRY_RUN,
+    SETTING_SCRATCH_GRACE_HOURS,
 )
 
 # Defaults match the operator-approved thresholds in CT110-DISK.
@@ -90,6 +107,13 @@ DEFAULT_RESUME_PCT = 85
 # before it is a candidate, and matches the run-folder age rule's horizon.
 DEFAULT_WORKSPACE_RETENTION_ENABLED = False
 DEFAULT_WORKSPACE_MAX_AGE_HOURS = 336
+# Run-scratch /tmp cleanup (CT110 part B) is opt-in and dry-run first:
+# nothing is removed until an operator enables the flag AND turns the
+# dry-run off.  The grace keeps a finished run's scratch readable for the
+# audit that follows it ("a few hours").
+DEFAULT_SCRATCH_CLEANUP_ENABLED = False
+DEFAULT_SCRATCH_CLEANUP_DRY_RUN = True
+DEFAULT_SCRATCH_GRACE_HOURS = 4
 
 _TRUTHY = frozenset({"1", "true", "yes", "on", "enabled"})
 _FALSY = frozenset({"0", "false", "no", "off", "disabled", ""})
@@ -183,6 +207,18 @@ class DiskRetentionConfig:
     workspace_retention_enabled: bool = DEFAULT_WORKSPACE_RETENTION_ENABLED
     workspace_max_age_hours: int = DEFAULT_WORKSPACE_MAX_AGE_HOURS
     workspace_root: str = ""
+    # Run-scratch /tmp cleanup (``scratch.py``).  ``scratch_cleanup_enabled``
+    # is the ONLY thing that opens the deletion path; with it false (the
+    # default) nothing is removed at any entry point.  ``scratch_cleanup_dry_run``
+    # (default true) keeps even an enabled cleanup to logging.  A scratch
+    # directory is removed only once its run is TERMINAL and older than
+    # ``scratch_grace_hours`` past ``finished_at``.  ``scratch_root`` is the
+    # directory the harness records run scratch under; empty means "not
+    # configured", which is a no-op.
+    scratch_cleanup_enabled: bool = DEFAULT_SCRATCH_CLEANUP_ENABLED
+    scratch_cleanup_dry_run: bool = DEFAULT_SCRATCH_CLEANUP_DRY_RUN
+    scratch_grace_hours: int = DEFAULT_SCRATCH_GRACE_HOURS
+    scratch_root: str = ""
 
     # ------------------------------------------------------------ helpers --
     def cache_max_bytes_for(self, name: str) -> int:
@@ -303,6 +339,15 @@ def config_from_values(values: Mapping[str, Any] | None) -> DiskRetentionConfig:
         workspace_max_age_hours=_coerce_int(
             values.get(SETTING_WORKSPACE_MAX_AGE_HOURS), DEFAULT_WORKSPACE_MAX_AGE_HOURS
         ),
+        scratch_cleanup_enabled=_coerce_bool(
+            values.get(SETTING_SCRATCH_CLEANUP_ENABLED), DEFAULT_SCRATCH_CLEANUP_ENABLED
+        ),
+        scratch_cleanup_dry_run=_coerce_bool(
+            values.get(SETTING_SCRATCH_CLEANUP_DRY_RUN), DEFAULT_SCRATCH_CLEANUP_DRY_RUN
+        ),
+        scratch_grace_hours=_coerce_int(
+            values.get(SETTING_SCRATCH_GRACE_HOURS), DEFAULT_SCRATCH_GRACE_HOURS
+        ),
     )
 
 
@@ -333,6 +378,9 @@ __all__ = [
     "DEFAULT_WORKTREE_MAX_AGE_DAYS",
     "DEFAULT_WORKSPACE_MAX_AGE_HOURS",
     "DEFAULT_WORKSPACE_RETENTION_ENABLED",
+    "DEFAULT_SCRATCH_CLEANUP_DRY_RUN",
+    "DEFAULT_SCRATCH_CLEANUP_ENABLED",
+    "DEFAULT_SCRATCH_GRACE_HOURS",
     "DiskRetentionConfig",
     "RetainMode",
     "SETTING_CACHE_MAX_BYTES",
@@ -346,6 +394,9 @@ __all__ = [
     "SETTING_WORKTREE_MAX_AGE_DAYS",
     "SETTING_WORKSPACE_MAX_AGE_HOURS",
     "SETTING_WORKSPACE_RETENTION_ENABLED",
+    "SETTING_SCRATCH_CLEANUP_DRY_RUN",
+    "SETTING_SCRATCH_CLEANUP_ENABLED",
+    "SETTING_SCRATCH_GRACE_HOURS",
     "config_from_runtime",
     "config_from_values",
 ]

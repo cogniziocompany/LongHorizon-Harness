@@ -27,7 +27,18 @@ state when a node starts running low on disk:
    is a removal candidate.  **Opt-in**: nothing is deleted unless
    `LH_HARNESS_DISK_WORKSPACE_RETENTION_ENABLED` is `true` (default
    `false`).  See "Terminal-run clone workspaces" below.
-6. **All thresholds are in the settings DB** (see
+6. **Run-scratch `/tmp` cleanup** (easybutt0n-17, CT110 part B): when a run
+   reaches a terminal state and its `finished_at` is older than
+   `LH_HARNESS_DISK_SCRATCH_GRACE_HOURS` (default 4 h, kept for audit
+   reads), the scratch directory recorded for *that* run
+   (`scratch_dir` in its `owner.json`, always `<scratch_root>/<run_id>`)
+   is a removal candidate.  **Opt-in and dry-run first**: nothing is
+   removed unless `LH_HARNESS_DISK_SCRATCH_CLEANUP_ENABLED` is `true`
+   (default `false`) *and* `LH_HARNESS_DISK_SCRATCH_CLEANUP_DRY_RUN` is
+   `false` (default `true`); until then the cleanup only logs what it
+   would remove.  Nothing else under `/tmp` is ever a candidate.  See
+   "Run-scratch `/tmp` cleanup" below.
+7. **All thresholds are in the settings DB** (see
    `docs/settings-store.md`); no threshold is hard-coded outside the loader
    in `src/lh_harness/disk_retention/config.py`.  Each appears on the
    admin screen next to the other settings.
@@ -67,6 +78,9 @@ state.
 | `LH_HARNESS_DISK_RESUME_PCT` | 85 | Disk usage under which launches auto-resume |
 | `LH_HARNESS_DISK_WORKSPACE_RETENTION_ENABLED` | `false` | Explicit opt-in for terminal-run clone-workspace removal |
 | `LH_HARNESS_DISK_WORKSPACE_MAX_AGE_HOURS` | 336 (14 d) | Age a terminal-run clone must exceed before it can be removed; `0` or negative disables the rule |
+| `LH_HARNESS_DISK_SCRATCH_CLEANUP_ENABLED` | `false` | Explicit opt-in for run-scratch `/tmp` cleanup at a run's terminal state |
+| `LH_HARNESS_DISK_SCRATCH_CLEANUP_DRY_RUN` | `true` | Only log what the scratch cleanup would remove; set `false` to remove |
+| `LH_HARNESS_DISK_SCRATCH_GRACE_HOURS` | 4 | Hours after `finished_at` that a terminal run's scratch is kept for audit reads |
 
 For `LH_HARNESS_DISK_WORKSPACE_MAX_AGE_HOURS`, a setting of `0` (or any
 negative value) disables the rule: no clone is ever old enough, so the
@@ -153,6 +167,80 @@ as clean.
 Enabling this on a node is a tooled-seat action: overseer1 or
 overseer1-op enables it after review, dry-run first; a run never enables it.
 
+## Run-scratch `/tmp` cleanup
+
+CT110's rootfs filled to 90 % three times in 24 h with one root cause:
+harness run scratch under `/tmp` was never cleaned by its owner (33 GB in
+7,474 entries in about a day).  `src/lh_harness/disk_retention/scratch.py`
+is the root-cause fix (plan part B): the harness that recorded a run's
+scratch directory removes it once the run is terminal.  It is the same
+family as the workspace rule above and lives in the same package — no new
+daemon, service or entry point.
+
+**What is a candidate.**  Only the directory recorded for the run in its
+own `control/owner.json` (`scratch_dir`), and only when that path sits
+strictly inside the configured scratch root (the supervisor's
+`scratch_root`, else `LH_HARNESS_SCRATCH_ROOT`, else the system temp dir).
+Nothing here globs, lists or scans `/tmp`: every other entry under it is
+invisible to this module.
+
+**When.**  The supervisor's existing terminal gate
+(`_maybe_park_terminal_workspace`, the same poll that parks the clone)
+calls `cleanup_run_scratch(run_id)` for the run that just became terminal.
+Removal requires the run's durable lifecycle to be terminal (`completed`,
+`failed`, `cancelled`, `blocked`, `incomplete`) *and* its `finished_at`
+older than `LH_HARNESS_DISK_SCRATCH_GRACE_HOURS` (default 4 h) — "a grace
+of a few hours for audit reads".  A live run's scratch is never a
+candidate, whatever its `finished_at` says.
+
+**Modes.**
+
+* `LH_HARNESS_DISK_SCRATCH_CLEANUP_ENABLED` (default `false`): with it
+  unset or `false` every entry point returns before any filesystem lookup.
+* `LH_HARNESS_DISK_SCRATCH_CLEANUP_DRY_RUN` (default `true`): the
+  candidate set is computed and one `INFO` line per candidate names the
+  path that *would* be removed; nothing is removed.  Leave it on to
+  review the log lines first.
+* Both `true` and `false` respectively: the validated directory is
+  removed with `rmtree`.
+
+**Symlinks are never followed.**  Containment is evaluated on resolved
+paths: the scratch root is resolved once (a root reached through a
+symlink is the configured location and is followed on purpose), the
+recorded path's normalised text must sit strictly inside either spelling
+of it, and then every component from the root down to the leaf is
+`lstat`-ed.  A symlink anywhere on the way — an intermediate component
+(`<scratch_root>/link -> /elsewhere` with the path recorded as
+`<scratch_root>/link/<run>`) or the leaf itself — means the lexical path
+and the real target disagree; the candidate is skipped with a warning
+naming the link and nothing is touched.  `rmtree` is only ever given the
+validated resolved path, and it unlinks a symlink *inside* the tree as a
+link without descending into its target.
+
+**Orphan sweep (log-only).**  The plan also asks to "sweep orphans on
+start".  `sweep_orphan_scratch` runs once per supervisor lifetime, on the
+first terminal observation and only with the flag on: it walks the *runs
+tree* (the harness's own records, never `/tmp`) and runs each record
+through the same gate with the dry-run forced on, so an expired orphan is
+reported `would_remove` and named in a log line.  It never removes,
+whatever the configuration says — live-mode deletion in this module is
+limited to the run that just terminated.  Removing an orphan that outlived
+its terminal observation is a follow-up.
+
+**Report states.**  `disabled`, `no_scratch_dir`, `kept_live`,
+`deferred_grace`, `outside_root`, `skipped_symlink`, `would_remove`,
+`removed`, `error`.
+
+**Real-node behaviour today.**  No launcher code writes `scratch_dir` into
+`owner.json` yet, so on a current node every run reports
+`no_scratch_dir` and the flag removes nothing; the cleanup is wired and
+tested but inert until run-scratch directories are recorded at launch.
+Recording them (and pointing the run's `TMPDIR` at the recorded
+directory) is the named follow-up that makes this rule act.
+
+Enabling this on a node is likewise a tooled-seat action, dry-run first; a
+run never enables it.
+
 ## State machine
 
 | Disk usage | `state` in `/api/meta.disk` | Launcher behaviour |
@@ -167,8 +255,11 @@ overseer1-op enables it after review, dry-run first; a run never enables it.
 `tests/test_disk_retention.py` exercises every rule with mock
 filesystems and a fake settings DB; `tests/test_workspace_retention.py`
 covers the terminal-run clone-workspace predicate, dry-run, enforcement
-gate and settings defaults.  Run with:
+gate and settings defaults; `tests/test_scratch_cleanup.py` covers the
+run-scratch `/tmp` cleanup (flag off, dry-run, own-dir-only removal,
+symlinked components and roots, log-only orphan sweep, the real terminal
+gate).  Run with:
 
 ```bash
-pytest tests/test_disk_retention.py tests/test_workspace_retention.py -q
+pytest tests/test_disk_retention.py tests/test_workspace_retention.py tests/test_scratch_cleanup.py -q
 ```
