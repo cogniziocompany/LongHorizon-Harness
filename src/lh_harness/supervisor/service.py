@@ -868,6 +868,15 @@ class RunSupervisor:
         self._reconcile_slots = threading.BoundedSemaphore(
             _reconcile_concurrency_from_env()
         )
+        # easybutt0n-17 (CT110 part B): run-scratch /tmp cleanup inputs.  Both
+        # are None until the terminal gate first needs them, which resolves
+        # them from the environment / settings DB (see
+        # ``_scratch_cleanup_inputs``); tests and embedders may set them
+        # directly.  ``_scratch_orphans_swept`` makes the start-up orphan
+        # sweep a one-shot per supervisor lifetime.
+        self.scratch_root: str | Path | None = None
+        self.scratch_config: Any = None
+        self._scratch_orphans_swept = False
 
     @contextmanager
     def _supervisor_locked(self):
@@ -1412,6 +1421,72 @@ class RunSupervisor:
             self._park_workspace(run_id)
         except Exception:  # pragma: no cover - defensive
             logger.exception("park gate failed unexpectedly for run %s", run_id)
+        # easybutt0n-17 (CT110 part B): the same terminal observation that
+        # parks the workspace also releases the run's own /tmp scratch.
+        self._cleanup_terminal_run_scratch(run_id, status)
+
+    def _scratch_cleanup_inputs(self) -> tuple[str | Path | None, Any]:
+        """Resolve the scratch root and retention config for scratch cleanup.
+
+        The config comes from the live settings runtime, read fresh on every
+        call (no restart to enable or disable), exactly like the launcher's
+        terminal-workspace sweep.  ``scratch_root`` defaults to the system
+        temp directory — the ``/tmp`` CT110 filled — unless the supervisor
+        was given one (``self.scratch_root``, e.g. ``LH_HARNESS_SCRATCH_ROOT``
+        at construction).  A settings store that cannot be read yields the
+        default config, whose flag is OFF.
+        """
+
+        from ..disk_retention import config_from_runtime
+
+        scratch_root = getattr(self, "scratch_root", None) or os.environ.get("LH_HARNESS_SCRATCH_ROOT")
+        if not scratch_root:
+            import tempfile
+
+            scratch_root = tempfile.gettempdir()
+        cfg = getattr(self, "scratch_config", None)
+        if cfg is None:
+            try:
+                from ..settings_store import active_runtime
+
+                cfg = config_from_runtime(active_runtime())
+            except Exception:  # noqa: BLE001 - a broken store must yield the OFF default
+                cfg = config_from_runtime(None)
+        return scratch_root, cfg
+
+    def _cleanup_terminal_run_scratch(self, run_id: str, status: dict[str, Any]) -> None:
+        """Remove the run's recorded scratch dir once it is terminal (part B).
+
+        Scoped to the run that just terminated: only the ``scratch_dir`` in
+        its own owner record is a candidate, and only after the grace
+        window.  Fail-open like the park gate: cleanup must never raise into
+        the poller.  A no-op unless ``LH_HARNESS_DISK_SCRATCH_CLEANUP_ENABLED``
+        is set; dry-run (the default) only logs.
+        """
+
+        try:
+            from ..disk_retention import cleanup_run_scratch
+
+            scratch_root, cfg = self._scratch_cleanup_inputs()
+            if not getattr(self, "_scratch_orphans_swept", False):
+                # "sweeps orphans on start": once per supervisor lifetime,
+                # on the first terminal observation (the harness's own start
+                # may precede any launch), walk the run records for terminal
+                # runs whose scratch outlived the grace.
+                self._scratch_orphans_swept = True
+                if cfg.scratch_cleanup_enabled:
+                    from ..disk_retention import sweep_orphan_scratch
+
+                    sweep_orphan_scratch(runs_root=self.runs_root, scratch_root=scratch_root, config=cfg)
+            if not cfg.scratch_cleanup_enabled:
+                return
+            report = cleanup_run_scratch(
+                run_id, runs_root=self.runs_root, scratch_root=scratch_root, config=cfg
+            )
+            if report.state == "removed":
+                logger.info("run-scratch cleanup: %s removed for run %s", report.scratch_dir, run_id)
+        except Exception:  # noqa: BLE001 - cleanup must never break the poller
+            logger.exception("run-scratch cleanup failed unexpectedly for run %s", run_id)
 
     def _replay_pending_lifecycle(
         self,
