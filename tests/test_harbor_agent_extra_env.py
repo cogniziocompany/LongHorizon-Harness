@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import sys
+import pytest
 from pathlib import Path
 
 # The agent lives in the TB-harness source tree, not the top-level package.
@@ -22,6 +23,9 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _TB_HARNESS_SRC = _REPO_ROOT / "eval" / "TB-harness" / "Harness" / "src"
 if str(_TB_HARNESS_SRC) not in sys.path:
     sys.path.insert(0, str(_TB_HARNESS_SRC))
+
+# Skip where harbor is absent; the changed path is exercised where harbor 0.18.0 is installed.
+pytest.importorskip("harbor")
 
 
 def test_agent_constructs_with_extra_env_under_harbor_018(tmp_path: Path) -> None:
