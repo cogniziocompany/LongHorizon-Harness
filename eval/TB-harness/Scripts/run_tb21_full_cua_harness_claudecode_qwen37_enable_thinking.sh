@@ -29,4 +29,14 @@ if [[ -z "${ANTHROPIC_BASE_URL:-}" ]]; then
   exit 2
 fi
 
+# Staging (external clone or symlink, README step 2) lands every task shell
+# script at mode 0644; the harbor verifier runs them from a read-only tests
+# mount and dies with rc=126 (permission denied) when the exec bit is missing.
+# The dataset path (datasets/terminal-bench-2-1/tasks, see the config's
+# datasets section) resolves relative to $REPO_DIR, which is where the CWD is
+# pinned above, so set the exec bits right after it is available, before
+# `harbor run`.
+conda run --no-capture-output -n "$CONDA_ENV" python -m staging \
+  "${REPO_DIR}/datasets/terminal-bench-2-1/tasks"
+
 conda run --no-capture-output -n "$CONDA_ENV" harbor run -c "$CONFIG_PATH"
