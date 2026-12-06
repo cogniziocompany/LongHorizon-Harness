@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, Iterable
 
 from . import HOMEPAGE, ISSUES_URL, __version__
+from .credential_mask import mask_credential_value
 from .config import (
     PROJECT_CONFIG_PATH,
     ProjectConfigError,
@@ -213,6 +214,10 @@ def _write_argparse_failure(
         "error": message,
         "exception_type": "SystemExit",
     }
+    # argparse echoes the rejected argv value verbatim (``invalid choice:
+    # 'ghp_…'``), so the report is masked before it reaches disk like every
+    # other run write site.
+    report = mask_credential_value(report)
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     root = log_dir
     role_dir = root / "role_orchestration"
@@ -2673,6 +2678,9 @@ def _write_bootstrap_failure(log_dir: str, task: str, exc: BaseException, *, max
         "exception_type": type(exc).__name__,
         "traceback_tail": trace[-12000:],
     }
+    # Exception text and the traceback tail can embed argv, env dumps or
+    # clone URLs; mask the whole report before it is serialized to disk.
+    report = mask_credential_value(report)
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     for target in (root / "report.json", role_dir / "report.json"):
         try:
@@ -2681,7 +2689,7 @@ def _write_bootstrap_failure(log_dir: str, task: str, exc: BaseException, *, max
             pass
     events = role_dir / "events.jsonl"
     try:
-        _append_jsonl_nofollow(events, {
+        _append_jsonl_nofollow(events, mask_credential_value({
             "schema_version": 1,
             "event": "role_harness_failed",
             "status": "failed",
@@ -2689,7 +2697,7 @@ def _write_bootstrap_failure(log_dir: str, task: str, exc: BaseException, *, max
             "reason": str(exc),
             "exception_type": type(exc).__name__,
             "traceback_tail": trace[-4000:],
-        })
+        }))
     except OSError:
         pass
 

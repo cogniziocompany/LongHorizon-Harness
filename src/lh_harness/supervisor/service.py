@@ -630,6 +630,21 @@ def _report_status(report: dict[str, Any]) -> str:
     return canonical_lifecycle_status(report.get("status"), default="") if report else ""
 
 
+def _masked_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Mask credential values in a run record before it is serialised to disk.
+
+    Routes through :func:`lh_harness.credential_mask.mask_credentials` -- the
+    one write-time masking function -- via its ``mask_credential_value``
+    helper.  The import is deferred: ``credential_mask`` imports
+    ``experience.redact``, and ``lh_harness.experience`` imports this package,
+    so a module-level import here would be circular.
+    """
+
+    from ..credential_mask import mask_credential_value
+
+    return mask_credential_value(record)
+
+
 def _missing_completion_evidence(report: dict[str, Any], report_status: str | None = None) -> bool:
     return (
         (report_status if report_status is not None else _report_status(report)) == "completed"
@@ -1233,20 +1248,29 @@ class RunSupervisor:
         reason: str,
         report: dict[str, Any],
     ) -> None:
-        """Persist a durable explanation when a worker exits unexpectedly."""
+        """Persist a durable explanation when a worker exits unexpectedly.
+
+        ``reason`` is free text (a worker ``failure_reason``, an exit
+        explanation) and ``task`` is the caller's prompt, so both diagnostics
+        are masked once here, before serialisation -- the single point where
+        the crash record and the supervisor-generated ``report.json`` reach
+        disk.
+        """
 
         logs = self._run_logs_dir(run_id)
         _ensure_dir_nofollow(logs)
-        crash = {
-            "schema_version": 1,
-            "supervisor_generated": True,
-            "status": "failed",
-            "run_id": run_id,
-            "exit_code": returncode,
-            "reason": reason,
-            "observed_at": time.time(),
-            "report_status": _report_status(report),
-        }
+        crash = _masked_record(
+            {
+                "schema_version": 1,
+                "supervisor_generated": True,
+                "status": "failed",
+                "run_id": run_id,
+                "exit_code": returncode,
+                "reason": reason,
+                "observed_at": time.time(),
+                "report_status": _report_status(report),
+            }
+        )
         target = logs / "crash_report.json"
         # Use a unique temporary path so an API restart cannot leave a partial
         # report.  This is intentionally local rather than going through the
@@ -1255,15 +1279,17 @@ class RunSupervisor:
             self._write_private_atomic_json(target, crash)
             if not report:
                 report_path = logs / "report.json"
-                report_payload = {
-                    "schema_version": 2,
-                    "status": "failed",
-                    "task": str(self._bus(run_id).read_owner().get("task") or ""),
-                    "completion_satisfied": False,
-                    "error": reason,
-                    "supervisor_generated": True,
-                    "exit_code": returncode,
-                }
+                report_payload = _masked_record(
+                    {
+                        "schema_version": 2,
+                        "status": "failed",
+                        "task": str(self._bus(run_id).read_owner().get("task") or ""),
+                        "completion_satisfied": False,
+                        "error": reason,
+                        "supervisor_generated": True,
+                        "exit_code": returncode,
+                    }
+                )
                 self._write_private_atomic_json(report_path, report_payload)
         except OSError:
             # Lifecycle state remains useful even if a read-only filesystem
@@ -1278,20 +1304,27 @@ class RunSupervisor:
         _atomic_bytes_write(path, payload)
 
     def _record_park_event(self, run_id: str, event_type: str, payload: dict[str, Any]) -> None:
-        """Append one ``workspace.parked`` event to the run's role events log."""
+        """Append one ``workspace.parked`` event to the run's role events log.
+
+        ``payload`` carries free text from the park (the stash message, a git
+        error that can embed a clone URL), so the whole record is masked once
+        before it is appended.
+        """
 
         try:
             logs = self._run_logs_dir(run_id)
             role_dir = logs / "role_orchestration"
             role_dir.mkdir(parents=True, exist_ok=True)
-            record = {
-                "schema_version": 2,
-                "event_id": f"{run_id}:park-{time.time():.6f}",
-                "type": event_type,
-                "ts": time.time(),
-                "run_id": run_id,
-                "payload": payload,
-            }
+            record = _masked_record(
+                {
+                    "schema_version": 2,
+                    "event_id": f"{run_id}:park-{time.time():.6f}",
+                    "type": event_type,
+                    "ts": time.time(),
+                    "run_id": run_id,
+                    "payload": payload,
+                }
+            )
             _append_jsonl(role_dir / "events.jsonl", record)
         except (OSError, ValueError, RuntimeError):
             # Parking itself has already happened (or safely not happened);
@@ -1305,7 +1338,7 @@ class RunSupervisor:
         try:
             logs = self._run_logs_dir(run_id)
             _ensure_dir_nofollow(logs)
-            self._write_private_atomic_json(logs / "park.json", report_payload)
+            self._write_private_atomic_json(logs / "park.json", _masked_record(report_payload))
         except (OSError, ValueError, RuntimeError):
             logger.exception("park report recording failed for run %s", run_id)
 
@@ -1318,13 +1351,15 @@ class RunSupervisor:
         the real queue event mechanism.
         """
 
-        record = {
-            "schema_version": 2,
-            "event_id": f"queue-{time.time():.6f}",
-            "type": event_type,
-            "ts": time.time(),
-            "payload": payload,
-        }
+        record = _masked_record(
+            {
+                "schema_version": 2,
+                "event_id": f"queue-{time.time():.6f}",
+                "type": event_type,
+                "ts": time.time(),
+                "payload": payload,
+            }
+        )
         try:
             queue_dir = self.runs_root / "queue"
             queue_dir.mkdir(parents=True, exist_ok=True)

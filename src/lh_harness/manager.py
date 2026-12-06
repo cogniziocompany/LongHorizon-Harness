@@ -17,6 +17,7 @@ from typing import Any, Awaitable, Callable
 
 from .adapters.base import AgentAdapter
 from .adapters.claude_permissions import is_git_internal_metadata_path
+from .credential_mask import mask_credential_value, mask_credentials
 from .safe_subprocess import git_argv
 from .agent_logs import (
     assistant_texts as decode_agent_assistant_texts,
@@ -1895,27 +1896,32 @@ def _final_report(
         if abort_reason == "manager_blocked"
         else "incomplete"
     )
-    return {
-        "schema_version": 2,
-        "variant": ROLE_VARIANT,
-        "mode": "role_orchestration",
-        "status": status,
-        "task": task,
-        "completion_satisfied": completion_satisfied,
-        "completion_authority": "manager_with_role_auditors",
-        "rounds_run": len(rounds),
-        "max_rounds": max_rounds,
-        "abort_reason": abort_reason,
-        "failure_reason": failure_reason,
-        "error": failure_reason or None,
-        "last_plan": last_plan,
-        "current_task_state": task_state,
-        "current_task_contract": task_contract,
-        "latest_auditor_report": latest_report_text,
-        "final_response": final_response,
-        "rounds": [asdict(item) for item in rounds],
-        "elapsed_seconds": round(elapsed_seconds, 3),
-    }
+    # easybutt0n-415: the returned report is masked here as well as at the disk
+    # write sites, so the in-memory value handed back to the CLI/supervisor and
+    # the ``role_harness_done`` event can never carry a credential either.
+    return mask_credential_value(
+        {
+            "schema_version": 2,
+            "variant": ROLE_VARIANT,
+            "mode": "role_orchestration",
+            "status": status,
+            "task": task,
+            "completion_satisfied": completion_satisfied,
+            "completion_authority": "manager_with_role_auditors",
+            "rounds_run": len(rounds),
+            "max_rounds": max_rounds,
+            "abort_reason": abort_reason,
+            "failure_reason": failure_reason,
+            "error": failure_reason or None,
+            "last_plan": last_plan,
+            "current_task_state": task_state,
+            "current_task_contract": task_contract,
+            "latest_auditor_report": latest_report_text,
+            "final_response": final_response,
+            "rounds": [asdict(item) for item in rounds],
+            "elapsed_seconds": round(elapsed_seconds, 3),
+        }
+    )
 
 
 def _read_local_bounded(path: Path, max_bytes: int, *, tail: bool = False) -> str | None:
@@ -2045,6 +2051,12 @@ def _write_terminal_failure(
                 ),
             }
         )
+    # easybutt0n-415: the crash report carries the in-memory rounds and the
+    # exception traceback, either of which can echo a credential.  Mask the
+    # structured report (not just the encoded text) so the value returned to
+    # the caller is masked too.  This function bypasses ``_write_local`` on
+    # purpose (synchronous, best-effort), so it masks here.
+    report = mask_credential_value(report)
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     for target in (report_path, role_report_path):
         try:
@@ -2699,8 +2711,13 @@ def _checkpoint_envelope(fields: dict[str, Any], checkpoint_kind: str) -> dict[s
     same recipe the supervisor validates (``supervisor/service.py:3357``), so a
     checkpoint written here is accepted there.  Keeping one envelope builder for
     both kinds means the mid-round and completed checkpoints cannot drift apart.
+
+    easybutt0n-415: ``fields`` is masked BEFORE the fingerprint is taken, so the
+    stored hash covers exactly the masked content a resume re-reads and the
+    torn-write check still passes on an intact checkpoint.
     """
 
+    fields = mask_credential_value(dict(fields))
     canonical = json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     payload = dict(fields)
     payload["schema_version"] = 1
@@ -2942,18 +2959,22 @@ async def _record_round(
     record: ManagedRound,
 ) -> None:
     # rounds.jsonl is the append-only local ledger; round.json mirrors the same
-    # state into the task VM for later inspection.
-    payload = json.dumps(asdict(record), ensure_ascii=False, indent=2)
+    # state into the task VM for later inspection.  The record is masked once
+    # here (easybutt0n-415) so the ledger, the mirror, the checkpoint and the
+    # event below all carry the same masked text.
+    masked_record = mask_credential_value(asdict(record))
+    payload = json.dumps(masked_record, ensure_ascii=False, indent=2)
     rounds_jsonl = role_dir / "rounds.jsonl"
-    _append_jsonl_nofollow(rounds_jsonl, asdict(record))
+    _append_jsonl_nofollow(rounds_jsonl, masked_record)
     await _write_remote_round_text(env, config, record.round_index, "round.json", payload)
     # Write an independently verifiable per-round checkpoint that resume and
     # continuation paths can load and validate without re-reading the ledger.
+    # (``_checkpoint_envelope`` masks the fields before fingerprinting them.)
     checkpoint = _round_checkpoint(record)
     checkpoint_path = _round_checkpoint_path(role_dir, record.round_index)
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     _write_local(checkpoint_path, json.dumps(checkpoint, ensure_ascii=False, indent=2))
-    _append_event(events_path, "managed_round_recorded", asdict(record))
+    _append_event(events_path, "managed_round_recorded", masked_record)
     # Push the complete round content (artifacts + trajectories) to fleet-admin
     # when configured.  This is intentionally best-effort and must never delay
     # or fail the local durable round record.
@@ -2990,7 +3011,7 @@ async def _write_remote_round_text(
     remote_dir = f"{config.harness_dir.rstrip('/')}/orchestration/rounds/round_{round_index:03d}"
     try:
         await ensure_remote_dir(env, remote_dir)
-        await write_remote_text(env, f"{remote_dir}/{name}", text)
+        await write_remote_text(env, f"{remote_dir}/{name}", mask_credentials(text))
     except Exception as exc:
         logger.warning(
             "remote trace write skipped for round_%03d/%s: %s",
@@ -3001,14 +3022,20 @@ async def _write_remote_round_text(
 
 
 async def _write_remote_text(env: Environment, path: str, text: str) -> None:
+    # easybutt0n-415: the remote mirror (task VM's .harness tree) gets the
+    # same write-time masking as the local record.
     try:
-        await write_remote_text(env, path, text)
+        await write_remote_text(env, path, mask_credentials(text))
     except Exception as exc:
         logger.warning("remote trace write skipped for %s: %s", path, exc)
 
 
 def _write_local(path: Path, text: str) -> None:
-    _atomic_bytes_write(path, text.encode("utf-8"))
+    # easybutt0n-415: every local run artifact goes through the one masking
+    # function before it touches disk (prompts, outputs, reports, transcripts,
+    # checkpoints, episode records, metadata).  Idempotent, so re-masking a
+    # text that was already masked upstream changes nothing.
+    _atomic_bytes_write(path, mask_credentials(text).encode("utf-8"))
 
 
 def _budget_to_dict(budget: EpisodeBudget) -> dict[str, int]:
@@ -3186,13 +3213,19 @@ def _append_event(path: Path, event: str, payload: dict[str, Any]) -> None:
                 sequence = sum(1 for line in fh if line.strip()) + 1
                 fh.seek(0, 2)
                 run_id = path.parents[2].name if len(path.parents) > 2 else "local"
-                record = {
-                    "schema_version": 1,
-                    "event_id": f"{run_id}:{sequence:06d}",
-                    "ts": time.time(),
-                    "event": event,
-                    **_json_safe(payload),
-                }
+                # easybutt0n-415: the record is masked once here so the ledger
+                # line below and the fleet-admin POST after the lock both carry
+                # masked text (events embed executor output, failure messages
+                # and the full final report).
+                record = mask_credential_value(
+                    {
+                        "schema_version": 1,
+                        "event_id": f"{run_id}:{sequence:06d}",
+                        "ts": time.time(),
+                        "event": event,
+                        **_json_safe(payload),
+                    }
+                )
                 fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
                 fh.flush()
                 try:
