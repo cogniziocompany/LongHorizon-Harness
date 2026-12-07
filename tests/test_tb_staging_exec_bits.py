@@ -10,6 +10,7 @@ dependency: the helper is pure filesystem logic.
 from __future__ import annotations
 
 import hashlib
+import os
 import sys
 from pathlib import Path
 
@@ -35,10 +36,11 @@ def test_ensure_exec_bits_makes_staged_sh_executable_without_changing_content(
     tests_dir.mkdir(parents=True)
     script = tests_dir / "test.sh"
     script.write_text("#!/bin/bash\necho fake task\n")
-    script.chmod(0o644)
+    os.chmod(script, 0o644)
     # A sibling non-.sh file must be left alone.
     readme = task / "task.yaml"
     readme.write_text("description: fake task\n")
+    os.chmod(readme, 0o644)
 
     before_sha = _sha256(script)
 
@@ -55,7 +57,7 @@ def test_ensure_exec_bits_is_idempotent_and_counts_only_changes(tmp_path: Path) 
     script = tmp_path / "nested" / "deep.sh"
     script.parent.mkdir(parents=True)
     script.write_text("#!/bin/bash\necho deep\n")
-    script.chmod(0o644)
+    os.chmod(script, 0o644)
 
     first = ensure_exec_bits(str(tmp_path))
     assert first == 1
