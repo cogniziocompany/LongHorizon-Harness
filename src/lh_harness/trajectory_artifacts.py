@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .agent_logs import parse_trajectory
+from .credential_mask import mask_credentials
 from .supervisor.control_bus import _append_jsonl, _atomic_bytes_write, _open_nofollow
 
 
@@ -77,6 +78,10 @@ class StreamingTrajectoryArtifactWriter:
         if self.step_count >= _MAX_NORMALIZED_STEPS:
             return
         raw = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line)
+        # easybutt0n-415: the normalized trajectory is a persisted run artifact
+        # (tool commands and results).  The local tee already hands over masked
+        # lines; masking again here keeps this writer safe for any other source.
+        raw = mask_credentials(raw)
         for source_step in parse_trajectory(raw):
             if self.step_count >= _MAX_NORMALIZED_STEPS:
                 break
@@ -127,7 +132,10 @@ def persist_trajectory_artifacts(
         raise ValueError(f"invalid trajectory role: {role_name!r}")
 
     _remove_role_step_images(round_dir, role_name)
-    steps = parse_trajectory(str(raw or ""), max_steps=_MAX_NORMALIZED_STEPS)
+    # easybutt0n-415: ``raw`` may be the in-memory actions_log of an adapter
+    # that never went through the local tee; mask before parsing so every
+    # normalized step written below is masked.
+    steps = parse_trajectory(mask_credentials(str(raw or "")), max_steps=_MAX_NORMALIZED_STEPS)
     normalized: list[dict[str, Any]] = []
     screenshots: list[dict[str, Any]] = []
     total_bytes = 0

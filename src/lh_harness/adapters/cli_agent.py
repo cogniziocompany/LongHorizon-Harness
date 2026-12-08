@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Callable
 from pathlib import PurePath
 
+from ..credential_mask import mask_credentials
 from ..environment.base import Environment
 from ..environment.remote_files import write_remote_text
 from ..episode_stats import summarize_episode
@@ -159,16 +160,32 @@ class CommandAgentAdapter:
         if stall_window is not None and _env_supports_stall_watchdog(env):
             exec_kwargs["no_output_stall_seconds"] = stall_window
         result = await env.exec(command, **exec_kwargs)  # type: ignore[arg-type]
+        # easybutt0n-415: mask the child's output at the source, before any
+        # field of the EpisodeResult is derived from it.  Two layers, in this
+        # order on purpose:
+        #   1. ``redact_secrets`` (PR #255) -- shape-based (gh[pousr]_...,
+        #      Bearer, NAME=value, URL credentials).  It runs FIRST so the text
+        #      it already covers keeps its existing marker and behaviour.
+        #   2. ``mask_credentials`` -- replaces the exact value of every secret
+        #      the harness holds.  It catches what a shape rule cannot: a held
+        #      token printed bare in another shape (a classic 40-hex PAT has no
+        #      ghp_ prefix).
+        # A timed-out episode is the case this matters most for: the killed
+        # CLI's partial output is kept on purpose, and every persisted field
+        # (actions_log, assistant_visible_output, stderr_tail, and the episode
+        # agent.log written from them) is built from these two strings.  Both
+        # layers are idempotent and their markers are stable under each other.
+        stdout_log = mask_credentials(redact_secrets(result.stdout))
+        stderr_log = mask_credentials(redact_secrets(result.stderr))
         duration_ms = int((time.monotonic() - start) * 1000)
         stalled = result.termination_reason == "stall"
         if result.termination_reason == "timeout":
             status = "timeout"
         else:
             status = "done" if result.exit_code == 0 else "error"
-        stdout_log = result.stdout
-        actions_log = redact_secrets(stdout_log)
+        actions_log = stdout_log
         visible_output = (
-            redact_secrets(self.visible_output_parser(stdout_log).strip())
+            self.visible_output_parser(stdout_log).strip()
             if self.visible_output_parser is not None
             else ""
         )
@@ -197,7 +214,7 @@ class CommandAgentAdapter:
                 f"(termination_reason=stall)."
             )
         else:
-            error = redact_secrets(result.stderr[-2000:]) if result.exit_code != 0 else None
+            error = stderr_log[-2000:] if result.exit_code != 0 else None
         return EpisodeResult(
             status=status,
             actions_log=actions_log,
@@ -219,7 +236,7 @@ class CommandAgentAdapter:
                     self.visible_output_parser is not None and not visible_output
                 ),
                 "stderr_chars": len(result.stderr),
-                "stderr_tail": redact_secrets(result.stderr[-2000:]),
+                "stderr_tail": stderr_log[-2000:],
             },
         )
 
