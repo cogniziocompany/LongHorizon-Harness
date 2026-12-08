@@ -221,7 +221,13 @@ class CommandAgentAdapter:
             error=error,
             duration_ms=duration_ms,
             metadata={
-                "command": redact_secrets(command),
+                # Held-value masking too, in the same layer order as the two
+                # logs above (shape first, held value second).  A caller that
+                # writes a token LITERALLY into the command template is a
+                # caller error, but the template is persisted here and in
+                # ``json.dumps(metadata)``, so it is masked like every other
+                # field (easybutt0n-415, the #270 review's F2).
+                "command": mask_credentials(redact_secrets(command)),
                 "workspace": self.workspace_path,
                 "prompt_path": prompt_path,
                 "exit_code": result.exit_code,

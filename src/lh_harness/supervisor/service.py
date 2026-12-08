@@ -965,7 +965,13 @@ class RunSupervisor:
 
     @staticmethod
     def _write_idempotency(path: Path, payload: dict[str, Any]) -> None:
-        data = (json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        # easybutt0n-415: the replayed result carries the run's inputs (the
+        # task, the owner record).  Mask the record before it is serialised;
+        # the fingerprint beside it is a SHA-256 over the caller's verbatim
+        # request, so a retry still compares like with like.
+        data = (
+            json.dumps(_masked_record(payload), ensure_ascii=False, sort_keys=True) + "\n"
+        ).encode("utf-8")
         _atomic_bytes_write(path, data)
 
     @staticmethod

@@ -773,9 +773,35 @@ class ControlBus:
     def read_status(self) -> dict[str, Any]:
         return self._read_status_unlocked()
 
+    def _mask_owner(self, owner: dict[str, Any]) -> dict[str, Any]:
+        """Mask credential values in an owner record before it is serialised.
+
+        easybutt0n-415.  The owner record is a durable RECORD of a run's
+        inputs (the task, the worker command, the role specs), not the prompt
+        itself: the worker reads its prompt from ``tmp/task.md``, which stays
+        verbatim.  It is written from eight sites (the reservation, the launch
+        promotion, attach, park, retry and the worker's own claim), every one
+        of which carries the task forward from the record before it.  Masking
+        HERE, at the single serialisation point, means a new writer cannot
+        reopen the gap, which is what happened to the per-call-site mask in
+        the first draft of this change.
+
+        The worker compares ``task`` against this record when it adopts a
+        reservation (``cli._adopt_supervised_run_dir``); it masks its own side
+        of that comparison with the same function.
+
+        The import is deferred for the reason ``service._masked_record``
+        gives: ``credential_mask`` imports ``experience.redact``, which imports
+        this package.
+        """
+
+        from ..credential_mask import mask_credential_value
+
+        return mask_credential_value(owner)
+
     def write_owner(self, owner: dict[str, Any]) -> None:
         with self._locked():
-            self._atomic_json_write(self.owner_path, owner)
+            self._atomic_json_write(self.owner_path, self._mask_owner(owner))
 
     def update_owner(
         self,
@@ -794,7 +820,7 @@ class ControlBus:
             if not isinstance(updated, dict):
                 raise TypeError("owner update must return a dictionary")
             if updated != current:
-                self._atomic_json_write(self.owner_path, updated)
+                self._atomic_json_write(self.owner_path, self._mask_owner(updated))
             return updated
 
     def read_owner(self) -> dict[str, Any]:

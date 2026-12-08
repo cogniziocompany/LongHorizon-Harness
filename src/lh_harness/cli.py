@@ -353,6 +353,134 @@ def _read_supervised_record(
     return value
 
 
+def _span_is_innocuous(text: str) -> bool:
+    """May ``text`` be what a marker this process cannot check stood for?
+
+    A worker never inherits ``LH_HARNESS_WEB_TOKEN``, so it cannot mask that
+    value itself and the owner record's marker for it has to stand for
+    something it is not allowed to see.  What it may stand for is confined:
+    non-empty, ONE line, no marker of its own, and no KNOWN credential
+    shape.  So the latitude is a single line of ordinary text at a known
+    position, never a second unmatched marker, never a token shape the
+    harness recognises, never structure.
+
+    "No known credential shape" is a list of shapes, not a proof.  The list
+    is the three GitHub shapes this module already compared with, plus the
+    Bearer and ``sk-`` rules of ``experience.redact`` and two fixed-prefix
+    shapes (op2 review of LHH #271, F1).  A credential with a shape that is
+    on no list -- a bare unprefixed value, a vendor prefix not named here --
+    still passes: that is the disclosed limit of this check, and the reason
+    the free position exists only for ONE name that a worker never inherits.
+
+    The long-hex rule of ``experience.redact`` is deliberately NOT applied
+    here, and that is a second disclosed limit.  The name this position
+    stands for is ``LH_HARNESS_WEB_TOKEN``, which the bootstrap generates as
+    ``secrets.token_hex(24)``: 48 hex characters.  A bare hex value cannot
+    be told from the real token, so refusing it would refuse every honest
+    adoption.  What a worker CAN prove is that the value is not a shape the
+    supervisor would have masked on sight; it cannot prove a hex value is
+    the one the caller used.
+    """
+    from .credential_mask import (
+        _GITHUB_PAT_RE,
+        _GH_TOKEN_RE,
+        _HELD_MARKER_RE,
+        _X_ACCESS_TOKEN_URL_RE,
+    )
+    from .experience.redact import _BEARER_RE, _SK_KEY_RE
+
+    if not text or "\n" in text:
+        return False
+    if _HELD_MARKER_RE.search(text):
+        return False
+    return not (
+        _GH_TOKEN_RE.search(text)
+        or _GITHUB_PAT_RE.search(text)
+        or _X_ACCESS_TOKEN_URL_RE.search(text)
+        or _BEARER_RE.search(text)
+        or _SK_KEY_RE.search(text)
+        or _AWS_KEY_ID_RE.search(text)
+        or _HF_TOKEN_RE.search(text)
+    )
+
+
+# Two shapes ``experience.redact`` has no rule for, both fixed-prefix (op2
+# review of LHH #271, F1).  An AWS access-key id is exactly 20 characters:
+# ``AKIA`` then 16 upper-case letters and digits.  A Hugging Face token is
+# ``hf_`` and at least 17 more characters; the floor keeps ordinary prose
+# such as ``hf_noise`` out, and the value's own charset is deliberately not
+# constrained (real ones are alnum with ``-`` and ``_``).
+_AWS_KEY_ID_RE = re.compile(r"(?<![\w-])AKIA[A-Z0-9]{16}(?![\w-])")
+_HF_TOKEN_RE = re.compile(r"(?<![\w-])hf_[A-Za-z0-9_-]{17,}(?![\w-])")
+
+
+def _reservation_task_matches(recorded: str, task: str) -> bool:
+    """Does ``task`` (verbatim) equal the owner record's masked ``recorded``?
+
+    easybutt0n-415.  The owner record stores the task masked
+    (``ControlBus._mask_owner``); the worker holds the verbatim prompt it read
+    from ``tmp/task.md``.  The prompt is masked by the HELD-VALUE rule only
+    (:func:`lh_harness.credential_mask.mask_held_secret_values`): that rule
+    replaces exactly the values THIS process holds, which is precisely what
+    the record was not allowed to keep, and unlike the shape rule it never
+    equates two different token-shaped values.
+
+    Three outcomes, in order:
+
+    * equal after masking -- the common case, and the only one possible when
+      the prompt holds no credential at all.
+    * the record has a marker for a name this process does NOT hold (a worker
+      never inherits ``LH_HARNESS_WEB_TOKEN``): it stands for one confined
+      span of the prompt (``_span_is_innocuous``); all else must be equal.
+    * anything else, including a record that was masked BY SHAPE (a
+      token-looking value the supervisor did not hold): no match.  The worker
+      cannot prove which value that marker replaced, so the adoption is
+      refused.  That is the conservative side, and the pre-fix behaviour.
+    """
+    import re
+
+    from .credential_mask import _HELD_MARKER_RE, _held_secret_values, mask_held_secret_values
+
+    actual = mask_held_secret_values(task).strip()
+    if not actual:
+        return False
+    expected = recorded.strip()
+    if expected == actual:
+        return True
+    # Which names THIS process holds is decided by the function the mask
+    # itself used: it covers a value sealed out of ``os.environ`` and skips
+    # one too short to mask, neither of which reading the environment gets
+    # right.
+    held_here = {name for name, _value in _held_secret_values()}
+    # One anchored pattern built from the record.  A marker for a HELD name
+    # is literal: the prompt was masked with that value, so it shows this very
+    # marker and nothing else may stand there.  A marker for a name not held
+    # is a named group capturing whatever stands there.  The pattern fixes
+    # STRUCTURE only (where the free position is); what may fill it is decided
+    # in one place, ``_span_is_innocuous``, so the rule is not enforced twice
+    # and a test can tell whether it is enforced at all.
+    pieces: list[str] = []
+    pos = 0
+    free = 0
+    for match in _HELD_MARKER_RE.finditer(expected):
+        pieces.append(re.escape(expected[pos : match.start()]))
+        if match.group(1) in held_here:
+            pieces.append(re.escape(match.group(0)))
+        else:
+            free += 1
+            pieces.append(f"(?P<free{free}>[\\s\\S]+)")
+        pos = match.end()
+    pieces.append(re.escape(expected[pos:]))
+    matched = re.fullmatch("".join(pieces), actual)
+    if matched is None:
+        return False
+    return all(
+        _span_is_innocuous(text)
+        for name, text in matched.groupdict().items()
+        if name.startswith("free")
+    )
+
+
 def _adopt_supervised_run_dir(
     runs_root: str | Path,
     requested_run_id: str | None,
@@ -437,7 +565,7 @@ def _adopt_supervised_run_dir(
         raise ValueError("supervised run reservation is already terminal")
 
     expected_task = str(owner.get("task") or "").strip()
-    if task is not None and expected_task and expected_task != task.strip():
+    if task is not None and expected_task and not _reservation_task_matches(expected_task, task):
         raise ValueError("supervised run task does not match its reservation")
     if str(owner.get("agent") or agent) != agent:
         raise ValueError("supervised run agent does not match its reservation")

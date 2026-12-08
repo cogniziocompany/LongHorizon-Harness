@@ -61,6 +61,7 @@ from ..overseer_state import resolve_overseer_root
 from ..duplicate_work import find_duplicate_work
 from . import mcp_jsonrpc as mcp_protocol
 from ..build_info import build_info
+from ..credential_mask import mask_credential_value, mask_credentials
 from ..model_catalog import discover_model_catalog
 from ..supervisor.service import IdempotencyConflict, RunSupervisor
 from ..supervisor.lifecycle import (
@@ -1470,10 +1471,28 @@ def _public_owner(owner: dict[str, Any]) -> dict[str, Any]:
         "resume_epoch",
         "mcp_profile",
     }
-    result = {key: owner[key] for key in allowed if key in owner}
+    # easybutt0n-415: mask on READ as well as at write time.  ``owner.json`` is
+    # masked where it is serialised (``ControlBus._mask_owner``), but a run
+    # created before that holds the raw value on disk, and this function is
+    # what serves it.
+    result = mask_credential_value({key: owner[key] for key in allowed if key in owner})
     if isinstance(owner.get("task"), str):
-        result["task_summary"] = str(owner["task"])[:500]
+        result["task_summary"] = mask_credentials(str(owner["task"])[:500])
     return result
+
+
+def _public_created(created: dict[str, Any]) -> dict[str, Any]:
+    """The create/resume result as served to a caller (easybutt0n-415).
+
+    ``create_run`` returns the task verbatim because internal callers
+    (``retry`` re-launches from it) need it.  What crosses the API boundary is
+    a RECORD of the run, so it is masked here, with the same two functions
+    every other served surface uses.
+    """
+    served = {**created, "task": mask_credentials(str(created.get("task") or ""))}
+    if isinstance(served.get("owner"), dict):
+        served["owner"] = _public_owner(served["owner"])
+    return served
 
 
 def _event_tailer(state: DashboardState, run_id: str) -> EventTailer:
@@ -1664,7 +1683,9 @@ def _snapshot_for(registry: StateRegistry, state: DashboardState, run_id: str) -
         if not str(result.get("mission", {}).get("task") or "").strip():
             owner_task = owner.get("task")
             if isinstance(owner_task, str) and owner_task.strip():
-                result["mission"]["task"] = owner_task
+                # easybutt0n-415: mask on read, for a run whose ``owner.json``
+                # was written before the record itself was masked.
+                result["mission"]["task"] = mask_credentials(owner_task)
     managed = supervisor.status(run_id)
     if managed.get("managed") is False:
         # Keep unmanaged runs' log/report projection visible, but do not let
@@ -3932,7 +3953,7 @@ def create_app(
                 raise HTTPException(status_code=409, detail=detail) from exc
             raise HTTPException(status_code=400, detail=detail) from exc
         if isinstance(created.get("owner"), dict):
-            created = {**created, "owner": _public_owner(created["owner"])}
+            created = _public_created(created)
         return {"ok": True, "run": created}
 
     # Registered BEFORE the ``/api/runs/{run_id}/...`` routes so "latest" is
@@ -4595,7 +4616,7 @@ def create_app(
                 idempotency_key=_bounded_command_id(request.headers.get("Idempotency-Key")),
             )
             if isinstance(created.get("owner"), dict):
-                created = {**created, "owner": _public_owner(created["owner"])}
+                created = _public_created(created)
             return {"ok": True, "run": created}
         except IdempotencyConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc

@@ -37,7 +37,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from .experience.redact import SECRET_ENV_VAR_NAMES
 
@@ -47,6 +47,7 @@ __all__ = [
     "mask_credentials",
     "mask_credentials_bytes",
     "mask_credential_value",
+    "mask_held_secret_values",
 ]
 
 # Fixed marker for GH_TOKEN and every GitHub-token shape (rule b).
@@ -150,6 +151,42 @@ def mask_credential_value(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         cleaned = [mask_credential_value(item) for item in value]
         return tuple(cleaned) if isinstance(value, tuple) else cleaned
+    return value
+
+
+# The marker rule (a) writes: ``[REDACTED:<VAR_NAME>]`` for a listed name.
+_HELD_MARKER_RE = re.compile(r"\[REDACTED:([A-Z0-9_]+)\]")
+
+
+def mask_held_secret_values(text: str, *, names: Iterable[str] | None = None) -> str:
+    """Apply rule (a) ONLY: the exact values of held secrets, nothing by shape.
+
+    easybutt0n-415.  :func:`mask_credentials` is for text about to be
+    persisted or served, where both rules belong.  This narrower function is
+    for COMPARING two texts of which at most one was persisted: the worker's
+    reservation check (``cli._adopt_supervised_run_dir``) has the verbatim
+    prompt on one side and the masked owner record on the other, and must
+    decide whether they are the same prompt.
+
+    Rule (b) must stay out of a comparison.  It masks by SHAPE, so two
+    DIFFERENT token-shaped values collapse to the same marker and would read
+    as equal: a worker carrying one token would match a reservation made with
+    another.  Rule (a) masks only a value this process actually holds, which
+    is precisely the part a record is not allowed to keep.
+
+    ``names`` restricts rule (a) to those variable names (default: every
+    listed name).  Never raises on ``str``; never logs the values.
+    """
+    value = str(text)
+    if not value:
+        return value
+    wanted = None if names is None else {str(name) for name in names}
+    for name, secret in _held_secret_values():
+        if wanted is not None and name not in wanted:
+            continue
+        for form in (secret, *_json_escaped_forms(secret)):
+            if form in value:
+                value = value.replace(form, f"[REDACTED:{name}]")
     return value
 
 
