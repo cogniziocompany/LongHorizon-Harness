@@ -59,6 +59,19 @@ SYN_SPELLINGS = tuple(
     for spelling in (value, value.encode("unicode_escape").decode("ascii"), json.dumps(value)[1:-1])
 )
 
+# Synthetic stand-ins for the credential shapes ``cli._span_is_innocuous``
+# refuses at the uncheckable position (op2 review of LHH #271, F1).  None is
+# hex, so no value here can be refused by the long-hex rule on behalf of the
+# rule it is meant to test; each is long enough to be a real credential.
+_UPPER = "ABCDEFGHJKMNPQRSTUVWXYZ"  # no I, L, O: still reads as key material
+SYN_ANTHROPIC = "sk-ant-" + "api03" + _UPPER * 3
+SYN_SK = "sk-" + _UPPER * 3
+SYN_HF = "hf_" + _UPPER * 3
+# An AWS access-key id is exactly 20 characters: AKIA then 16.
+SYN_AKIA = "AKIA" + _UPPER[:16]
+# Non-hex on purpose: the Bearer rule must be the one that refuses it.
+SYN_BEARER = "Authorization: Bearer " + _UPPER * 3
+
 
 @pytest.fixture
 def clean_secret_env(monkeypatch):
@@ -478,11 +491,30 @@ def test_a_name_the_worker_does_not_inherit_still_matches_its_marker(
         # A token SHAPE in that position (the supervisor would have masked it).
         f"Call the API with {SYN_GH} using {SYN_BARE} and report.",
         f"Call the API with {SYN_URL} using {SYN_BARE} and report.",
+        # ...including the shapes ``experience.redact`` knows and two fixed
+        # prefixes it does not (op2 review of LHH #271, F1: this check used to
+        # compare with the three GitHub shapes only, so each of these was
+        # adopted where ``main``, with its strict equality, had refused it).
+        f"Call the API with {SYN_ANTHROPIC} using {SYN_BARE} and report.",
+        f"Call the API with {SYN_SK} using {SYN_BARE} and report.",
+        f"Call the API with {SYN_HF} using {SYN_BARE} and report.",
+        f"Call the API with {SYN_AKIA} using {SYN_BARE} and report.",
+        f"Call the API with {SYN_BEARER} using {SYN_BARE} and report.",
         # Structure: TWO lines hidden behind the marker.  Same words around
         # it as the real prompt, so only the line break makes it differ.
         f"Call the API with {HEX * 2}\nand also this{''} using {SYN_BARE} and report.",
     ],
-    ids=["second-marker", "token-shape", "token-url", "two-lines"],
+    ids=[
+        "second-marker",
+        "token-shape",
+        "token-url",
+        "sk-ant-shape",
+        "sk-shape",
+        "hf-shape",
+        "akia-shape",
+        "bearer-shape",
+        "two-lines",
+    ],
 )
 def test_the_uncheckable_position_is_confined(tmp_path: Path, clean_secret_env, no_worker, impostor: str) -> None:
     """A worker never inherits ``LH_HARNESS_WEB_TOKEN``, so the record's marker
@@ -508,6 +540,47 @@ def test_the_uncheckable_position_is_confined(tmp_path: Path, clean_secret_env, 
     refused = _adopt_or_refuse(root, run_id, impostor, created)
     assert isinstance(refused, ValueError), "an impostor prompt was adopted"
     assert "does not match its reservation" in str(refused)
+
+
+def test_the_uncheckable_position_admits_a_bare_hex_web_token(
+    tmp_path: Path, clean_secret_env, no_worker
+) -> None:
+    """The one value that legitimately stands at the free position is a bare
+    hex string, so the confinement must NOT refuse bare hex.
+
+    ``LH_HARNESS_WEB_TOKEN`` is generated as ``secrets.token_hex(24)`` by the
+    node bootstrap and as ``openssl rand -hex 24`` by the docker entrypoint:
+    48 hex characters and nothing else.  The long-hex rule of
+    ``experience.redact`` matches it.  Applying that rule here (as the first
+    draft of the LHH #271 F1 fix did) refuses EVERY honest adoption: the
+    supervisor masks a value it holds, and a worker can never hold this one.
+
+    This is a disclosed LIMIT, not a closed gap: a different bare hex value
+    at this position is indistinguishable from the caller's token, and this
+    test exists so that nobody closes it by accident and breaks adoption, or
+    believes it was closed.  Driven through the real path, both spellings.
+    """
+    web_token = HEX * 3  # 48 lowercase hex: the shape the bootstrap generates
+    clean_secret_env.setenv("LH_HARNESS_WEB_TOKEN", web_token)
+    # The other secret is GitHub-shaped on purpose.  A worker masks by VALUE,
+    # so a second BARE HEX secret that is a substring of the web token would
+    # be masked out of the middle of it (a first draft used SYN_BARE = the
+    # first 40 characters of this very string and was refused for THAT
+    # reason, not by the confinement rule).  No real pair overlaps this way.
+    clean_secret_env.setenv("GH_TOKEN", SYN_GH)
+    task = f"Call the API with {web_token} using {SYN_GH} and report."
+    root = tmp_path / "runs"
+    supervisor = RunSupervisor(root, workspace_root=tmp_path / "workspace")
+    created = supervisor.create_run(task=task)
+    run_id = created["id"]
+    bus = supervisor._bus(run_id)
+    bus.write_owner({**bus.read_owner(), "pid": os.getpid(), "pgid": os.getpid()})
+
+    clean_secret_env.delenv("LH_HARNESS_WEB_TOKEN", raising=False)
+    assert _adopt_or_refuse(root, run_id, task, created)[0] == run_id, "the real web token was refused"
+    # The other documented generator's shape: upper-case hex is the same value class.
+    upper = task.replace(web_token, web_token.upper())
+    assert _adopt_or_refuse(root, run_id, upper, created)[0] == run_id, "an upper-case hex token was refused"
 
 
 def test_the_uncheckable_position_must_be_filled(tmp_path: Path, clean_secret_env, no_worker) -> None:
@@ -647,6 +720,49 @@ def test_read_backs_mask_a_record_written_before_the_fix(
     client = TestClient(create_app(runs_root=root, supervisor=supervisor))
     served = json.dumps(client.get(f"/api/runs/{run_id}").json(), ensure_ascii=False, default=str)
     assert secret not in served
+
+
+@pytest.mark.parametrize("secret", [SYN_GH, SYN_BARE], ids=["token-shape", "held-value"])
+@pytest.mark.parametrize("field", ["model", "workspace", "agent", "mcp_profile"])
+def test_public_owner_masks_a_secret_in_a_non_task_field(
+    tmp_path: Path, clean_secret_env, no_worker, field: str, secret: str
+) -> None:
+    """The read-side mask covers EVERY served owner field, not only ``task``.
+
+    op2 review of LHH #271, F2.  ``_public_owner`` has its own mask on the
+    fields it copies (``mask_credential_value``) and a separate one on
+    ``task_summary``.  A test that puts a secret only in ``task`` passes with
+    the first mask deleted, so it never proves that one.  Here the secret sits
+    in one NON-task field of a record planted raw on disk, the way a run
+    created before the fix holds it, and ``task`` stays clean.
+
+    Two rule kinds, because they are masked by different code: ``SYN_GH`` by
+    its token shape alone (nothing holds it), ``SYN_BARE`` only because this
+    process holds it under ``GH_TOKEN``.
+    """
+    clean_secret_env.setenv("GH_TOKEN", secret)
+    root = tmp_path / "runs"
+    supervisor = RunSupervisor(root, workspace_root=tmp_path / "workspace")
+    created = supervisor.create_run(task="deploy")
+    run_id = created["id"]
+
+    path = root / run_id / "control" / "owner.json"
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record[field] = f"launch with {secret} now"
+    path.write_text(json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    # Preconditions the whole test rests on: the field is raw on disk, served
+    # by ``_public_owner``, and the task carries nothing.
+    planted = supervisor.owner(run_id)
+    assert secret in planted[field], "planted field is not raw"
+    assert field in _public_owner(planted)
+    assert "secret" not in planted["task"]
+
+    public = _public_owner(planted)
+
+    assert secret not in json.dumps(public, ensure_ascii=False), f"{field} served the value"
+    assert public[field] == f"launch with {GH_TOKEN_MARKER} now"
+    # The caller's record is not rewritten by a read.
+    assert supervisor.owner(run_id)[field] == f"launch with {secret} now"
 
 
 def test_create_response_does_not_echo_the_secret(tmp_path: Path, clean_secret_env, no_worker) -> None:

@@ -359,9 +359,27 @@ def _span_is_innocuous(text: str) -> bool:
     A worker never inherits ``LH_HARNESS_WEB_TOKEN``, so it cannot mask that
     value itself and the owner record's marker for it has to stand for
     something it is not allowed to see.  What it may stand for is confined:
-    non-empty, ONE line, no marker of its own, and no credential shape.  So
-    the latitude is a single line of ordinary text at a known position, never
-    a second unmatched marker, never a token, never structure.
+    non-empty, ONE line, no marker of its own, and no KNOWN credential
+    shape.  So the latitude is a single line of ordinary text at a known
+    position, never a second unmatched marker, never a token shape the
+    harness recognises, never structure.
+
+    "No known credential shape" is a list of shapes, not a proof.  The list
+    is the three GitHub shapes this module already compared with, plus the
+    Bearer and ``sk-`` rules of ``experience.redact`` and two fixed-prefix
+    shapes (op2 review of LHH #271, F1).  A credential with a shape that is
+    on no list -- a bare unprefixed value, a vendor prefix not named here --
+    still passes: that is the disclosed limit of this check, and the reason
+    the free position exists only for ONE name that a worker never inherits.
+
+    The long-hex rule of ``experience.redact`` is deliberately NOT applied
+    here, and that is a second disclosed limit.  The name this position
+    stands for is ``LH_HARNESS_WEB_TOKEN``, which the bootstrap generates as
+    ``secrets.token_hex(24)``: 48 hex characters.  A bare hex value cannot
+    be told from the real token, so refusing it would refuse every honest
+    adoption.  What a worker CAN prove is that the value is not a shape the
+    supervisor would have masked on sight; it cannot prove a hex value is
+    the one the caller used.
     """
     from .credential_mask import (
         _GITHUB_PAT_RE,
@@ -369,14 +387,31 @@ def _span_is_innocuous(text: str) -> bool:
         _HELD_MARKER_RE,
         _X_ACCESS_TOKEN_URL_RE,
     )
+    from .experience.redact import _BEARER_RE, _SK_KEY_RE
 
     if not text or "\n" in text:
         return False
     if _HELD_MARKER_RE.search(text):
         return False
     return not (
-        _GH_TOKEN_RE.search(text) or _GITHUB_PAT_RE.search(text) or _X_ACCESS_TOKEN_URL_RE.search(text)
+        _GH_TOKEN_RE.search(text)
+        or _GITHUB_PAT_RE.search(text)
+        or _X_ACCESS_TOKEN_URL_RE.search(text)
+        or _BEARER_RE.search(text)
+        or _SK_KEY_RE.search(text)
+        or _AWS_KEY_ID_RE.search(text)
+        or _HF_TOKEN_RE.search(text)
     )
+
+
+# Two shapes ``experience.redact`` has no rule for, both fixed-prefix (op2
+# review of LHH #271, F1).  An AWS access-key id is exactly 20 characters:
+# ``AKIA`` then 16 upper-case letters and digits.  A Hugging Face token is
+# ``hf_`` and at least 17 more characters; the floor keeps ordinary prose
+# such as ``hf_noise`` out, and the value's own charset is deliberately not
+# constrained (real ones are alnum with ``-`` and ``_``).
+_AWS_KEY_ID_RE = re.compile(r"(?<![\w-])AKIA[A-Z0-9]{16}(?![\w-])")
+_HF_TOKEN_RE = re.compile(r"(?<![\w-])hf_[A-Za-z0-9_-]{17,}(?![\w-])")
 
 
 def _reservation_task_matches(recorded: str, task: str) -> bool:
