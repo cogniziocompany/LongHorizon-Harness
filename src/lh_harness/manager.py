@@ -82,6 +82,41 @@ _MAX_FAILURE_REPORT_BYTES = 1 * 1024 * 1024
 _MAX_FAILURE_EVENTS_BYTES = 4 * 1024 * 1024
 _MAX_FAILURE_EVENT_RECORDS = 50_000
 
+# easybutt0n-450: the two run-event types the harness itself stamps.  The
+# ``verification`` record is the completion authority's ruling, so no client,
+# relay or queue component may write one: every ledger writer refuses it from
+# a non-harness caller (``assert_event_type_is_not_reserved``).  ``check_result``
+# is listed too so an outside writer cannot forge a check the verification's
+# ``basis`` would then appear to rest on; the harness's own emission goes
+# through ``_append_harness_event``.
+CHECK_RESULT_EVENT = "check_result"
+VERIFICATION_EVENT = "verification"
+VERIFIED_STATE = "VERIFIED"
+NOT_VERIFIED_STATE = "NOT_VERIFIED"
+RESERVED_HARNESS_EVENT_TYPES = frozenset({CHECK_RESULT_EVENT, VERIFICATION_EVENT})
+
+
+class ReservedEventTypeError(ValueError):
+    """A non-harness caller tried to write a harness-stamped event type."""
+
+
+def _normalized_event_type(event: Any) -> str:
+    return str(event).strip().removeprefix("type:").strip() if event is not None else ""
+
+
+def assert_event_type_is_not_reserved(event: Any) -> None:
+    """Refuse the harness-stamped event types from a non-harness writer.
+
+    Checked against both the legacy ``event`` name and the public ``type``
+    field's spelling, so neither ledger envelope can smuggle one through.
+    The harness's own two emission sites call ``_append_harness_event``
+    instead, which is the only path that does not run through this guard.
+    """
+    if _normalized_event_type(event) in RESERVED_HARNESS_EVENT_TYPES:
+        raise ReservedEventTypeError(
+            f"{_normalized_event_type(event)!r} is stamped by the harness and cannot be written by a caller"
+        )
+
 
 def _invalid_completion_feedback(language: str) -> str:
     if language == "en":
@@ -389,6 +424,11 @@ async def _run_impl(
         role_dir=role_dir,
         response_agent=final_response_agent or manager_agent,
         emit=emit,
+        # easybutt0n-450: the run identity every ``check_result`` /
+        # ``verification`` record carries, derived exactly the way
+        # ``_append_harness_event`` derives the ``event_id`` prefix so the
+        # two can never disagree.
+        run_id=(events_path.parents[2].name if len(events_path.parents) > 2 else "local"),
     )
     if _run_progress is not None:
         # The list and gate are mutated in place, so the outer crash boundary
@@ -585,6 +625,7 @@ async def _run_impl(
                 env,
                 manager_budget,
                 live_trajectory_path=str(round_dir / "manager_raw_trajectory.jsonl"),
+                check=gate.check_context(round_index, "manager"),
             )
             _save_role_result(
                 round_dir,
@@ -868,6 +909,7 @@ async def _run_impl(
                 env,
                 executor_budget,
                 live_trajectory_path=str(round_dir / "executor_raw_trajectory.jsonl"),
+                check=gate.check_context(round_index, f"{next_step}_executor"),
             )
             executor_final_screenshot = (
                 await _capture_environment_screenshot(env)
@@ -1031,6 +1073,7 @@ async def _run_impl(
                 env,
                 auditor_budget,
                 live_trajectory_path=str(round_dir / "auditor_raw_trajectory.jsonl"),
+                check=gate.check_context(round_index, f"{next_step}_auditor"),
             )
             auditor_final_screenshot = (
                 await _capture_environment_screenshot(env)
@@ -1139,6 +1182,7 @@ async def _run_impl(
                 primary_result=auditor_result,
                 round_index=round_index,
                 episode_root=auditor_episode_root,
+                check=gate.check_context(round_index, "auditor_format_repair"),
             )
         repair_status = auditor_status.get("format_repair_status")
         if isinstance(repair_status, dict) and repair_status.get("status") == "cancelled":
@@ -1366,6 +1410,50 @@ class _GateContext:
     # its actionable cause separate from ``abort_reason`` so Supervisor/Web can
     # show the provider's real message instead of a generic round-limit gate.
     failure_reason: str = ""
+    # easybutt0n-450: the ``event_id`` of every ``check_result`` the harness
+    # stamped for this run and attempt, in execution order.  It is the
+    # ``basis`` the completion authority's ``verification`` record cites.
+    check_result_ids: list[str] = field(default_factory=list)
+    run_id: str = ""
+
+    def check_context(self, round_index: int, role: str) -> _EpisodeCheckContext:
+        """Name the role episode about to run, with the harness's own label.
+
+        ``role`` must be the very string the loop passes to
+        ``emit("role_start", role=...)`` for this episode, so the
+        ``check_result`` carries the harness-emitted label and never one
+        inferred from the command, a path or the adapter.
+        """
+        return _EpisodeCheckContext(
+            events_path=self.events_path,
+            run_id=self.run_id,
+            attempt=_attempt_of(self.config),
+            round=round_index,
+            role=role,
+            on_recorded=self.check_result_ids.append,
+        )
+
+    def _verification_payload(self, *, round_index: int) -> dict[str, Any]:
+        state = VERIFIED_STATE if self.completion_satisfied else NOT_VERIFIED_STATE
+        return {
+            "type": VERIFICATION_EVENT,
+            "run_id": self.run_id,
+            "attempt": _attempt_of(self.config),
+            "round": round_index,
+            "verification_state": state,
+            "authority": "harness",
+            "basis": list(self.check_result_ids),
+        }
+
+
+def _attempt_of(config: HarnessConfig) -> int:
+    # easybutt0n-450: ``HarnessConfig.attempt`` (plumbed from the launcher's
+    # ``--attempt``); a missing or malformed value on an older config object
+    # is attempt 1, never an exception in the middle of a run.
+    raw = getattr(config, "attempt", 1)
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        return 1
+    return raw
 
 
 async def _human_gate(ctx: _GateContext, outcome: str, round_index: int, task_state: str, question: str = "", answers: list[str] | None = None) -> bool:
@@ -1528,23 +1616,96 @@ async def _run_role_episode(
     budget: EpisodeBudget,
     *,
     live_trajectory_path: str | None = None,
+    check: _EpisodeCheckContext | None = None,
 ) -> EpisodeResult:
-    """Normalize cooperative cancellation for every adapter implementation."""
+    """Normalize cooperative cancellation for every adapter implementation.
+
+    ``check`` (easybutt0n-450) names the role episode the harness is opening
+    with the harness's own label for it.  When given, exactly one
+    ``check_result`` record is appended for this episode -- whatever its
+    outcome -- carrying that label verbatim, the command and exit code the
+    adapter reported, and the wall-clock bounds around the episode.  The
+    record holds no output, environment or diagnostic body.
+    """
     started = time.monotonic()
+    started_at = time.time()
     try:
-        return await agent.run_episode(
+        result = await agent.run_episode(
             prompt,
             env,
             budget,
             live_trajectory_path=live_trajectory_path,
         )
     except asyncio.CancelledError:
-        return EpisodeResult(
+        result = EpisodeResult(
             status="cancelled",
             error="Execution cancelled by operator",
             duration_ms=int((time.monotonic() - started) * 1000),
             metadata={"cancelled": True},
         )
+        if check is not None:
+            _record_check_result(check, result, started_at=started_at)
+        return result
+    if check is not None:
+        _record_check_result(check, result, started_at=started_at)
+    return result
+
+
+@dataclass(frozen=True)
+class _EpisodeCheckContext:
+    """Where and under what identity a role episode's ``check_result`` lands."""
+
+    events_path: Path
+    run_id: str
+    attempt: int
+    round: int
+    role: str
+    on_recorded: Callable[[str], None] | None = None
+
+
+def _record_check_result(
+    check: _EpisodeCheckContext,
+    result: EpisodeResult,
+    *,
+    started_at: float,
+) -> dict[str, Any]:
+    """Append the harness's ``check_result`` for one executed role episode.
+
+    ``role`` is the harness's own label for the episode (the very string it
+    emitted as ``role_start``), never inferred from the command, a path or
+    the adapter.  ``command`` and ``exit_code`` are whatever the adapter put
+    in the episode metadata -- an adapter that runs no shell command (the
+    manager, the auditors, the final reply) reports no exit code, which is
+    recorded as ``None`` rather than a fabricated 0.  Nothing else from the
+    result travels: no output, error text, environment or diagnostics.
+    """
+    metadata = result.metadata if isinstance(result.metadata, dict) else {}
+    command = metadata.get("command")
+    exit_code = metadata.get("exit_code")
+    if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+        exit_code = None
+    payload = {
+        "type": CHECK_RESULT_EVENT,
+        "run_id": check.run_id,
+        "attempt": check.attempt,
+        "round": check.round,
+        "role": check.role,
+        "command": command if isinstance(command, str) else None,
+        "exit_code": exit_code,
+        "started_at": started_at,
+        "ended_at": time.time(),
+    }
+    try:
+        record = _append_harness_event(check.events_path, CHECK_RESULT_EVENT, payload)
+    except Exception:  # the check record is telemetry; it must never fail the episode
+        logger.exception("check_result event append failed")
+        return payload
+    if check.on_recorded is not None:
+        try:
+            check.on_recorded(str(record.get("event_id") or ""))
+        except Exception:
+            logger.debug("check_result listener failed", exc_info=True)
+    return record
 
 
 async def _auditor_report_with_format_repair(
@@ -1558,6 +1719,7 @@ async def _auditor_report_with_format_repair(
     primary_result: EpisodeResult,
     round_index: int,
     episode_root: Path,
+    check: _EpisodeCheckContext | None = None,
 ) -> tuple[str, dict[str, Any]]:
     status = _episode_status(primary_result)
     raw_report = auditor_report_text_from_episode_result(primary_result)
@@ -1588,6 +1750,7 @@ async def _auditor_report_with_format_repair(
         env,
         repair_budget,
         live_trajectory_path=str(round_dir / "auditor_format_repair_raw_trajectory.jsonl"),
+        check=check,
     )
     _save_role_result(
         round_dir,
@@ -1741,6 +1904,7 @@ async def _write_final_response(
             ctx.env,
             budget,
             live_trajectory_path=str(round_dir / "final_response_raw_trajectory.jsonl"),
+            check=ctx.check_context(round_index, "final_response"),
         )
     except Exception:
         logger.warning("final response episode failed", exc_info=True)
@@ -3173,6 +3337,22 @@ def _workspace_round_zero_record(
 
 
 def _append_event(path: Path, event: str, payload: dict[str, Any]) -> None:
+    # easybutt0n-450: the run ledger is also written by the dashboard (approval
+    # and instruction events) and is reachable from any process holding the
+    # run directory, so a harness-stamped type is refused here.  The harness
+    # stamps its own two types through ``_append_harness_event``.
+    assert_event_type_is_not_reserved(event)
+    assert_event_type_is_not_reserved((payload or {}).get("type"))
+    _append_harness_event(path, event, payload)
+
+
+def _append_harness_event(path: Path, event: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Append one harness-emitted record; returns the record (with its event_id).
+
+    Only the role loop's own emission (lifecycle events, ``check_result`` and
+    the ``verification`` stamp) calls this; every other writer reaches the
+    ledger through ``_append_event`` or a guarded schema-2 writer.
+    """
     _ensure_dir_nofollow(path.parent)
     # Event ids are assigned while holding the file lock, so the same absolute
     # id survives snapshot truncation, REST replay, and a reconnect after an
@@ -3247,6 +3427,7 @@ def _append_event(path: Path, event: str, payload: dict[str, Any]) -> None:
             post_event_record(record)
         except Exception:
             logger.exception("fleet event hook failed; dropping telemetry")
+        return record
     finally:
         if raw_fd is not None:
             try:

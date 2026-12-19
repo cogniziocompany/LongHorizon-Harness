@@ -2257,6 +2257,10 @@ class Launcher:
                 # grouped by queue entry and trio.
                 queue_id=entry.queue_id,
                 trio=entry.trio,
+                # easybutt0n-450: the entry's own attempt, so a retried entry's
+                # check_result / verification events are distinguishable from
+                # the failed try's.
+                attempt=int(getattr(entry, "attempt", 1) or 1),
                 # easybutt0n-17: the record-only work-origin block is copied
                 # from the queue entry onto the run, so the run says where
                 # its work came from.  RECORD-ONLY: nothing reads it to
