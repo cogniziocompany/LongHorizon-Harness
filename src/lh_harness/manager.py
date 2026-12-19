@@ -50,6 +50,13 @@ from .role_prompts import (
     format_management_history,
     parse_role_manager_next_step,
 )
+from .run_event_types import (
+    CHECK_RESULT_EVENT,
+    NOT_VERIFIED_STATE,
+    VERIFICATION_EVENT,
+    VERIFIED_STATE,
+    assert_event_type_is_not_reserved,
+)
 from .types import (
     MAX_ROUNDS,
     EpisodeBudget,
@@ -81,41 +88,6 @@ _MAX_SAVED_TRAJECTORY_BYTES = 16 * 1024 * 1024
 _MAX_FAILURE_REPORT_BYTES = 1 * 1024 * 1024
 _MAX_FAILURE_EVENTS_BYTES = 4 * 1024 * 1024
 _MAX_FAILURE_EVENT_RECORDS = 50_000
-
-# easybutt0n-450: the two run-event types the harness itself stamps.  The
-# ``verification`` record is the completion authority's ruling, so no client,
-# relay or queue component may write one: every ledger writer refuses it from
-# a non-harness caller (``assert_event_type_is_not_reserved``).  ``check_result``
-# is listed too so an outside writer cannot forge a check the verification's
-# ``basis`` would then appear to rest on; the harness's own emission goes
-# through ``_append_harness_event``.
-CHECK_RESULT_EVENT = "check_result"
-VERIFICATION_EVENT = "verification"
-VERIFIED_STATE = "VERIFIED"
-NOT_VERIFIED_STATE = "NOT_VERIFIED"
-RESERVED_HARNESS_EVENT_TYPES = frozenset({CHECK_RESULT_EVENT, VERIFICATION_EVENT})
-
-
-class ReservedEventTypeError(ValueError):
-    """A non-harness caller tried to write a harness-stamped event type."""
-
-
-def _normalized_event_type(event: Any) -> str:
-    return str(event).strip().removeprefix("type:").strip() if event is not None else ""
-
-
-def assert_event_type_is_not_reserved(event: Any) -> None:
-    """Refuse the harness-stamped event types from a non-harness writer.
-
-    Checked against both the legacy ``event`` name and the public ``type``
-    field's spelling, so neither ledger envelope can smuggle one through.
-    The harness's own two emission sites call ``_append_harness_event``
-    instead, which is the only path that does not run through this guard.
-    """
-    if _normalized_event_type(event) in RESERVED_HARNESS_EVENT_TYPES:
-        raise ReservedEventTypeError(
-            f"{_normalized_event_type(event)!r} is stamped by the harness and cannot be written by a caller"
-        )
 
 
 def _invalid_completion_feedback(language: str) -> str:
@@ -1293,6 +1265,16 @@ async def _run_impl(
         json.dumps(final, ensure_ascii=False, indent=2),
     )
     await _write_remote_text(env, f"{config.harness_dir.rstrip('/')}/orchestration/orchestration_transcript.txt", transcript)
+    # easybutt0n-450: the completion authority's ruling on this attempt, stamped
+    # by the harness alone and only here, where the authority has actually
+    # decided.  ``basis`` cites the check_result records the decision rests
+    # on (every check executed for this run and attempt).  A crash boundary
+    # never reaches this line, so a run that died before a ruling carries no
+    # verification at all rather than a guessed one.
+    _stamp_verification(
+        gate,
+        round_index=(rounds[-1].round_index if rounds else round_index),
+    )
     _append_event(events_path, "role_harness_done", final)
     # Push the final report.json to fleet-admin when configured.  This is a
     # best-effort side-car; any failure must not alter the already-written
@@ -2086,6 +2068,27 @@ def _final_report(
             "elapsed_seconds": round(elapsed_seconds, 3),
         }
     )
+
+
+def _stamp_verification(ctx: _GateContext, *, round_index: int) -> dict[str, Any] | None:
+    """Append the harness's ``verification`` ruling for the attempt.
+
+    Called exactly once, from the terminal path beside ``role_harness_done``,
+    after the completion authority (``gate.completion_satisfied``) has ruled
+    and the final report exists.  ``verification_state`` mirrors that ruling,
+    ``authority`` is always ``harness`` and ``basis`` lists the ``event_id`` of
+    every ``check_result`` the harness stamped for this run and attempt.  The
+    write goes through ``_append_harness_event`` -- the one path that does
+    not run the reserved-type guard -- so no other caller can produce this
+    record.  Best-effort like the ledger's other telemetry: a failed append
+    is logged, never raised into the finished run.
+    """
+    payload = ctx._verification_payload(round_index=round_index)
+    try:
+        return _append_harness_event(ctx.events_path, VERIFICATION_EVENT, payload)
+    except Exception:
+        logger.exception("verification event append failed")
+        return None
 
 
 def _read_local_bounded(path: Path, max_bytes: int, *, tail: bool = False) -> str | None:

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from ..fleet.reporter import wrap_status_writer
+from ..run_event_types import assert_event_type_is_not_reserved
 
 
 _MAX_CONTROL_RECORD_BYTES = 512 * 1024
@@ -376,6 +377,17 @@ class CommandConflict(ValueError):
 
 
 def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    # easybutt0n-450: this helper is the shared append path for every schema-2
+    # run-ledger writer (queue, park, run.created, time-limit).  The run's
+    # ``role_orchestration/events.jsonl`` is the relayed event stream, so a
+    # ``check_result``/``verification`` record reaching it through here would
+    # be a forged harness stamp; refuse it at the choke-point.  Control
+    # command and receipt files are not event ledgers and are untouched.
+    if path.name == "events.jsonl":
+        assert_event_type_is_not_reserved(record.get("type"))
+        payload = record.get("payload")
+        if isinstance(payload, dict):
+            assert_event_type_is_not_reserved(payload.get("type"))
     line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
     if len(line.encode("utf-8")) > _MAX_CONTROL_RECORD_BYTES:
         raise ValueError("control record is too large")

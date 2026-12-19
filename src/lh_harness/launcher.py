@@ -51,6 +51,7 @@ from .restart_recovery import (
     workspace_worker_is_alive,
 )
 from .settings_store import SettingsStore, active_runtime, open_from_environment, trio_role_overrides
+from .run_event_types import assert_event_type_is_not_reserved
 from .supervisor.lifecycle import ACTIVE_STATUSES, TERMINAL_STATUSES, canonical_lifecycle_status
 from .supervisor.service import _ROLE_KEYS, auditor_read_only_violation
 from .workspace_guard import (
@@ -2494,6 +2495,11 @@ class Launcher:
         return logs / "role_orchestration"
 
     def _emit_run_event(self, run_id: str, event_type: str, payload: dict[str, Any]) -> None:
+        # easybutt0n-450: the queue may write its own provenance events, never
+        # the harness's ruling.  Refuse before resolving the run directory so
+        # nothing is created for a refused write.
+        assert_event_type_is_not_reserved(event_type)
+        assert_event_type_is_not_reserved((payload or {}).get("type"))
         role_dir = self._run_role_dir(run_id)
         if role_dir is None:
             return

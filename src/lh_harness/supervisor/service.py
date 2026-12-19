@@ -38,6 +38,7 @@ from .control_bus import (
     _read_json_file,
     _read_jsonl,
 )
+from ..run_event_types import assert_event_type_is_not_reserved
 from .lifecycle import (
     ACTIVE_STATUSES,
     MAX_RESUME_EPOCH,
@@ -1317,6 +1318,11 @@ class RunSupervisor:
         before it is appended.
         """
 
+        # easybutt0n-450: the supervisor writes parking provenance only; the
+        # harness's ruling is refused here like at every other ledger writer.
+        # Checked outside the swallow-all below so a refusal is a real error.
+        assert_event_type_is_not_reserved(event_type)
+        assert_event_type_is_not_reserved((payload or {}).get("type"))
         try:
             logs = self._run_logs_dir(run_id)
             role_dir = logs / "role_orchestration"
