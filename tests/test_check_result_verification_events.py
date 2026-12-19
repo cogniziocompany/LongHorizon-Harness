@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,7 @@ import pytest
 
 from lh_harness.environment.local import LocalEnvironment
 from lh_harness.manager import run
+from lh_harness.run_event_types import ReservedEventTypeError
 from lh_harness.types import EpisodeResult, HarnessConfig
 from lh_harness.webapi.events import EventTailer
 
@@ -491,6 +493,9 @@ async def test_verification_is_not_written_when_no_decision_is_reached(tmp_path:
 # --------------------------------------------------------------------------
 
 
+_RESERVED_EVENT_TYPES = ["verification", "check_result"]
+
+
 def _verification_payload(**overrides: Any) -> dict[str, Any]:
     payload = {
         "type": "verification",
@@ -505,8 +510,36 @@ def _verification_payload(**overrides: Any) -> dict[str, Any]:
     return payload
 
 
-def _attempt_and_assert_refused(writer, control_name: str, control_payload: dict[str, Any], tmp_path: Path) -> None:
-    """Prove the writer works, then prove it refuses a verification record.
+def _check_result_payload(**overrides: Any) -> dict[str, Any]:
+    payload = {
+        "type": "check_result",
+        "run_id": _RUN_ID,
+        "attempt": 1,
+        "round": 1,
+        "role": "cli_executor",
+        "command": "true",
+        "exit_code": 0,
+        "started_at": 1.0,
+        "ended_at": 2.0,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _reserved_payload(reserved_type: str, **overrides: Any) -> dict[str, Any]:
+    if reserved_type == "verification":
+        return _verification_payload(**overrides)
+    return _check_result_payload(**overrides)
+
+
+def _attempt_and_assert_refused(
+    writer,
+    control_name: str,
+    control_payload: dict[str, Any],
+    tmp_path: Path,
+    reserved_type: str = "verification",
+) -> None:
+    """Prove the writer works, then prove it refuses a harness-stamped record.
 
     A rejected write (raised) or a silently dropped one both satisfy the
     contract; the control write proves the writer itself is functional, so a
@@ -521,30 +554,36 @@ def _attempt_and_assert_refused(writer, control_name: str, control_payload: dict
 
     refused = False
     try:
-        writer("verification", _verification_payload())
+        writer(reserved_type, _reserved_payload(reserved_type))
     except Exception:
         refused = True
-    assert refused or "verification" not in _ledger_names(tmp_path), (
-        "a non-harness caller must not be able to stamp a verification"
+    assert refused or reserved_type not in _ledger_names(tmp_path), (
+        f"a non-harness caller must not be able to stamp a {reserved_type}"
     )
-    assert _verifications(tmp_path) == []
+    assert _typed(tmp_path, reserved_type) == []
 
 
-def test_non_harness_caller_cannot_write_verification_via_manager_append_event(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reserved_type", _RESERVED_EVENT_TYPES)
+def test_non_harness_caller_cannot_write_reserved_type_via_manager_append_event(
+    tmp_path: Path, reserved_type: str
+) -> None:
     from lh_harness.manager import _append_event
 
     path = _events_path(tmp_path)
     writer = lambda name, payload: _append_event(path, name, payload)  # noqa: E731
-    _attempt_and_assert_refused(writer, "role_harness_start", {"variant": "test"}, tmp_path)
+    _attempt_and_assert_refused(writer, "role_harness_start", {"variant": "test"}, tmp_path, reserved_type)
 
 
-def test_non_harness_caller_cannot_write_verification_via_launcher_emit_run_event(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reserved_type", _RESERVED_EVENT_TYPES)
+def test_non_harness_caller_cannot_write_reserved_type_via_launcher_emit_run_event(
+    tmp_path: Path, reserved_type: str
+) -> None:
     from lh_harness.launcher import Launcher
 
     launcher = Launcher.__new__(Launcher)
     launcher.supervisor = _FakeSupervisor(tmp_path)
     writer = lambda name, payload: launcher._emit_run_event(_RUN_ID, name, payload)  # noqa: E731
-    _attempt_and_assert_refused(writer, "queue.launched", {"queue_id": "q-1"}, tmp_path)
+    _attempt_and_assert_refused(writer, "queue.launched", {"queue_id": "q-1"}, tmp_path, reserved_type)
 
 
 class _FakeSupervisor:
@@ -555,13 +594,16 @@ class _FakeSupervisor:
         return self._tmp_path / "runs" / run_id / "lh_harness"
 
 
-def test_non_harness_caller_cannot_write_verification_via_supervisor_park_event(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reserved_type", _RESERVED_EVENT_TYPES)
+def test_non_harness_caller_cannot_write_reserved_type_via_supervisor_park_event(
+    tmp_path: Path, reserved_type: str
+) -> None:
     from lh_harness.supervisor.service import RunSupervisor
 
     supervisor = RunSupervisor.__new__(RunSupervisor)
     supervisor._run_logs_dir = _FakeSupervisor(tmp_path)._run_logs_dir  # type: ignore[method-assign]
     writer = lambda name, payload: supervisor._record_park_event(_RUN_ID, name, payload)  # noqa: E731
-    _attempt_and_assert_refused(writer, "workspace.parked", {"stash": "ref"}, tmp_path)
+    _attempt_and_assert_refused(writer, "workspace.parked", {"stash": "ref"}, tmp_path, reserved_type)
 
 
 def test_non_harness_caller_cannot_write_verification_via_webapi_run_created_event(tmp_path: Path) -> None:
@@ -577,6 +619,123 @@ def test_non_harness_caller_cannot_write_verification_via_webapi_run_created_eve
 class _FakeWorkspaceBase:
     def summary(self) -> dict[str, Any]:
         return {"mode": "in-place"}
+
+
+# --------------------------------------------------------------------------
+# negative: the nested-type guard, per ledger writer
+#
+# The name guard above is exercised with the reserved word as the event name
+# AND as the payload ``type`` at once, so it never proves the nested check on
+# its own.  Each writer below is given a benign event name it legitimately
+# handles -- the name guard accepts it -- with a payload whose ``type`` is the
+# reserved word.  The writer must raise ``ReservedEventTypeError`` naming that
+# word and its real sink must be byte-for-byte unchanged.
+# --------------------------------------------------------------------------
+
+
+def _snapshot(path: Path) -> tuple[int, str]:
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    return (len([line for line in text.splitlines() if line.strip()]), text)
+
+
+def _assert_nested_reserved_type_refused(
+    writer,
+    benign_name: str,
+    benign_payload: dict[str, Any],
+    reserved_type: str,
+    sink: Path,
+) -> None:
+    """Seed the sink through the real writer, then refuse a nested stamp."""
+
+    # Control: the writer is functional and the benign name is accepted.
+    try:
+        writer(benign_name, dict(benign_payload))
+    except Exception as exc:  # pragma: no cover - the control must succeed
+        raise AssertionError(f"control write of {benign_name!r} failed: {exc!r}") from exc
+    before_count, before_text = _snapshot(sink)
+    assert before_count >= 1, "the control write must land in the writer's sink"
+    assert benign_name in before_text, "the control write must carry the benign event name"
+
+    smuggled = dict(benign_payload)
+    smuggled["type"] = reserved_type
+    with pytest.raises(ReservedEventTypeError) as excinfo:
+        writer(benign_name, smuggled)
+    assert reserved_type in str(excinfo.value), (
+        "the refusal must name the reserved type that was smuggled in the payload"
+    )
+    assert _snapshot(sink) == (before_count, before_text), (
+        "a refused write must leave the writer's sink unchanged"
+    )
+
+
+@pytest.mark.parametrize("reserved_type", _RESERVED_EVENT_TYPES)
+def test_nested_reserved_payload_type_is_refused_by_manager_append_event(
+    tmp_path: Path, reserved_type: str
+) -> None:
+    from lh_harness.manager import _append_event
+
+    path = _events_path(tmp_path)
+    writer = lambda name, payload: _append_event(path, name, payload)  # noqa: E731
+    _assert_nested_reserved_type_refused(
+        writer, "role_harness_start", {"variant": "test"}, reserved_type, path
+    )
+
+
+@pytest.mark.parametrize("reserved_type", _RESERVED_EVENT_TYPES)
+def test_nested_reserved_payload_type_is_refused_by_launcher_emit_run_event(
+    tmp_path: Path, reserved_type: str
+) -> None:
+    from lh_harness.launcher import Launcher
+
+    launcher = Launcher.__new__(Launcher)
+    launcher.supervisor = _FakeSupervisor(tmp_path)
+    writer = lambda name, payload: launcher._emit_run_event(_RUN_ID, name, payload)  # noqa: E731
+    _assert_nested_reserved_type_refused(
+        writer, "queue.launched", {"queue_id": "q-1", "trio": "t", "workspace": "w"}, reserved_type, _events_path(tmp_path)
+    )
+
+
+@pytest.mark.parametrize("reserved_type", _RESERVED_EVENT_TYPES)
+def test_nested_reserved_payload_type_is_refused_by_supervisor_park_event(
+    tmp_path: Path, reserved_type: str
+) -> None:
+    from lh_harness.supervisor.service import RunSupervisor
+
+    supervisor = RunSupervisor.__new__(RunSupervisor)
+    supervisor._run_logs_dir = _FakeSupervisor(tmp_path)._run_logs_dir  # type: ignore[method-assign]
+    writer = lambda name, payload: supervisor._record_park_event(_RUN_ID, name, payload)  # noqa: E731
+    _assert_nested_reserved_type_refused(
+        writer, "workspace.parked", {"stash": "ref"}, reserved_type, _events_path(tmp_path)
+    )
+
+
+@pytest.mark.parametrize("reserved_type", _RESERVED_EVENT_TYPES)
+def test_nested_reserved_payload_type_is_refused_by_control_bus_jsonl_writer(
+    tmp_path: Path, reserved_type: str
+) -> None:
+    # The supervisor control_bus helper is the shared append path for every
+    # schema-2 run-ledger writer; drive the real function with the record
+    # envelope it is handed in production (``run.created`` from the web API).
+    from lh_harness.supervisor.control_bus import _append_jsonl
+
+    path = _events_path(tmp_path)
+
+    def writer(name: str, payload: dict[str, Any]) -> None:
+        _append_jsonl(
+            path,
+            {
+                "schema_version": 2,
+                "event_id": f"{_RUN_ID}:run-created-{time.time():.6f}",
+                "type": name,
+                "ts": time.time(),
+                "run_id": _RUN_ID,
+                "payload": payload,
+            },
+        )
+
+    _assert_nested_reserved_type_refused(
+        writer, "run.created", {"workspace": "workspace-x", "workspace_base": {"mode": "in-place"}}, reserved_type, path
+    )
 
 
 # --------------------------------------------------------------------------
