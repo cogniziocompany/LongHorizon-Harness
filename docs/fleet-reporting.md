@@ -116,6 +116,10 @@ Because a `basis` entry is a `check_result` `event_id` and `event_id` is the
 stream cursor, a client can page from a `verification` straight to the
 checks it rests on with `after=<check_result event_id>`.
 
+Both appends are best-effort telemetry.  A failed `check_result` or
+`verification` append is logged, not raised, so a ledger write failure
+yields a MISSING event in the ledger, never a failed run.
+
 #### Episode stats
 
 Every role done/failed event (`manager_round_done`, `executor_role_done`,
