@@ -1683,10 +1683,12 @@ def _record_check_result(
         logger.exception("check_result event append failed")
         return payload
     if check.on_recorded is not None:
-        try:
-            check.on_recorded(str(record.get("event_id") or ""))
-        except Exception:
-            logger.debug("check_result listener failed", exc_info=True)
+        event_id = str(record.get("event_id") or "")
+        if event_id:
+            try:
+                check.on_recorded(event_id)
+            except Exception:
+                logger.debug("check_result listener failed", exc_info=True)
     return record
 
 
