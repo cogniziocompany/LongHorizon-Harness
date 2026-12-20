@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 from pathlib import Path
 
 import pytest
 
+from lh_harness import model_catalog
 from lh_harness.adapters.claude_code import ClaudeCodeAdapter, episode_session_id
 from lh_harness.types import EpisodeBudget, ExecResult
 
@@ -166,3 +168,143 @@ def test_episode_without_live_path_has_no_round(fake_gateway_key, tmp_path: Path
     expected = episode_session_id(RUN_ID, "round_unknown", "cli_executor")
     assert at_launch == expected
     assert _session_header(config_path) == expected
+
+
+# ---------------------------------------------------------------------------
+# LH_HARNESS_SKIP_STARTUP_PROBES: the opt-in switch for the workbench's one
+# start-up network request, {ANTHROPIC_BASE_URL}/v1/models in
+# model_catalog._discover_litellm_models.  The HTTP layer is stdlib
+# ``urllib.request.urlopen``; the fake below replaces exactly that call and
+# records every URL it is asked for, so no request ever leaves the process.
+# ---------------------------------------------------------------------------
+
+PROXY_URL = "http://proxy.invalid"
+PROXY_KEY = "test-provider-key-do-not-use"
+
+
+class _FakeResponse:
+    def __init__(self, payload: dict) -> None:
+        self._body = json.dumps(payload).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> "_FakeResponse":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+@pytest.fixture
+def fake_proxy(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Configure a fake Anthropic-compatible proxy and capture every urlopen URL."""
+
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", PROXY_URL)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", PROXY_KEY)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("LH_HARNESS_SKIP_STARTUP_PROBES", raising=False)
+    urls: list[str] = []
+
+    def fake_urlopen(request, timeout=None):
+        urls.append(request.full_url)
+        return _FakeResponse({"data": [{"id": "proxy-model-a"}, {"id": "proxy-model-b"}]})
+
+    monkeypatch.setattr(model_catalog.urllib.request, "urlopen", fake_urlopen)
+    return urls
+
+
+def test_startup_probe_request_occurs_with_switch_off(fake_proxy: list[str]) -> None:
+    # Default: the start-up /v1/models request is made and its models are used.
+    assert not model_catalog.skip_startup_probes()
+
+    models, discovery = model_catalog._discover_litellm_models(None)
+
+    assert fake_proxy == [f"{PROXY_URL}/v1/models"]
+    assert [item["id"] for item in models] == ["proxy-model-a", "proxy-model-b"]
+    assert discovery["status"] == "detected"
+    assert discovery["source"] == "litellm_models_endpoint"
+
+
+def test_startup_probe_skipped_when_switch_on(fake_proxy: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    # LH_HARNESS_SKIP_STARTUP_PROBES=1: the HTTP layer receives no /v1/models
+    # request at all, and the caller gets the "nothing detected" shape.
+    monkeypatch.setenv("LH_HARNESS_SKIP_STARTUP_PROBES", "1")
+    assert model_catalog.skip_startup_probes()
+
+    models, discovery = model_catalog._discover_litellm_models(None)
+
+    assert fake_proxy == []
+    assert models is None
+    assert discovery == {}
+
+
+def test_startup_probe_claude_fallback_unchanged_when_switch_on(fake_proxy: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    # Through the real caller: with the switch on the workbench falls back to
+    # the built-in Claude alias list -- exactly the list it offers when no
+    # proxy is configured at all.
+    monkeypatch.setenv("LH_HARNESS_SKIP_STARTUP_PROBES", "1")
+    with_switch_on, _ = model_catalog._discover_claude_models("claude")
+    assert fake_proxy == []
+    assert all(item["availability"] != "detected" for item in with_switch_on)
+
+    monkeypatch.setenv("LH_HARNESS_SKIP_STARTUP_PROBES", "0")
+    assert not model_catalog.skip_startup_probes()
+    with_switch_off, _ = model_catalog._discover_claude_models("claude")
+    assert fake_proxy == [f"{PROXY_URL}/v1/models"]
+    assert [item["id"] for item in with_switch_off] == ["proxy-model-a", "proxy-model-b"]
+
+    monkeypatch.delenv("ANTHROPIC_BASE_URL")
+    no_proxy, _ = model_catalog._discover_claude_models("claude")
+    assert len(fake_proxy) == 1  # no proxy: no request, switch irrelevant
+    assert with_switch_on == no_proxy
+
+
+def test_startup_probe_switch_default_is_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Unset, empty and non-truthy values all leave the probe on; only an
+    # explicit opt-in value turns it off.
+    monkeypatch.delenv("LH_HARNESS_SKIP_STARTUP_PROBES", raising=False)
+    assert model_catalog.skip_startup_probes() is False
+    for value in ("", "0", "false", "no", "off", "disabled", "yes-please"):
+        monkeypatch.setenv("LH_HARNESS_SKIP_STARTUP_PROBES", value)
+        assert model_catalog.skip_startup_probes() is False, value
+    for value in ("1", "true", "yes", "on", "enabled", " 1 "):
+        monkeypatch.setenv("LH_HARNESS_SKIP_STARTUP_PROBES", value)
+        assert model_catalog.skip_startup_probes() is True, value
+
+
+def test_startup_probe_switch_is_in_settings_catalog() -> None:
+    # The matching SettingSpec follows the existing opt-in flags: catalogued,
+    # non-secret, and applied without a restart.
+    from lh_harness.settings_store import CATALOG_BY_NAME, SettingSpec
+
+    spec = CATALOG_BY_NAME["LH_HARNESS_SKIP_STARTUP_PROBES"]
+    assert isinstance(spec, SettingSpec)
+    assert spec.secret is False
+    assert spec.restart is False
+
+
+def test_startup_probe_switch_via_settings_store(fake_proxy: list[str], tmp_path: Path) -> None:
+    # The repo's precedence pattern: apply_startup_settings writes store values
+    # into os.environ ("DB over env") before anything reads them, so a flag set
+    # in the admin store reaches the gate as the same environment variable.
+    pytest.importorskip("cryptography")
+    from lh_harness.settings_store import SettingsStore, apply_startup_settings
+
+    key = "test-settings-key-" + "k" * 40
+    store = SettingsStore(tmp_path / "settings.db", key)
+    store.set("LH_HARNESS_SKIP_STARTUP_PROBES", "1", "test-operator")
+
+    environ = {name: value for name, value in os.environ.items() if name not in ("LH_HARNESS_SKIP_STARTUP_PROBES",)}
+    environ.update({"LH_HARNESS_SETTINGS_KEY": key, "LH_HARNESS_SETTINGS_DB": str(tmp_path / "settings.db")})
+    apply_startup_settings(environ)
+    assert environ["LH_HARNESS_SKIP_STARTUP_PROBES"] == "1"
+
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        monkeypatch.setenv("LH_HARNESS_SKIP_STARTUP_PROBES", environ["LH_HARNESS_SKIP_STARTUP_PROBES"])
+        assert model_catalog.skip_startup_probes()
+        assert model_catalog._discover_litellm_models(None) == (None, {})
+        assert fake_proxy == []
+    finally:
+        monkeypatch.undo()
