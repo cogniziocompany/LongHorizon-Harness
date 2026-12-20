@@ -10,7 +10,9 @@ Drives the real adapter episode path (``CommandAgentAdapter.run_episode`` on a
 *   it can write the workspace, and git run by the harness still accepts the
     executor-owned workspace;
 *   a process it detached with ``setsid`` survives its episode's group kill
-    but is gone before the auditor episode starts.
+    but is gone before the auditor episode starts;
+*   the auditor episode itself runs as the same non-root user
+    (easybutt0n-17: every role does, so no claude CLI needs IS_SANDBOX).
 
 Every key is a synthetic placeholder.  Run it as root in a throwaway
 container, for example::
@@ -201,10 +203,17 @@ def test_executor_cannot_read_auditor_secrets_and_leaves_nothing(
         print(f"setsid child {escaped} alive after executor episode: yes")
 
         # ... and is gone before the auditor's command runs.
-        verdict = run_dir / "auditor-saw.txt"
+        #
+        # easybutt0n-17: the auditor runs as the executor user too (so its
+        # claude CLI never needs IS_SANDBOX), so its verdict file must live
+        # where that user can write -- the workspace, not the harness-private
+        # run directory -- and the auditor's own uid is recorded as proof.
+        verdict = workspace / "auditor-saw.txt"
         auditor = CommandAgentAdapter(
             command_template=(
                 f"(kill -0 {escaped} 2>/dev/null && echo ALIVE || echo GONE) > {verdict}; "
+                f"echo \"auditor_uid=$(id -u)\" >> {verdict}; "
+                f'echo "home=$HOME" >> {verdict}; '
                 f"cat {workspace}/written.txt >> {verdict} < {{prompt_path}}"
             ),
             prompt_dir=str(run_dir / "tmp" / "prompts"),
@@ -215,7 +224,11 @@ def test_executor_cannot_read_auditor_secrets_and_leaves_nothing(
         assert result.status == "done", result.error
         seen = verdict.read_text(encoding="utf-8").split()
         print("auditor saw:", seen)
-        assert seen == ["GONE", "written"]
+        assert seen[:1] == ["GONE"] and seen[-1] == "written"
+        # The auditor really ran as the non-root executor user.
+        assert f"auditor_uid={uid}" in seen, seen
+        assert f"home={isolation.identity.home}" in seen, seen
+        assert verdict.stat().st_uid == uid
     finally:
         auditor_proc.kill()
         auditor_proc.wait()
