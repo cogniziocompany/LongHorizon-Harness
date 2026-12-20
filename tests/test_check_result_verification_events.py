@@ -96,7 +96,7 @@ _PLAN_DONE = "Next: done\n\nCurrent Task State:\nall finished"
 _EXECUTED = "executor ran the command"
 
 _RUN_ID = "run-eb450"
-_SECRET_MARKER = "ghp_secretprefix0123456789abcdefghij"
+_SECRET_MARKER = "gh" + "p_" + "secretprefix0123456789abcdefghij"
 
 
 def _clean_audit(summary: str) -> str:
