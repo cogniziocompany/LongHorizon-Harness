@@ -200,6 +200,9 @@ def test_executor_child_env_drops_harness_credentials() -> None:
         "ANTHROPIC_API_KEY": _dummy("model"),
         "HOME": "/root",
         "TMPDIR": "/harness/scratch",
+        # The claude CLI's root-check bypass (easybutt0n-17): a harness whose
+        # own environment still carries it must not pass it to any child.
+        "IS_SANDBOX": "1",
     }
     env = role_isolation.executor_child_env(
         "cli_executor", source, home="/home/exec", user="exec", tmp_dir="/home/exec/t"
@@ -213,6 +216,7 @@ def test_executor_child_env_drops_harness_credentials() -> None:
         f"{GATEWAY_KEY_ENV}_AUDITOR",
         f"{GATEWAY_KEY_ENV}_CLI_AUDITOR",
         f"{GATEWAY_KEY_ENV}_MANAGER",
+        "IS_SANDBOX",
     ):
         assert name not in env
     # What the executor legitimately uses stays.
@@ -263,9 +267,14 @@ def _run_adapter_episode(tmp_path: Path, role: str) -> dict:
 def test_episode_child_env_unchanged_without_role_keys(clean_env, monkeypatch, tmp_path) -> None:
     monkeypatch.setenv(GATEWAY_KEY_ENV, SHARED)
     kwargs = _run_adapter_episode(tmp_path, "cli_executor")
-    # Default behaviour: no explicit child env; the environment copies os.environ.
+    # Default behaviour (no executor user configured): no explicit child env,
+    # the environment copies os.environ, and the process runs as the harness
+    # user.  The non-root user is opt-in through EXECUTOR_USER_ENV -- #272's
+    # opt-in semantics are unchanged (easybutt0n-17 only widens WHO gets the
+    # user once it is active; see the three-role cases below).
     assert kwargs["child_env"] is None
     assert kwargs["run_as"] is None
+    assert role_isolation.current() is None
 
 
 @pytest.mark.parametrize("role", ["cli_executor", "gui_executor", "manager", "final_response"])
@@ -337,6 +346,11 @@ def test_writer_roles() -> None:
     assert role_isolation.is_workspace_writer_role("some_new_role")
     for role in ("manager", "final_response", "gui_auditor", "cli_auditor", "auditor_format_repair"):
         assert not role_isolation.is_workspace_writer_role(role)
+        # easybutt0n-17: read-only is the TOOL/permission axis only.  With an
+        # executor user active, these roles run as that (non-root) user as
+        # well -- see test_active_isolation_routes_roles and the three-role
+        # cases below.
+        assert role in role_isolation.READ_ONLY_ROLES
     assert not role_isolation.is_workspace_writer_role(None)
 
 
@@ -384,14 +398,23 @@ class _FakeIsolation:
         self.executor_run_dir = tmp_path / "exec-home" / "run"
         self.identity = role_isolation.ExecutorIdentity("exec", 4242, 4242, (), str(tmp_path / "exec-home"))
         self.writes: list[tuple[str, bytes]] = []
+        self.removed: list[str] = []
+        self.mdirs: list[str] = []
         self.sweeps = 0
         self.prepared = 0
+        self.read_only_prepared = 0
 
     def executor_path(self, *parts: str) -> str:
         return str(self.executor_run_dir.joinpath(*parts))
 
     def write_as_executor(self, path: str, data: bytes, *, mode: int = 0o600) -> None:
         self.writes.append((path, data))
+
+    def mkdir_as_executor(self, path: str) -> None:
+        self.mdirs.append(path)
+
+    def remove_executor_file(self, path: str) -> None:
+        self.removed.append(path)
 
     def child_env(self, role, source=None):
         return role_isolation.executor_child_env(
@@ -404,6 +427,9 @@ class _FakeIsolation:
 
     def prepare_executor_episode(self) -> None:
         self.prepared += 1
+
+    def prepare_read_only_episode(self) -> None:
+        self.read_only_prepared += 1
 
 
 def test_active_isolation_routes_roles(role_keys, monkeypatch, tmp_path) -> None:
@@ -420,10 +446,23 @@ def test_active_isolation_routes_roles(role_keys, monkeypatch, tmp_path) -> None
     assert child_env["HOME"] == fake.identity.home
     # The executor's prompt is written by the executor user into its own dir.
     assert fake.writes and fake.writes[-1][0].startswith(str(fake.executor_run_dir))
+    # A writer keeps its per-episode files.
+    assert fake.removed == []
 
+    # easybutt0n-17: the auditor runs as the non-root executor user too, so
+    # its claude CLI accepts --dangerously-skip-permissions without
+    # IS_SANDBOX.  It is still swept first, and the workspace is NOT handed
+    # over (no writer prepare): the auditor audits exactly what the executor
+    # wrote.  (Base CommandAgentAdapter: no MCP copy, so only its prompt is
+    # per-episode.)
     auditor_kwargs = _run_adapter_episode(tmp_path, "cli_auditor")
-    assert fake.sweeps == 1, "the executor user must be swept before an auditor episode"
-    assert auditor_kwargs["run_as"] is None
+    assert fake.read_only_prepared == 1, "the executor user must be swept before an auditor episode"
+    assert fake.prepared == 1, "a read-only episode must not chown the workspace"
+    assert auditor_kwargs["run_as"] is fake.identity
+    assert auditor_kwargs["child_env"] is not None
+    assert "LH_HARNESS_WEB_TOKEN" not in auditor_kwargs["child_env"]
+    assert fake.writes[-1][0].startswith(str(fake.executor_run_dir))
+    assert fake.removed == [fake.writes[-1][0]]
 
 
 def test_active_isolation_claude_paths(role_keys, monkeypatch, tmp_path) -> None:
@@ -440,10 +479,231 @@ def test_active_isolation_claude_paths(role_keys, monkeypatch, tmp_path) -> None
     path, data = fake.writes[-1]
     assert path == fake.executor_path("mcp", "cli_executor.mcp.json")
     assert EXECUTOR.encode() in data and AUDITOR.encode() not in data
-    # The auditor keeps its run-directory config and accepts the executor's workspace.
-    assert str(run_dir / "harness" / "mcp" / "cli_auditor.mcp.json") in auditor.command_template
+    # easybutt0n-17: the auditor runs as the executor user too, so it reads a
+    # copy in that user's directory as well (the run directory is 0700 and
+    # private to the harness); it still accepts the executor's workspace.
+    assert fake.executor_path("mcp", "cli_auditor.mcp.json") in auditor.command_template
+    assert str(run_dir) not in auditor.command_template
+    asyncio.run(auditor.prepare_executor_files(fake))
+    path, data = fake.writes[-1]
+    assert path == fake.executor_path("mcp", "cli_auditor.mcp.json")
+    assert AUDITOR.encode() in data and EXECUTOR.encode() not in data
+    # The auditor's copy carries the auditor's key, so it is per-episode only.
+    assert auditor.executor_episode_files(fake) == [
+        fake.executor_path("mcp", "cli_auditor.mcp.json")
+    ]
+    assert executor.executor_episode_files(fake) == []
     assert "safe.directory" in auditor.command_template
     assert str(fake.workspace) in auditor.command_template
+
+
+# ---------------------------------------------------------------------------
+# easybutt0n-17: EVERY role runs as the non-root user; no IS_SANDBOX anywhere
+# ---------------------------------------------------------------------------
+# The claude CLI refuses --dangerously-skip-permissions when its process is
+# root unless IS_SANDBOX is set.  #272 gave only the executor roles a
+# non-root user; the manager and the auditors stayed as the harness user
+# (root in practice), which deployments worked around by injecting
+# IS_SANDBOX.  These cases prove the fix: with an executor user active, all
+# three roles are dispatched as that user and none of their environments
+# carries IS_SANDBOX.  "Root" is not emulated here -- the dispatch keys off
+# the active isolation alone (``role_isolation.current()``), exactly as it
+# does for the executor role on a root harness; the root-only Linux proof
+# lives in ``test_role_isolation_linux.py``.
+
+ISOLATED_ROLES = ("cli_executor", "manager", "cli_auditor")
+
+
+def _run_claude_episode(fake: _FakeIsolation, tmp_path: Path, role: str) -> dict:
+    """Drive the real ClaudeCodeAdapter episode path (auditor wrapper included)."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(exist_ok=True)
+    adapter = ClaudeCodeAdapter(role=role, run_id="r1", run_dir=str(run_dir))
+    env = _RecordingEnv()
+    result = asyncio.run(
+        adapter.run_episode("hi", env, EpisodeBudget(max_duration_seconds=5))
+    )
+    assert result.status == "done", result.error
+    return env.calls[-1][1]
+
+
+@pytest.mark.parametrize("role", ISOLATED_ROLES)
+def test_every_role_runs_as_the_non_root_user(role_keys, monkeypatch, tmp_path, role: str) -> None:
+    """Executor, manager and auditor are all dispatched as the executor user."""
+    fake = _FakeIsolation(tmp_path)
+    monkeypatch.setattr(role_isolation, "_ACTIVE", fake)
+    kwargs = _run_claude_episode(fake, tmp_path, role)
+    assert kwargs["run_as"] is fake.identity, f"{role} must run as the non-root executor user"
+    assert kwargs["child_env"] is not None, f"{role} must get an explicit child env (run_as requires it)"
+    # The executor user is non-root by construction (activate refuses uid 0).
+    assert fake.identity.uid != 0
+
+
+@pytest.mark.parametrize("role", ISOLATED_ROLES)
+def test_no_role_env_carries_is_sandbox(role_keys, monkeypatch, tmp_path, role: str) -> None:
+    """None of the three role envs contains IS_SANDBOX, even if the harness's does."""
+    fake = _FakeIsolation(tmp_path)
+    monkeypatch.setattr(role_isolation, "_ACTIVE", fake)
+    # A deployment that still exports the bypass at the harness level: it
+    # must never reach the child.  The real CLI never sees it.
+    monkeypatch.setenv("IS_SANDBOX", "1")
+    assert os.environ["IS_SANDBOX"] == "1"  # the parent really carries it
+    kwargs = _run_claude_episode(fake, tmp_path, role)
+    child_env = kwargs["child_env"]
+    assert child_env is not None
+    assert "IS_SANDBOX" not in child_env, f"{role} child env must not carry IS_SANDBOX"
+    assert "1" != child_env.get("IS_SANDBOX")
+
+
+@pytest.mark.parametrize("role", ISOLATED_ROLES)
+def test_no_role_env_carries_is_sandbox_without_isolation(clean_env, monkeypatch, tmp_path, role: str) -> None:
+    """Opt-in unchanged: without an executor user no role gets ``run_as``.
+
+    (The auditor's from-scratch env never carries IS_SANDBOX either way; the
+    executor/manager path inherits the harness environment verbatim, as
+    before #272 -- the operator-facing contract for those is "set
+    EXECUTOR_USER_ENV", which the two cases above prove.)
+    """
+    monkeypatch.setenv(GATEWAY_KEY_ENV, SHARED)
+    monkeypatch.setenv(f"{GATEWAY_KEY_ENV}_AUDITOR", AUDITOR)
+    monkeypatch.setenv("IS_SANDBOX", "1")
+    kwargs = _run_claude_episode(_FakeIsolation(tmp_path), tmp_path, role)
+    assert kwargs["run_as"] is None
+    if "auditor" in role:
+        assert "IS_SANDBOX" not in kwargs["child_env"]
+
+
+def test_active_isolation_auditor_env_is_usable_by_the_executor_user(role_keys, monkeypatch, tmp_path) -> None:
+    """The auditor's from-scratch env points at the executor identity's own files.
+
+    easybutt0n-17 (readability calibration): once the auditor runs as the
+    executor user, its ``gh`` config dir must be created BY that user inside
+    its own per-run directory (a harness-made ``mkdtemp`` is 0700 root) and
+    ``HOME``/``USER``/``LOGNAME`` must name that user -- or the CLI cannot
+    start.  The run-dir MCP config is likewise read from a copy in the
+    executor's directory, and both per-episode files are removed afterwards.
+    """
+    from lh_harness.adapters import claude_code as claude_module
+
+    fake = _FakeIsolation(tmp_path)
+    monkeypatch.setattr(role_isolation, "_ACTIVE", fake)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(exist_ok=True)
+    adapter = ClaudeCodeAdapter(role="cli_auditor", run_id="r1", run_dir=str(run_dir))
+    assert fake.executor_path("mcp", "cli_auditor.mcp.json") in adapter.command_template
+
+    captured: dict = {}
+
+    def _fake_build(*, episode_id="", config_dir=None):
+        captured["config_dir"] = config_dir
+        return {"PATH": "/usr/bin", "GH_CONFIG_DIR": str(config_dir or "")}
+
+    monkeypatch.setattr(claude_module, "build_auditor_subprocess_env", _fake_build)
+    env = _RecordingEnv()
+    asyncio.run(adapter.run_episode("hi", env, EpisodeBudget(max_duration_seconds=5)))
+
+    # The gh config dir was created as the executor user, inside its run dir.
+    assert fake.mdirs and len(fake.mdirs) == 1
+    assert fake.mdirs[0] == captured["config_dir"]
+    assert fake.mdirs[0].startswith(str(fake.executor_run_dir))
+    child_env = env.calls[-1][1]["child_env"]
+    assert child_env["HOME"] == fake.identity.home
+    assert child_env["USER"] == child_env["LOGNAME"] == fake.identity.name
+    assert env.calls[-1][1]["run_as"] is fake.identity
+    # Both of the auditor's per-episode files are gone after the episode.
+    mcp_copy = fake.executor_path("mcp", "cli_auditor.mcp.json")
+    assert mcp_copy in fake.removed
+    prompt_writes = [p for p, _ in fake.writes if p.startswith(fake.executor_path("prompts"))]
+    assert prompt_writes and prompt_writes[-1] in fake.removed
+
+
+def test_auditor_wrapper_forwards_run_as_and_requires_it_when_isolated(role_keys, monkeypatch, tmp_path) -> None:
+    """``_AuditorEnvWrapper.exec`` forwards ``run_as`` (the gate at cli_agent depends on it).
+
+    ``CommandAgentAdapter.run_episode`` fails closed unless the wrapped
+    environment's ``exec`` signature accepts ``run_as``; before easybutt0n-17
+    the auditor wrapper's did not, so an auditor could never be dispatched
+    as another user.  It now does, passes it through with the scrubbed env,
+    and refuses an environment that cannot start a process as another user.
+    """
+    from lh_harness.adapters.claude_code import AuditorEnvUnsupported, _AuditorEnvWrapper
+
+    fake = _FakeIsolation(tmp_path)
+    monkeypatch.setattr(role_isolation, "_ACTIVE", fake)
+    # The dispatcher's gate sees run_as on the wrapper.
+    from lh_harness.adapters.cli_agent import _env_exec_accepts
+
+    wrapped = _AuditorEnvWrapper(_RecordingEnv(), episode_id="e", isolation=fake)
+    assert _env_exec_accepts(wrapped, "run_as")
+    assert _env_exec_accepts(wrapped, "child_env")
+
+    calls: list[tuple] = []
+
+    class _Env:
+        async def exec(self, command, timeout=30, tee_path=None, child_env=None, run_as=None):
+            calls.append((command, child_env, run_as))
+            return ExecResult(stdout="", stderr="", exit_code=0, duration_ms=1)
+
+    inner = _Env()
+    wrapped = _AuditorEnvWrapper(inner, episode_id="e", isolation=fake)
+    asyncio.run(wrapped.exec("true", timeout=5, child_env={"IGNORED": "1"}, run_as=fake.identity))
+    assert len(calls) == 1
+    _, child_env, run_as = calls[0]
+    assert run_as is fake.identity
+    # The caller's generic child env is ignored; the from-scratch one is used.
+    assert "IGNORED" not in child_env
+    assert child_env["HOME"] == fake.identity.home
+    assert "GH_CONFIG_DIR" in child_env
+    assert fake.mdirs and fake.mdirs[0].startswith(str(fake.executor_run_dir))
+
+    class _NoRunAsEnv:
+        async def exec(self, command, timeout=30, tee_path=None, child_env=None):
+            return ExecResult(stdout="", stderr="", exit_code=0, duration_ms=1)
+
+    with pytest.raises(AuditorEnvUnsupported, match="run_as"):
+        asyncio.run(
+            _AuditorEnvWrapper(_NoRunAsEnv(), episode_id="e", isolation=fake).exec(
+                "true", timeout=5, run_as=fake.identity
+            )
+        )
+
+
+def test_auditor_wrapper_without_isolation_keeps_run_as_none(role_keys, tmp_path) -> None:
+    """Without an executor user the auditor wrapper behaves exactly as before."""
+    from lh_harness.adapters.claude_code import _AuditorEnvWrapper
+
+    calls: list[tuple] = []
+
+    class _Env:
+        async def exec(self, command, timeout=30, tee_path=None, child_env=None, run_as=None):
+            calls.append((command, child_env, run_as))
+            return ExecResult(stdout="", stderr="", exit_code=0, duration_ms=1)
+
+    wrapped = _AuditorEnvWrapper(_Env(), episode_id="e")
+    asyncio.run(wrapped.exec("true", timeout=5))
+    assert len(calls) == 1
+    assert calls[0][2] is None
+    assert "GH_CONFIG_DIR" in calls[0][1]
+    # No isolation: HOME is whatever the harness has, not overridden.
+    assert calls[0][1].get("HOME") == os.environ.get("HOME")
+
+
+def test_executor_isolation_refuses_files_outside_its_run_dir(tmp_path) -> None:
+    """``mkdir_as_executor``/``remove_executor_file`` are confined like ``write_as_executor``."""
+    real = role_isolation.ExecutorIsolation(
+        role_isolation.ExecutorIdentity("exec", 4242, 4242, (), str(tmp_path / "home")),
+        run_id="r",
+        workspace=tmp_path / "ws",
+        private_paths=(),
+        lock_fd=None,
+    )
+    outside = str(tmp_path / "outside" / "file")
+    with pytest.raises(role_isolation.ExecutorIsolationError, match="executor run directory"):
+        real.mkdir_as_executor(outside)
+    with pytest.raises(role_isolation.ExecutorIsolationError, match="executor run directory"):
+        real.remove_executor_file(outside)
+    with pytest.raises(role_isolation.ExecutorIsolationError, match="executor run directory"):
+        real.write_as_executor(outside, b"x")
 
 
 def test_exit_sweeps_run_after_tracked_groups(monkeypatch) -> None:

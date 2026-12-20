@@ -7,13 +7,16 @@ own ``/proc/<pid>/environ``, the run directory and the web token.  It can also
 ``setsid`` a process that survives the process-group kill at stop time.
 
 Setting :data:`EXECUTOR_USER_ENV` (a user name or a numeric uid) closes that
-gap.  Every role that can write the workspace (anything that is not the
-manager, the final-response writer or an auditor) is then started as that
-user, with ``HOME`` set to the user's own home directory and an environment
-from which the harness's control-plane credentials and every other role's
-gateway key are removed.  Before every non-writer episode, on stop/abort and
-at run end, EVERY process owned by that user is killed, not only the agent's
-process group.
+gap.  EVERY role is then started as that user, with ``HOME`` set to the
+user's own home directory and an environment from which the harness's
+control-plane credentials and every other role's gateway key are removed.
+(The manager and the auditors used to stay as the harness user, which in
+practice is root -- and the claude CLI refuses ``--dangerously-skip-
+permissions`` for root unless ``IS_SANDBOX`` is set.  Running every role as
+the non-root user is what makes that bypass unnecessary; which role may
+write the workspace is a separate axis, see :data:`READ_ONLY_ROLES`.)
+Before every episode, on stop/abort and at run end, EVERY process owned by
+that user is killed, not only the agent's process group.
 
 What the harness needs
 ----------------------
@@ -37,6 +40,12 @@ Files
     user (a short child process running as that user) into a per-run
     directory in its home.  The harness never writes through a path the
     executor controls.
+*   A read-only role (manager, auditor, final response) runs as that same OS
+    user, so its prompt and MCP config are written the same way -- and are
+    removed again when its episode ends: the auditor's config carries the
+    auditor's gateway key, which must not stay readable in the executor's
+    home after the audit.  The workspace is deliberately NOT handed over for
+    those roles, so the auditor audits exactly what the executor wrote.
 *   The run directory, the runs root and the state root are tightened to
     ``0700`` when the harness owns them, and a probe running as the executor
     user then verifies it can read none of them.
@@ -65,7 +74,10 @@ EXECUTOR_USER_ENV = "LH_HARNESS_EXECUTOR_USER"
 
 #: Roles that never write the workspace.  Every other role (including any
 #: role name this module does not know) is treated as a workspace writer and
-#: runs as the executor user: the safe direction for an unknown role.
+#: is handed the workspace: the safe direction for an unknown role.  This is
+#: the TOOL/permission axis only.  Which OS user a role runs as is a separate
+#: axis: with :data:`EXECUTOR_USER_ENV` set, every role (read-only ones
+#: included) runs as that user, so none of them is root.
 READ_ONLY_ROLES = frozenset(
     {
         "manager",
@@ -83,6 +95,11 @@ HARNESS_ONLY_ENV_NAMES: tuple[str, ...] = (
     "LH_HARNESS_FLEET_KEY",
     "LH_HARNESS_DB_PASSWORD",
     "SEQ_API_KEY",
+    # The claude CLI's root-check bypass.  A deployment whose roles ran as
+    # root used to inject it; now that every role runs as a non-root user it
+    # is never needed, and it must not reach a child even when the harness's
+    # own environment still carries it (easybutt0n-17).
+    "IS_SANDBOX",
 )
 HARNESS_ONLY_ENV_PREFIXES: tuple[str, ...] = (
     "LH_HARNESS_CALLER_",
@@ -108,7 +125,11 @@ def configured_executor_user(environ: Mapping[str, str] | None = None) -> str | 
 
 
 def is_workspace_writer_role(role: str | None) -> bool:
-    """True for roles that run as the executor user when isolation is active."""
+    """True for roles that may write the workspace (and so are handed it).
+
+    With isolation active EVERY role runs as the executor user; this only
+    decides whether the workspace is chowned to that user before the episode.
+    """
     if not role:
         return False
     return role not in READ_ONLY_ROLES
@@ -220,6 +241,9 @@ _WRITE_SCRIPT = 'umask 077 && mkdir -p -- "$(dirname -- "$1")" && cat > "$1" && 
 _MKDIR_SCRIPT = 'umask 077 && mkdir -p -- "$@" && chmod 700 -- "$@"'
 
 _RMTREE_SCRIPT = 'rm -rf -- "$1"'
+
+# $1 = an existing regular file owned by the executor user.  Removed BY it.
+_RMFILE_SCRIPT = 'rm -f -- "$1" && [ ! -e "$1" ]'
 
 # One line per path: "R <path>" when the executor user can read it (a file
 # opened, a directory listed), "- <path>" otherwise.
@@ -380,14 +404,49 @@ class ExecutorIsolation:
     # -- helpers run as the executor ------------------------------------------
     def write_as_executor(self, path: str, data: bytes, *, mode: int = 0o600) -> None:
         """Create/replace ``path`` as the executor user (never through root)."""
-        if not _is_within(Path(path), self.executor_run_dir):
-            raise ExecutorIsolationError("executor files must live in the executor run directory")
+        self._require_executor_path(path)
         result = _run_as(self.identity, _WRITE_SCRIPT, path, format(mode, "o"), stdin=data)
         if result.returncode != 0:
             raise ExecutorIsolationError(
                 f"could not write {path} as {self.identity.name}: "
                 f"{result.stderr.decode('utf-8', 'replace').strip()[-500:]}"
             )
+
+    def mkdir_as_executor(self, path: str) -> None:
+        """Create a private (0700) directory in the executor run directory, as the executor user.
+
+        A directory the harness creates itself is owned by the harness user
+        and unreadable by the executor user; this is how a role running as
+        that user gets a directory of its own (the auditor's empty ``gh``
+        config directory, for example).
+        """
+        self._require_executor_path(path)
+        result = _run_as(self.identity, _MKDIR_SCRIPT, path)
+        if result.returncode != 0:
+            raise ExecutorIsolationError(
+                f"could not create {path} as {self.identity.name}: "
+                f"{result.stderr.decode('utf-8', 'replace').strip()[-500:]}"
+            )
+
+    def remove_executor_file(self, path: str) -> None:
+        """Delete a file in the executor run directory, as the executor user.
+
+        Used for a read-only role's per-episode files once its episode is
+        over: that role runs as the executor user too, and the auditor's MCP
+        config carries the auditor's gateway key, which must not stay
+        readable in the executor's home after the audit.
+        """
+        self._require_executor_path(path)
+        result = _run_as(self.identity, _RMFILE_SCRIPT, path)
+        if result.returncode != 0:
+            raise ExecutorIsolationError(
+                f"could not remove {path} as {self.identity.name}: "
+                f"{result.stderr.decode('utf-8', 'replace').strip()[-500:]}"
+            )
+
+    def _require_executor_path(self, path: str) -> None:
+        if not _is_within(Path(path), self.executor_run_dir):
+            raise ExecutorIsolationError("executor files must live in the executor run directory")
 
     def child_env(self, role: str | None, source: Mapping[str, str] | None = None) -> dict[str, str]:
         return executor_child_env(
@@ -416,6 +475,22 @@ class ExecutorIsolation:
         if self.sweep():
             raise ExecutorIsolationError("executor processes survived the sweep; refusing to start an episode")
         _chown_tree(self.workspace, self.identity.uid, self.identity.gid, skip=self.private_paths)
+        self._prepare_executor_dirs()
+
+    def prepare_read_only_episode(self) -> None:
+        """Sweep and make sure the executor's directories exist; nothing else.
+
+        A read-only role (manager, auditor, final response) runs as the
+        executor user as well, so the same sweep must run first, and it reads
+        its prompt and MCP config from that user's directory.  The workspace
+        is deliberately NOT chowned: it stays as the executor wrote it, which
+        is exactly what the auditor is there to audit.
+        """
+        if self.sweep():
+            raise ExecutorIsolationError("executor processes survived the sweep; refusing to start an episode")
+        self._prepare_executor_dirs()
+
+    def _prepare_executor_dirs(self) -> None:
         result = _run_as(self.identity, _MKDIR_SCRIPT, self.tmp_dir, self.executor_path("prompts"))
         if result.returncode != 0:
             raise ExecutorIsolationError(

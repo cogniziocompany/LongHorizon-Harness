@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import os
 import posixpath
 import re
@@ -37,6 +38,8 @@ from ..types import DEFAULT_TMP_DIR, DEFAULT_WORKSPACE_PATH, EpisodeBudget, Epis
 DEFAULT_STALL_SECONDS_CAP = 900.0
 DEFAULT_STALL_SECONDS_FLOOR = 120.0
 NO_OUTPUT_STALL_SIGNAL = "NO_OUTPUT_STALL"
+
+logger = logging.getLogger(__name__)
 
 
 def _stall_window(budget: EpisodeBudget) -> float | None:
@@ -116,6 +119,17 @@ class CommandAgentAdapter:
         """Hook: copy role files the executor user must read into its directory."""
         return None
 
+    def executor_episode_files(self, isolation) -> list[str]:
+        """Hook: executor-side files a READ-ONLY role's episode created.
+
+        Returned paths are removed as the executor user once the episode is
+        over (easybutt0n-17: read-only roles run as that user too, and the
+        auditor's MCP config carries the auditor's gateway key, which must
+        not stay readable in the executor's home after the audit).  Writer
+        roles keep their files; this hook is not called for them.
+        """
+        return []
+
     def episode_env(self, label: str) -> dict[str, str]:
         """Extra env for one episode's agent process, keyed off the round/role label.
 
@@ -133,28 +147,35 @@ class CommandAgentAdapter:
     ) -> EpisodeResult:
         start = time.monotonic()
         role = getattr(self, "role", None)
-        # Executor-user isolation (opt-in, LH_HARNESS_EXECUTOR_USER).  A
-        # workspace-writing role starts as the executor user after a sweep of
-        # that user's processes; every other role (manager, auditor, final
-        # response) starts only after the same sweep, so nothing the executor
-        # left behind -- a ``setsid`` child included -- runs alongside it.
+        # Executor-user isolation (opt-in, LH_HARNESS_EXECUTOR_USER).  EVERY
+        # role starts as the executor user after a sweep of that user's
+        # processes, so nothing the executor left behind -- a ``setsid``
+        # child included -- runs alongside it, and no role's agent CLI runs
+        # as root (the claude CLI refuses --dangerously-skip-permissions for
+        # root unless IS_SANDBOX is set; running as a non-root user is the
+        # fix, not that variable).  A workspace-writing role additionally
+        # gets the workspace handed to it first; a read-only role (manager,
+        # auditor, final response) does not, so the auditor audits exactly
+        # what the executor wrote.  Every role's prompt goes into the
+        # executor's own directory: the run's prompt directory is private to
+        # the harness (0700), which the executor user cannot read.
         isolation = role_isolation.current()
         run_as = None
+        read_only_episode_files: list[str] = []
+        read_only_episode = isolation is not None and not role_isolation.is_workspace_writer_role(role)
         if isolation is not None:
+            if not _env_exec_accepts(env, "run_as"):
+                raise role_isolation.ExecutorIsolationError(
+                    f"{type(env).__name__}.exec cannot start a process as another user"
+                )
             if role_isolation.is_workspace_writer_role(role):
-                if not _env_exec_accepts(env, "run_as"):
-                    raise role_isolation.ExecutorIsolationError(
-                        f"{type(env).__name__}.exec cannot start a process as another user"
-                    )
                 await asyncio.to_thread(isolation.prepare_executor_episode)
-                await self.prepare_executor_files(isolation)
-                run_as = isolation.identity
             else:
-                if await asyncio.to_thread(isolation.sweep):
-                    raise role_isolation.ExecutorIsolationError(
-                        "executor processes survived the sweep; refusing to start a "
-                        f"{role or 'non-executor'} episode"
-                    )
+                await asyncio.to_thread(isolation.prepare_read_only_episode)
+            await self.prepare_executor_files(isolation)
+            if read_only_episode:
+                read_only_episode_files = list(self.executor_episode_files(isolation))
+            run_as = isolation.identity
         # Never reuse one global prompt.md. A run owns its prompt directory and
         # every role episode gets a distinct filename, so concurrent harnesses
         # (and future concurrent roles within one harness) cannot overwrite the
@@ -170,6 +191,10 @@ class CommandAgentAdapter:
             await asyncio.to_thread(
                 isolation.write_as_executor, prompt_path, prompt_text.encode("utf-8")
             )
+            if read_only_episode:
+                # A read-only role's prompt is per-episode too (see
+                # executor_episode_files); a writer keeps its own.
+                read_only_episode_files.append(prompt_path)
         else:
             prompt_path = posixpath.join(self.prompt_dir, prompt_name)
             await write_remote_text(env, prompt_path, prompt_text)
@@ -207,11 +232,24 @@ class CommandAgentAdapter:
             exec_kwargs["child_env"] = isolation.child_env(role)
         elif foreign_gateway_key_env_names(role, os.environ) and _env_exec_accepts(env, "child_env"):
             # Another role's LH_HARNESS_MCP_GATEWAY_KEY_<ROLE> never reaches
-            # this role's child.  (An environment wrapper that builds its own
-            # child env -- the auditor's -- does not accept child_env here and
-            # starts from scratch anyway.)
+            # this role's child.  (No executor user is active here; an
+            # environment wrapper that builds its own child env -- the
+            # auditor's -- accepts child_env but starts from scratch anyway.)
             exec_kwargs["child_env"] = scrub_foreign_gateway_keys(os.environ, role)
         result = await env.exec(command, **exec_kwargs)  # type: ignore[arg-type]
+        for path in read_only_episode_files:
+            # Best effort: a failure to remove is logged, never allowed to
+            # mask the episode's result.  Nothing runs as the executor user
+            # any more (its episode just ended and the next one sweeps first).
+            try:
+                await asyncio.to_thread(isolation.remove_executor_file, path)
+            except Exception as exc:  # noqa: BLE001 - cleanup must not fail the episode
+                logger.warning(
+                    "could not remove %s as %s after a read-only episode: %s",
+                    path,
+                    isolation.identity.name,
+                    type(exc).__name__,
+                )
         # easybutt0n-415: mask the child's output at the source, before any
         # field of the EpisodeResult is derived from it.  Two layers, in this
         # order on purpose:

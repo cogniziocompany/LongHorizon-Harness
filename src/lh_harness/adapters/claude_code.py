@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -157,15 +158,14 @@ class ClaudeCodeAdapter(CommandAgentAdapter):
             )
 
         isolation = role_isolation.current()
-        # With an executor user, the executor reads its own MCP config from a
-        # copy in its per-run directory (the run directory is private to the
-        # harness); prepare_executor_files refreshes the copy per episode.
+        # With an executor user, EVERY role reads its own MCP config from a
+        # copy in the executor's per-run directory (the run directory is
+        # private to the harness, 0700, and the role runs as that user);
+        # prepare_executor_files refreshes the copy per episode.  For a
+        # read-only role the copy is removed again when its episode ends (see
+        # executor_episode_files): it carries that role's own gateway key.
         self._executor_mcp_source: str | None = None
-        if (
-            isolation is not None
-            and generated_mcp_path
-            and role_isolation.is_workspace_writer_role(role)
-        ):
+        if isolation is not None and generated_mcp_path:
             self._executor_mcp_source = generated_mcp_path
             generated_mcp_path = isolation.executor_path("mcp", f"{role}.mcp.json")
 
@@ -263,6 +263,17 @@ class ClaudeCodeAdapter(CommandAgentAdapter):
             data,
         )
 
+    def executor_episode_files(self, isolation) -> list[str]:
+        # A read-only role's MCP config copy carries that role's own gateway
+        # key (the auditor's, for an auditor), so it is per-episode only.
+        # Writer roles keep theirs; cli_agent does not consult this hook for
+        # them.
+        if role_isolation.is_workspace_writer_role(self.role):
+            return []
+        if not self._executor_mcp_source or not self.computer_mcp_configured:
+            return []
+        return [isolation.executor_path("mcp", f"{self.role}.mcp.json")]
+
     def episode_env(self, label: str) -> dict[str, str]:
         # Stamp run/round/role onto every proxied request as LiteLLM tags so
         # proxy-side observability (Langfuse per-key logging) can group traces
@@ -338,7 +349,17 @@ class ClaudeCodeAdapter(CommandAgentAdapter):
             # {role}) is stamped on top so the read-only PR verifier's
             # verification-step budget is keyed to this structured episode
             # boundary -- one three-pass budget per auditor episode.
-            env = _AuditorEnvWrapper(env, episode_id=self.episode_session_id(label))
+            #
+            # With an executor user active the auditor runs as that non-root
+            # user like every other role (easybutt0n-17), so the wrapper is
+            # given the active isolation: it then builds the auditor's ``gh``
+            # config directory inside the executor's own directory, as that
+            # user, and points ``HOME``/``USER``/``LOGNAME`` at it.
+            env = _AuditorEnvWrapper(
+                env,
+                episode_id=self.episode_session_id(label),
+                isolation=role_isolation.current(),
+            )
         elif self._env_unset_keys:
             env = _EnvUnsetWrapper(env, self._env_unset_keys)
         result = await super().run_episode(
@@ -469,11 +490,31 @@ class _AuditorEnvWrapper:
     currently exactly one concrete ``Environment`` (``LocalEnvironment``)
     and it accepts ``child_env``; a new implementation that does not must
     opt in before it can host an auditor.
+
+    With executor-user isolation active (easybutt0n-17) the auditor runs as
+    the non-root executor user like every other role, so the dispatcher
+    (``CommandAgentAdapter.run_episode``) passes ``run_as`` -- the
+    :class:`~lh_harness.role_isolation.ExecutorIdentity` -- and this wrapper
+    forwards it to the environment together with the scrubbed ``child_env``
+    (which the environment requires alongside it).  The active
+    :class:`~lh_harness.role_isolation.ExecutorIsolation`, given at
+    construction, is what lets the from-scratch env be USABLE by that uid:
+    ``HOME`` becomes the executor's home, and ``GH_CONFIG_DIR`` becomes a
+    fresh EMPTY directory created by the executor user inside its own
+    per-run directory (a ``mkdtemp`` made by the harness would be 0700 and
+    owned by root: unreadable by the auditor).
     """
 
-    def __init__(self, env: Environment, *, episode_id: str = "") -> None:
+    def __init__(
+        self,
+        env: Environment,
+        *,
+        episode_id: str = "",
+        isolation: "role_isolation.ExecutorIsolation | None" = None,
+    ) -> None:
         self._env = env
         self._episode_id = str(episode_id or "")
+        self._isolation = isolation
         self.child_env: dict[str, str] = {}
 
     def __getattr__(self, name: str) -> Any:
@@ -486,17 +527,42 @@ class _AuditorEnvWrapper:
         command: str,
         timeout: int = 30,
         tee_path: str | None = None,
+        no_output_stall_seconds: float | None = None,
+        child_env: dict[str, str] | None = None,
+        run_as: Any = None,
     ) -> Any:
-        self.child_env = build_auditor_subprocess_env(episode_id=self._episode_id)
+        # ``child_env`` is accepted and IGNORED: the caller's generic
+        # (parent-minus-secrets) env is never the auditor's; the from-scratch
+        # one built here is.  ``run_as`` is the ExecutorIdentity the
+        # dispatcher wants the child started as.
+        config_dir: str | None = None
+        if run_as is not None and self._isolation is not None:
+            # #272's approach for harness-created files the executor user
+            # must read: the executor user creates them, in its own directory.
+            config_dir = self._isolation.executor_path("gh-config", uuid.uuid4().hex[:12])
+            await asyncio.to_thread(self._isolation.mkdir_as_executor, config_dir)
+        self.child_env = build_auditor_subprocess_env(
+            episode_id=self._episode_id, config_dir=config_dir
+        )
+        if run_as is not None and self._isolation is not None:
+            # The auditor process is that user now, so the env must say so.
+            self.child_env["HOME"] = self._isolation.identity.home
+            self.child_env["USER"] = self.child_env["LOGNAME"] = self._isolation.identity.name
         exec_fn = getattr(self._env, "exec", None)
         params = inspect.signature(exec_fn).parameters
         if "child_env" in params:
-            return await exec_fn(
-                command,
-                timeout=timeout,
-                tee_path=tee_path,
-                child_env=self.child_env,
-            )
+            exec_kwargs: dict[str, Any] = {"child_env": self.child_env}
+            if no_output_stall_seconds is not None and "no_output_stall_seconds" in params:
+                exec_kwargs["no_output_stall_seconds"] = no_output_stall_seconds
+            if run_as is not None:
+                if "run_as" not in params:
+                    raise AuditorEnvUnsupported(
+                        f"{type(self._env).__name__}.exec does not accept run_as; "
+                        "the auditor must run as the non-root executor user when "
+                        "executor-user isolation is active"
+                    )
+                exec_kwargs["run_as"] = run_as
+            return await exec_fn(command, timeout=timeout, tee_path=tee_path, **exec_kwargs)
 
         # Fail closed.  The previous fallback curated the parent's
         # process-global os.environ in place across the awaited exec, which
