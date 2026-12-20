@@ -255,6 +255,15 @@ def _max_rounds(value: str) -> int:
     return parsed
 
 
+def _attempt(value: str) -> int:
+    # easybutt0n-450: the queue's attempt counter.  Bounded so a corrupt value
+    # can never be stamped as an absurd attempt on every event of the run.
+    parsed = _positive_int(value)
+    if parsed > 10_000:
+        raise argparse.ArgumentTypeError("must be at most 10000")
+    return parsed
+
+
 def _port(value: str) -> int:
     parsed = int(value)
     if not 0 <= parsed <= 65535:
@@ -762,6 +771,13 @@ def main(argv: list[str] | None = None) -> int:
         "--run-id",
         default=None,
         help="Unique id for this run. Defaults to a timestamp + short uuid. All run data goes under <runs-root>/<run-id>/.",
+    )
+    run_parser.add_argument(
+        "--attempt",
+        type=_attempt,
+        default=1,
+        help="Internal: which attempt of the run this worker is (stamped on check_result and verification events). "
+        "Defaults to 1; the queue launcher passes the entry's own attempt.",
     )
     # Reporting slice B: queue provenance stamped onto every LLM request's
     # LiteLLM metadata (run_id/queue_id/trio/role/round) so Langfuse-side
@@ -2248,6 +2264,7 @@ def _run_command(args: argparse.Namespace) -> int:
         harness_dir=harness_dir,
         log_dir=log_dir,
         runs_root=args.runs_root,
+        attempt=getattr(args, "attempt", 1),
         workspace_base_mode=getattr(args, "workspace_base_mode", None),
         prompt_language=args.prompt_language,
         experience=bool(getattr(args, "experience", False)),

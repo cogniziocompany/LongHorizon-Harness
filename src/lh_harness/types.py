@@ -132,6 +132,11 @@ class HarnessConfig:
     harness_dir: str = DEFAULT_HARNESS_DIR
     log_dir: str = DEFAULT_LOG_DIR
     runs_root: str = DEFAULT_STATE_ROOT
+    # easybutt0n-450: which attempt of the run this worker is, stamped on every
+    # ``check_result`` and ``verification`` event.  Direct launches are attempt
+    # 1; the queue launcher passes the entry's own ``attempt`` (``--attempt``)
+    # so a retried entry's events stay distinguishable from the failed try.
+    attempt: int = 1
     # Task 201 + 252: the mode the prelaunch workspace guard chose for this
     # run ("not-a-repo" / "on-default" / "in-place" / "worktree" / "stash" /
     # "continuation"), set by the supervisor from the launcher's resolved base

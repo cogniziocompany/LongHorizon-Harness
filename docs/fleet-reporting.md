@@ -50,6 +50,76 @@ events.  The local JSONL ledgers remain the durable record; the fleet push is
 a fail-open side-car that never alters launcher behaviour when fleet is
 unconfigured.
 
+#### Harness-stamped events: `check_result` and `verification`
+
+Two event types are written by the role harness itself and travel on the
+same per-run, per-attempt stream as every other record in
+`events.jsonl` (`GET /api/runs/{run_id}/events?after=<event_id>` and
+`WS /api/runs/{run_id}/stream?replay=<n>&after=<event_id>`), with unchanged
+ordering, cursor and replay semantics.  No new endpoint was added for them.
+
+A `check_result` is appended once per role episode the harness executes
+(manager, executor, auditor, auditor format repair, final response), right
+after the episode, whatever its outcome.  Its shape is:
+
+| Field | Meaning |
+| --- | --- |
+| `type` | Always `check_result`. |
+| `run_id` | The run the check belongs to. |
+| `attempt` | Attempt number (`HarnessConfig.attempt`, from the launcher's `--attempt`; `1` by default). |
+| `round` | Round index the episode ran in. |
+| `role` | The harness's own label for the episode — the very string it emitted as `role_start` (`manager`, `cli_executor`, `gui_executor`, `cli_auditor`, `gui_auditor`, `auditor_format_repair`, `final_response`).  It is read straight off the record; it is never inferred from the command, a path or the event type. |
+| `command` | The command the adapter reported in the episode metadata, or `null` when the episode ran no shell command. |
+| `exit_code` | The exit code the adapter reported, or `null` when it reported none (never a fabricated `0`). |
+| `started_at`, `ended_at` | Wall-clock Unix timestamps (float seconds) bounding the episode. |
+
+The record carries nothing else: no output, no error text, no environment,
+no diagnostics.
+
+A `verification` is stamped exactly once per attempt, only from the
+terminal path beside `role_harness_done`, after the completion authority
+(`completion_satisfied`) has ruled on the attempt.  A run that died before a
+ruling carries no `verification` at all rather than a guessed one.  Its shape
+is:
+
+| Field | Meaning |
+| --- | --- |
+| `type` | Always `verification`. |
+| `run_id`, `attempt`, `round` | The attempt and round the ruling was made in. |
+| `verification_state` | `VERIFIED` or `NOT_VERIFIED`, mirroring the completion authority's ruling. |
+| `authority` | Always `harness`. |
+| `basis` | The `event_id` of every `check_result` the harness stamped for this run and attempt, in execution order. |
+
+Only the harness can write a `verification` (or a `check_result`): every
+other ledger writer — the dashboard's approval/instruction path, the queue
+launcher, the workspace supervisor and the web API's run-created /
+time-limit writers — refuses both types, in either the `event` name or a
+nested `type`.  No client or relay can stamp a verification.
+
+On disk and on the stream, both records carry the standard ledger envelope
+alongside the fields above: `schema_version` (`1`), `event_id`
+(`<run_id>:<sequence>`), `ts`, and the legacy `event` mirror of `type`.  The
+public envelope lifts `type`, `event_id`, `ts`, `run_id`, `round` and `role`
+to the top level and places the remaining fields under `payload`
+(`attempt`, `command`, `exit_code`, `started_at`, `ended_at` for a
+`check_result`; `attempt`, `verification_state`, `authority`, `basis` for a
+`verification`), for example:
+
+```json
+{"type": "check_result", "event_id": "run-1:000003", "run_id": "run-1", "round": 1, "role": "cli_executor",
+ "payload": {"attempt": 1, "command": "pytest -q", "exit_code": 0, "started_at": 1765939200.5, "ended_at": 1765939200.9}}
+{"type": "verification", "event_id": "run-1:000004", "run_id": "run-1", "round": 2, "role": null,
+ "payload": {"attempt": 1, "verification_state": "VERIFIED", "authority": "harness", "basis": ["run-1:000003"]}}
+```
+
+Because a `basis` entry is a `check_result` `event_id` and `event_id` is the
+stream cursor, a client can page from a `verification` straight to the
+checks it rests on with `after=<check_result event_id>`.
+
+Both appends are best-effort telemetry.  A failed `check_result` or
+`verification` append is logged, not raised, so a ledger write failure
+yields a MISSING event in the ledger, never a failed run.
+
 #### Episode stats
 
 Every role done/failed event (`manager_round_done`, `executor_role_done`,
