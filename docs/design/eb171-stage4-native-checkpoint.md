@@ -203,8 +203,15 @@ slice 2:
   `predecessor_digest`, and `validate_chain` validates every link against the previous
   link's recomputed digest (L997-1003), so the terminal `digest` the receipt seals is
   the end of that chain of recomputations -- it covers the base and every delta that
-  precedes the terminal link, i.e. the content of the whole rebuilt state. A chain whose
-  middle was replaced, reordered or truncated cannot reproduce it.
+  precedes the terminal link, i.e. the content of the whole rebuilt state. The coverage
+  is **transitive, via each delta's `predecessor_digest`**: `validate_delta_manifest`
+  refuses a delta whose `predecessor_digest` does not equal the predecessor's
+  *recomputed* content digest (`manifest.py` L918-919) and returns that recomputed
+  digest (L921-924), which `validate_chain` then threads forward as the next link's
+  `previous_digest` (L997-1003) -- so the terminal digest is not a digest *of* the
+  rebuilt round set directly, but the end of a per-link chain whose every link is bound
+  to its predecessor's content. A chain whose middle was replaced, reordered or
+  truncated cannot reproduce it.
 * **Resume recomputes it over the rebuilt round set and refuses on mismatch.** The C1
   consumer rebuilds `rounds` from the validated chain and the terminal digest is
   recomputed over that rebuilt round set by `validate_chain` itself; the whole-dict
@@ -248,7 +255,7 @@ All in `LongHorizon-Harness::src/lh_harness/manager.py`, behind `config.native_c
 
 | # | Call site | Library call | Produces |
 |---|---|---|---|
-| P1 | `_run_impl`, immediately after L335-355 (the `role_harness_start` event) and before the `if resume:` block at L356, on the `not resume` branch | `CheckpointManifest(checkpoint_id=f"cp-{run_id}", sequence=0, state={"task": task, "rounds": {}}, scope=SCOPE, cursor={"round": 0}).with_digest()` (L210-251); then `TrustedHandoff(scope=SCOPE, required_state_schemas=SCHEMAS, expected_base=triple(base), expected_terminal={"delta_id": base.checkpoint_id, "sequence": 0, "digest": base.digest})` and `validate_chain(base, [], handoff=handoff)` (L943) as the self-check | `role_dir/native_checkpoint/base.json` and the sealed `role_dir/native_checkpoint/handoff.json`. This is the zero-delta chain `tests/test_checkpoint_manifest.py` L167-178 proves valid. |
+| P1 | `_run_impl`, immediately after L335-355 (the `role_harness_start` event) and before the `if resume:` block at L356, on the `not resume` branch | `CheckpointManifest(checkpoint_id=f"cp-{run_id}", sequence=0, state={"task": task, "rounds": {}}, scope=SCOPE, cursor={"round": 0}).with_digest()` (L210-251); then `TrustedHandoff(scope=SCOPE, required_state_schemas=NATIVE_STATE_SCHEMAS, expected_base=triple(base), expected_terminal={"delta_id": base.checkpoint_id, "sequence": 0, "digest": base.digest})` and `validate_chain(base, [], handoff=handoff)` (L943) as the self-check | `role_dir/native_checkpoint/base.json` and the sealed `role_dir/native_checkpoint/handoff.json`. This is the zero-delta chain `tests/test_checkpoint_manifest.py` L167-178 proves valid. |
 | P2 | `_record_round` (L2937), after the ledger append at L2948 and the completed checkpoint write at L2955, before the event at L2956 | `DeltaManifest(delta_id=f"d-{record.round_index}", sequence=record.round_index, base_checkpoint_id=<previous link id>, predecessor_digest=<previous link digest>, changes={"round_<n>": asdict(record)}, scope=SCOPE).with_digest()` (L255-312); append to the delta log; re-seal the handoff with `expected_terminal={"delta_id": f"d-{n}", "sequence": n, "digest": delta.digest}`; `validate_chain(base, deltas, handoff=handoff)` (L943) as the self-check | `role_dir/native_checkpoint/deltas.jsonl` gains one line; `handoff.json` is rewritten atomically. One delta per completed round, so the chain's sequence equals the ledger's `round_index`. |
 | P3 | `_checkpoint_phase` (L434-473) -- *not* a manifest call site in slice 1 | none | The mid-round checkpoint stays the fingerprinted envelope. See section 3 "does NOT cover". |
 
@@ -260,9 +267,9 @@ already writes the completed checkpoint at the same boundary.
 
 | # | Call site | Library call | Fail-closed behaviour |
 |---|---|---|---|
-| C1 (worker) | `_run_impl`, inside `if resume:` (L294), **before** L299 `rounds.extend(_recorded_rounds(role_dir))` | Load `base.json`, `deltas.jsonl`, `handoff.json`; `TrustedHandoff.from_document(handoff_doc)` (L340); `summary = validate_chain(base, deltas, handoff=handoff)` (L943); then rebuild `rounds` from the *validated* chain (start from the base state's empty `rounds` object and append each delta's `changes["round_<n>"]` via `_managed_round_from_dict` L2653) instead of from the bare ledger; assert `len(rounds) == summary.terminal_sequence` | On `IncompleteContext` (or a missing/torn file): the same path as the existing mid-round refusal -- `logger.exception("native checkpoint chain refused: %s")` and `return _write_terminal_failure(..., status="failed", reason=f"native checkpoint restore failed: {exc}", exc=exc, abort_reason="native_checkpoint_restore_failed")` (L318-327 form). The loop never starts; no round is replayed or resumed from an untrusted ledger. |
-| C2 (supervisor) | `supervisor/service.py::_resume_once` L3420-3421, immediately after `self._validate_latest_round_checkpoint(run_id, run_dir)` and before `return self._continue_run_in_place(...)` (L3422) | `validate_chain(base, deltas, handoff=handoff)` over `safe_run_role(self.runs_root, run_dir, ...)` (the path-safe accessor already used at L3601) | Raise `ValueError("native checkpoint chain does not validate: ...")` so `_resume_once` fails before the worker is relaunched. The supervisor has already refused to continue; the operator sees the refusal in the API error. |
-| C3 (worker, final self-check) | `_run_impl` at the terminal-success return (the path that writes `report.json` after the loop exits with `reached_max` or completion) | `validate_chain(base, deltas, handoff=handoff)` once more; store `summary.terminal_digest` in the report's `native_checkpoint` block | A mismatch here is a failed run, not a success with a footnote: it means a delta was lost between `_record_round` and the end. |
+| C1 (worker) | `_run_impl`, inside `if resume:` (L294), **before** L299 `rounds.extend(_recorded_rounds(role_dir))` | Load `base.json`, `deltas.jsonl`, `handoff.json`; **first** the consumer-side schema-pin check (see section 2.4): recompute `document_digest(NATIVE_STATE_SCHEMAS)` (L191) and compare it to `document_digest(handoff_doc["required_state_schemas"])` -- the digest of the set **inlined in the handoff** -- refusing on mismatch **before** any library call; then `TrustedHandoff.from_document(handoff_doc)` (L340); `summary = validate_chain(base, deltas, handoff=handoff)` (L943); then rebuild `rounds` from the *validated* chain (start from the base state's empty `rounds` object and append each delta's `changes["round_<n>"]` via `_managed_round_from_dict` L2653) instead of from the bare ledger; assert `len(rounds) == summary.terminal_sequence` | On `IncompleteContext` (or a missing/torn file, or a schema-pin mismatch): the same path as the existing mid-round refusal -- `logger.exception("native checkpoint chain refused: %s")` and `return _write_terminal_failure(..., status="failed", reason=f"native checkpoint restore failed: {exc}", exc=exc, abort_reason="native_checkpoint_restore_failed")` (L318-327 form). The loop never starts; no round is replayed or resumed from an untrusted ledger. |
+| C2 (supervisor) | `supervisor/service.py::_resume_once` L3420-3421, immediately after `self._validate_latest_round_checkpoint(run_id, run_dir)` and before `return self._continue_run_in_place(...)` (L3422) | `validate_chain(base, deltas, handoff=handoff)` over `safe_run_role(self.runs_root, run_dir, ...)` (the path-safe accessor already used at L3601). The same C1 schema-pin check (section 2.4) runs on the handoff this call site loads, **in slice 3**, not in slice 2. | Raise `ValueError("native checkpoint chain does not validate: ...")` so `_resume_once` fails before the worker is relaunched. The supervisor has already refused to continue; the operator sees the refusal in the API error. |
+| C3 (worker, final self-check) | `_run_impl` at the terminal-success return (the path that writes `report.json` after the loop exits with `reached_max` or completion) | `validate_chain(base, deltas, handoff=handoff)` once more; store `summary.terminal_digest` in the report's `native_checkpoint` block. The same C1 schema-pin check (section 2.4) runs ahead of it, **in slice 6**, not in slice 2. | A mismatch here is a failed run, not a success with a footnote: it means a delta was lost between `_record_round` and the end. |
 
 Ordering rule: **C1 runs before any ledger read is used.** Today `_recorded_rounds` (L299) is
 the first thing a resume trusts; under the flag the chain validation moves ahead of it and
@@ -271,7 +278,7 @@ not the source of truth.
 
 ### 2.4 Scope and schemas (what the handoff binds)
 
-* `scope = {"tenant_id": "lh-harness", "task_id": <sha256 of the task text>, "policy_revision": <NATIVE_STATE_SCHEMAS_ID + ":" + document_digest(NATIVE_STATE_SCHEMAS)>}`. `_require_scope_binding` (L367-375) then refuses a chain whose base or any delta was written for a different task -- a cross-run splice fails at the base. `policy_revision` carries the pinned schema set's id and canonical digest, not the bare `SCHEMA_ID` -- see the eb-41 paragraph below.
+* `scope = {"tenant_id": "lh-harness", "task_id": <sha256 of the task text>, "policy_revision": <NATIVE_STATE_SCHEMAS_ID + ":" + document_digest(NATIVE_STATE_SCHEMAS)>}`. `_require_scope_binding` (L367-375) then refuses a chain whose base or any delta was written for a different task -- a cross-run splice fails at the base, because the base's and the deltas' own `task_id`/`tenant_id`/`policy_revision` values are compared against the handoff's. `policy_revision` carries the pinned schema set's id and canonical digest, not the bare `SCHEMA_ID`; the library treats it as an **opaque string** and compares it only for document-vs-handoff agreement -- see the eb-41 paragraph below, which is where the schema set is actually pinned.
 * `required_state_schemas` = the pinned constant `NATIVE_STATE_SCHEMAS` = `{"task": {"type": "string", "min_length": 1}, "rounds": {"type": "object"}}`. The `task` schema makes the base's task text mandatory; a base that lost it is refused (`require_mandatory` L481-495).
 
 **eb-41 -- the schema set is pinned and hashed, never self-declared by the producer.**
@@ -287,32 +294,93 @@ design's starting point the producer self-declared `required_state_schemas` in t
   `NATIVE_STATE_SCHEMAS_ID = "native-state-schemas/v1"`; any change to the set (adding or
   removing a mandatory path, retyping one) is a version bump to `/v2`, never an in-place
   edit. The producer has no code path that constructs a different schema set.
-* **`handoff.json` references the schema by id, not inline.** The sealed handoff's
-  `required_state_schemas` value is exactly the pinned constant, and
-  `scope["policy_revision"]` (one of the three pinned scope keys,
-  `PINNED_SCOPE_KEYS` at `manifest.py` L127, compared by `_require_scope_binding` at
-  L367-375) is set to `"<NATIVE_STATE_SCHEMAS_ID>:<canonical digest of the set>"` at
-  P1/P2 and validated by `validate_chain` on every consume. So the handoff carries the
-  set by its content-addressed id; the producer does not inline a free-form dict it
-  invented at seal time, and a base or delta written under a different schema set is
-  refused as a scope mismatch (`document scope mismatch: policy_revision`), not accepted.
-* **The schema set's own digest is compared.** The canonical digest is
-  `document_digest` (L191) over the pinned set under `canonical-json/v1`
-  (`CANONICAL_JSON_VERSION`, L50). Binding it into `scope.policy_revision` (the option
-  chosen here over a new `schemas_digest` field) means `validate_chain` already compares
-  it on every call: `_require_scope_binding` (L367-375) is called for the base
-  (`validate_checkpoint_manifest` L591) and for every delta (`validate_delta_manifest`
-  L880), so a narrowed schema set fails the chain at the first link that disagrees, and
-  the strict-xfail interaction in section 4 is preserved (no new `TrustedHandoff` field is
-  added, so the marker at `tests/test_checkpoint_manifest.py` L181-184 cannot flip).
+* **The schema set is inlined in `handoff.json`.** The sealed handoff's
+  `required_state_schemas` value IS the pinned constant `NATIVE_STATE_SCHEMAS`, written
+  out literally at P1/P2. It must be inlined, because `require_mandatory` (L481-495)
+  iterates the handoff's own `required_state_schemas` -- there is no by-id lookup and no
+  registry in the library. Separately, `scope["policy_revision"]` (one of the three
+  pinned scope keys, `PINNED_SCOPE_KEYS` at `manifest.py` L127) is set to
+  `"<NATIVE_STATE_SCHEMAS_ID>:<canonical digest of the set>"`, so the scope carries the
+  set's versioned id plus its content-addressed digest. The producer has no code path
+  that constructs a different schema set; the **inlined set** is the object the consumer
+  compares against the pinned constant -- see the next bullet, which is where the
+  comparison lives.
+* **The schema set is pinned CONSUMER-SIDE, not by the library.** The canonical digest is
+  `document_digest` (L191) over a schema set under `canonical-json/v1`
+  (`CANONICAL_JSON_VERSION`, L50). **The library does not compare any schema-set
+  digest.** `_require_scope_binding` (L367-375) compares a *document's* scope values
+  against the *handoff's* scope values, key by key over
+  `("tenant_id", "task_id", "policy_revision")`; it never parses the digest inside
+  `policy_revision`, never compares it against a pinned schema-set constant, and never
+  compares `handoff.required_state_schemas` against the pinned set either. It is
+  called for the base (`validate_checkpoint_manifest` L591) and for every delta
+  (`validate_delta_manifest` L880), so it only proves that base and deltas were written
+  under the *same* `policy_revision` string as the handoff -- an internal-consistency
+  check, not a pinning check. Concretely: `TrustedHandoff.from_document` (L340-353)
+  reads the five fields and does no digest or schema-set validation, and
+  `validate_chain` (L943-1041) accepts a `handoff.json` whose
+  `required_state_schemas` has been narrowed -- with the *pinned* digest in
+  `policy_revision` (which does not match the narrowed set) **and** with the
+  *narrowed* digest re-sealed into `policy_revision` (self-consistent).
+  `policy_revision` is an opaque string to the library: an empty one is accepted. In
+  the narrowed case the base's `task` state is then covered by no mandatory schema at
+  all, because `require_mandatory` (L481-495) iterates only over the handoff's own
+  narrowable set. The library's own refusal message for a scope difference --
+  `document scope mismatch: policy_revision` (L375) -- is emitted **only** when the
+  *document's* `policy_revision` differs from the *handoff's*; it is a
+  document-vs-handoff binding check, and it is **not** the mechanism that would catch a
+  narrowed schema set (a narrowed handoff narrows the set and the scope together, so
+  the two still agree with each other).
+  **The check therefore lives in the slice 2 consumer, at C1** (section 2.3): the C1
+  consumer path in `_run_impl` (the `if resume:` block at L294, before the ledger read
+  at L299) MUST recompute `document_digest(NATIVE_STATE_SCHEMAS)` and compare it to
+  `document_digest(handoff_doc["required_state_schemas"])` -- the digest of the set
+  **as it is inlined in the handoff being validated** -- and MUST refuse on mismatch
+  with the same fail-closed path C1 already has
+  (`abort_reason="native_checkpoint_restore_failed"`, zero prompts issued). This is the
+  option chosen here over a new `schemas_digest` field in `TrustedHandoff`; it needs
+  **no library change**, so the strict-xfail interaction in section 4 is preserved (no
+  `TrustedHandoff` field is added, so the marker at
+  `tests/test_checkpoint_manifest.py` L181-184 cannot flip). **In slice 2 the check
+  lives at C1 only.** The C2 and C3 rows in section 2.3 show `validate_chain` and
+  nothing else, and section 3's "Does NOT cover" list excludes both ("Supervisor-side
+  validation (C2)", "The terminal self-check C3"), so slice 2's schema-pin refusal is a
+  worker-side resume refusal. C2 and C3 pick the same helper up in their own named
+  slices -- slice 3 (C2, supervisor gate) and slice 6 (C3, terminal self-check) in
+  section 5 -- so the comparison is not worker-only in the finished design, but it is
+  C1-only in this slice, and slice 2's acceptance test (`4 passed` in section 3) covers
+  the C1 path only.
+  **The comparison target is the inlined set, not the digest in `policy_revision`, and
+  that choice is load-bearing.** The digest inside `scope["policy_revision"]` is
+  producer-supplied text: an attacker who narrows the set simply re-seals it with the
+  narrowed set's digest, so comparing the pinned constant's digest against that string
+  is satisfied by the very act of narrowing (it compares the constant against a value
+  the producer controls, and the producer can make it agree). Comparing the digest of
+  the **inlined** set against the pinned constant's digest instead asks the question
+  that actually matters -- "is the set this handoff carries the pinned set?" -- and
+  answers it against the set itself, which the producer also controls but cannot change
+  without changing the comparison's result. A narrowed set has a different digest from
+  the pinned set whatever `policy_revision` says, so this comparison refuses both the
+  pinned-digest variant and the re-sealed variant; the `policy_revision` digest is
+  carried for audit (it names the version the producer believed it was writing) and is
+  *not* load-bearing for the refusal.
 * **Forward test (slice 2, not implemented in this design-only PR):**
-  `test_handoff_refuses_a_narrowed_schema_set` in `tests/test_native_checkpoint.py` -- a
-  `handoff.json` whose `required_state_schemas` omits `task` (a narrowed set, and a
-  `policy_revision` digest that no longer matches the pinned set) must raise
-  `IncompleteContext` at `TrustedHandoff.from_document` (L340-353) or at
-  `validate_chain` (L943-1041); the resume refuses and the run fails closed exactly as
-  test 2 in section 3 does (`abort_reason="native_checkpoint_restore_failed"`, zero
-  prompts issued).
+  `test_handoff_refuses_a_narrowed_schema_set` in `tests/test_native_checkpoint.py` --
+  the scenario is a `handoff.json` whose `required_state_schemas` omits `task` (a
+  narrowed set), i.e. `{"rounds": {"type": "object"}}`. The test asserts that the
+  **consumer's** comparison refuses it: it calls the C1 schema-pin helper -- the one
+  that recomputes `document_digest(NATIVE_STATE_SCHEMAS)` and compares it to
+  `document_digest(handoff_doc["required_state_schemas"])` -- and asserts the refusal
+  is raised *before* `validate_chain` is called. The helper is what refuses: **not**
+  `TrustedHandoff.from_document` (L340-353) and **not** `validate_chain` (L943-1041),
+  neither of which refuses a narrowed set. The test runs the scenario twice, once per
+  `policy_revision` variant, because both must be refused by the same comparison: (i)
+  `scope["policy_revision"]` carries the **pinned** set's digest (so the scope and the
+  inlined set disagree) and (ii) it carries the **narrowed** set's digest (so the scope
+  and the inlined set agree with each other but not with the pinned constant). Variant
+  (ii) is the eb-41 harm itself. The run refuses and fails closed exactly as test 2 in
+  section 3 does (`abort_reason="native_checkpoint_restore_failed"`, zero prompts
+  issued).
 
 **`rounds` is an object, and the recipe conforms to the library.** The library's schema
 predicate for `"type": "object"` is `isinstance(value, dict)`, strictly (`_validate_value`
@@ -371,7 +439,7 @@ though the library does not produce it.
 **Test.** New file `tests/test_native_checkpoint.py`. It follows the existing pattern in
 `tests/test_checkpoint_restore_recovery.py`: `_config(tmp_path)` -> `HarnessConfig(...)` (L109-117)
 with `native_checkpoint=True`, `_ScriptedAgent` (L83), `_run_manager` (L241-256) calling
-`lh_harness.manager.run(..., resume=...)`. Three tests:
+`lh_harness.manager.run(..., resume=...)`. Four tests:
 
 1. `test_native_checkpoint_writes_base_and_one_delta_per_round` -- run two clean rounds
    (`replies=[_PLAN, _EXECUTED, _CLEAN_AUDIT, _PLAN, _EXECUTED, _CLEAN_AUDIT]`), then
@@ -395,6 +463,17 @@ with `native_checkpoint=True`, `_ScriptedAgent` (L83), `_run_manager` (L241-256)
 3. `test_native_checkpoint_off_writes_nothing` -- default config; after two rounds
    `role_dir / "native_checkpoint"` does not exist and the ledger/checkpoints are
    byte-identical in shape to today's.
+4. `test_handoff_refuses_a_narrowed_schema_set` -- the eb-41 forward test (section 2.4):
+   a `handoff.json` whose `required_state_schemas` omits `task` (a narrowed set). The
+   library does **not** refuse this (neither `TrustedHandoff.from_document` L340-353 nor
+   `validate_chain` L943-1041), so the test pins the **consumer's** C1 schema-pin check:
+   it calls that helper -- which compares `document_digest(NATIVE_STATE_SCHEMAS)` to
+   `document_digest(handoff_doc["required_state_schemas"])`, the digest of the set
+   inlined in the handoff -- and asserts the refusal is raised **before**
+   `validate_chain` is called. Both `policy_revision` variants are exercised (pinned
+   digest and re-sealed narrowed digest); both are refused by the same comparison. The
+   run then fails closed with `abort_reason == "native_checkpoint_restore_failed"` and
+   zero prompts.
 
 **Command.**
 
@@ -403,7 +482,7 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python -m pytest -p no:cacheprovider -q
 ```
 
 (the `Makefile` L8-9 and `.github/workflows/pr-gate.yml` L60 invocation, scoped to the
-file). **Expected result:** `3 passed`, and the same command over
+file). **Expected result:** `4 passed`, and the same command over
 `tests/test_checkpoint_manifest.py tests/test_checkpoint_manifest_pin.py` still reports the
 existing strict xfail as `xfailed` (1 xfailed, 0 failed), never `xpassed`.
 
@@ -515,10 +594,11 @@ under `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python -m pytest -p no:cacheprov
 
 | Slice | Scope | Acceptance test (file; name; expected) |
 |---|---|---|
-| **2. Native write + resume validate (flag off)** | Section 3. Base at run start (P1), one delta per completed round (P2), chain validated before ledger use on resume (C1), `native_checkpoint` default `False`. | `tests/test_native_checkpoint.py`; the three tests in section 3; `3 passed`; `tests/test_checkpoint_manifest.py` unchanged (`1 xfailed`). |
-| **3. Supervisor gate** | C2: `_resume_once` validates the chain after `_validate_latest_round_checkpoint` (L3421) and raises `ValueError` before relaunching the worker. | `tests/webapi/test_resume_routes.py` (extend); `test_resume_continue_refuses_a_tampered_native_chain`; a run dir with a modified `deltas.jsonl` makes `POST /runs/<id>/resume` with `mode=continue` return the existing 4xx for a refused resume, and no worker process is spawned (`subprocess.Popen` not called, asserted with the existing monkeypatch pattern at `tests/webapi/test_resume_routes.py` L36). |
+| **2. Native write + resume validate (flag off)** | Section 3. Base at run start (P1), one delta per completed round (P2), chain validated before ledger use on resume (C1), the consumer-side schema-pin check (section 2.4) before `validate_chain` -- comparing `document_digest(NATIVE_STATE_SCHEMAS)` against `document_digest(handoff_doc["required_state_schemas"])`, the digest of the set inlined in the handoff -- `native_checkpoint` default `False`. | `tests/test_native_checkpoint.py`; the four tests in section 3; `4 passed`; `tests/test_checkpoint_manifest.py` unchanged (`1 xfailed`). |
+| **3. Supervisor gate** | C2: `_resume_once` validates the chain after `_validate_latest_round_checkpoint` (L3421) and raises `ValueError` before relaunching the worker. It also runs the C1 schema-pin check (section 2.4) on the handoff it loads -- the same comparison, the same helper -- so the supervisor refuses a narrowed `required_state_schemas` before it relaunches a worker. | `tests/webapi/test_resume_routes.py` (extend); `test_resume_continue_refuses_a_tampered_native_chain`; a run dir with a modified `deltas.jsonl` makes `POST /runs/<id>/resume` with `mode=continue` return the existing 4xx for a refused resume, and no worker process is spawned (`subprocess.Popen` not called, asserted with the existing monkeypatch pattern at `tests/webapi/test_resume_routes.py` L36). |
 | **4. Incremental per-round check** | Replace the full `validate_chain` self-check at P2 with `validate_delta_manifest` against the sealed terminal; keep the full chain check at C1 and C3. Bounds per-round cost to one link. | `tests/test_native_checkpoint.py` (extend); `test_record_round_hashes_only_the_new_link`; monkeypatch `lh_harness.checkpoint.manifest.document_digest` with a counter; after 5 rounds the per-`_record_round` count is <= 3 (new delta + handoff re-seal + base lookup), and the C1 resume count is exactly `2 + deltas`. |
 | **5. P5 closes: retention bound in the native handoff** | `TrustedHandoff` grows `config_in_force`; `manifest.py` gains a rule that reads it (`require_mandatory` region, L481) so a deviating retention is refused; producer writes it at P1/P2; the strict xfail at `tests/test_checkpoint_manifest.py` L181 is removed in the same PR. | `tests/test_checkpoint_manifest.py`; `test_positive_retention_until_acceptance_keeps_chain_validatable` passes unmarked (the marker is deleted); `tests/test_native_checkpoint.py` (extend); `test_native_handoff_carries_retention_and_refuses_forever`; a native `handoff.json` with `retention: "until-acceptance"` validates and one with `"forever"` raises `IncompleteContext(match="config")`. |
-| **6. Terminal self-check + report evidence** | C3: `validate_chain` at the terminal-success return; `report.json` gains `native_checkpoint: {terminal_id, terminal_sequence, terminal_digest, delta_ids}` from `ChainSummary` (L928). | `tests/test_native_checkpoint.py` (extend); `test_report_carries_the_validated_terminal`; after 3 rounds, `report["native_checkpoint"]["terminal_id"] == "d-3"` and equals the `deltas.jsonl` last line's `delta_id`; a run whose last delta line is truncated between record and exit ends `failed`. |
+| **6. Terminal self-check + report evidence** | C3: `validate_chain` at the terminal-success return, preceded by the C1 schema-pin check (section 2.4) on the same helper, so a narrowed `required_state_schemas` is refused before the terminal self-check runs; `report.json` gains `native_checkpoint: {terminal_id, terminal_sequence, terminal_digest, delta_ids}` from `ChainSummary` (L928). | `tests/test_native_checkpoint.py` (extend); `test_report_carries_the_validated_terminal`; after 3 rounds, `report["native_checkpoint"]["terminal_id"] == "d-3"` and equals the `deltas.jsonl` last line's `delta_id`; a run whose last delta line is truncated between record and exit ends `failed`. |
 | **7. Mid-round phases as deltas (optional, after 2-6 land)** | Decide whether `_checkpoint_phase` (L434) emits a delta per phase or keeps the envelope. If deltas: `sequence` becomes `(round_index, phase)` ordered; resume validates before `_resumable_mid_round` (L2883). | `tests/test_native_checkpoint.py` (extend); `test_mid_round_phase_delta_validates_and_resumes_once`; the existing `_Killed` scenario from `tests/test_checkpoint_restore_recovery.py` L259-309 produces a chain with one phase delta, the resumed run validates it, and the executor call count stays 1 (effect not re-issued). |
 | **8. Flip the default** | After slices 2-7 have run in production behind the flag for at least one full qualification run: `native_checkpoint: bool = True`. | `tests/test_native_checkpoint.py` (extend); `test_native_checkpoint_is_on_by_default`; `HarnessConfig().native_checkpoint is True`, and the off-path test from slice 2 is rewritten to set the flag `False` explicitly. |
+| **9. Real trust root (signer outside the role dir)** | The slice-2 trust root is "same process, same role dir, no cryptographic signer" (section 2.1 "Trust root"). This slice replaces it with a real one: a key held outside the run's directory, a signature over `handoff.json`, verified **before** chain validation, so a rewritten `handoff.json` is distinguishable from the original. The trust-root statement in section 2.1 is tightened in the same PR. | `tests/test_native_checkpoint.py` (extend); `test_handoff_signature_is_verified_before_chain_validation`; a `handoff.json` whose signature does not verify is refused **before** `validate_chain` is called (asserted with a call-ordering check), and a `handoff.json` re-signed with a key the run does not hold is likewise refused. |
