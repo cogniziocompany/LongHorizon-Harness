@@ -2592,8 +2592,19 @@ class Launcher:
             return None
         if _trio_role_overrides(source) or _trio_role_overrides(dest):
             return None
-        if any(source.get(key) != dest.get(key) for key in
-               ("agent", "mcp_profile", "auditor_mcp_profile")):
+        # The auditor profile is compared as the launcher RESOLVES it
+        # (``auditor_mcp_profile or mcp_profile``, same rule as the role
+        # spec build).  On this build nothing can set auditor_mcp_profile
+        # (no queue_trio column, the trio config schema rejects the key),
+        # so comparing the raw field compared None with None and checked
+        # nothing.  Comparing the effective value keeps the guard true if
+        # the field ever becomes settable.
+        def _auditor(trio: dict) -> object:
+            return trio.get("auditor_mcp_profile") or trio.get("mcp_profile")
+
+        if any(source.get(key) != dest.get(key) for key in ("agent", "mcp_profile")):
+            return None
+        if _auditor(source) != _auditor(dest):
             return None
         if not dest.get("model") or dest["model"] == source.get("model"):
             return None
