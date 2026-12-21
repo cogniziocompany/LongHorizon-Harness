@@ -320,6 +320,60 @@ The dry run validates refs + wheel build + `ct111-prod` env, never touches
 the node. The real run drains the queue, waits for the zero-active window,
 pushes the wheel, restarts and verifies, exactly as ct110's deploy.
 
+## Host preflight (T2.1)
+
+`scripts/deploy/node/host-preflight.py` is a read-only check that runs BEFORE
+any node provision or deploy is trusted to a host. It contacts nothing: no
+ssh, no pct, no docker, no Proxmox API — it reads only the registry and a
+config template and cross-checks them.
+
+What it checks, per node in `scripts/deploy/nodes.json`:
+
+- **Placement** — the supported host / VM-CT choice resolves and stays on its
+  own box: `pveHost` and `ctId` are not shared with another node, the `ctId`
+  matches the digits of its node id, and the node is not on a forbidden
+  host/CT (the seq host / `ptait09` lane).
+- **Pinned revisions** — the harness, config and image revisions a deployed
+  node is supposed to be pinned to are actually present: `pinned.harness_sha`
+  (a full commit, not a branch name — a branch is a moving pointer and is not
+  an acceptable pin), `pinned.config_rev`, `pinned.image_template` (the VM-CT
+  image choice) and `wheelArtifact`. A missing pin is reported against the
+  node as an error, never silently ignored.
+- **Isolation of NAMES and workspaces** — the registry holds NAMES only, never
+  values. No node may point at another node's secret NAME (e.g. ct111's
+  `apiToken` must never be `CT110_API_TOKEN`) or at another node's workspace
+  root. `nodes.json` carries no `workspace` field, so the workspace root is
+  derived from the conventions above and `scripts/deploy/node/README.md` —
+  an explicit `pinned.workspace_root` if present, else the template's
+  `[run] workspace_root`, else the fleet default (ct110 `/home/harness/work`,
+  ct111 `/home/harness/work-cfo`).
+
+The bwrap / namespace / desktop capability probes are optional and
+SKIPPED-WHEN-ABSENT: they report `skipped: <reason>` and never change the
+exit code, so ordinary CI is not red on a machine without bubblewrap or a
+display. The preflight never prints a credential VALUE — NAMES, host names
+and paths only.
+
+How to run it:
+
+```bash
+python3 scripts/deploy/node/host-preflight.py \
+  --registry scripts/deploy/nodes.json \
+  --config scripts/deploy/node/templates/config.ct111.toml
+python3 scripts/deploy/node/host-preflight.py --json   # machine-readable only
+```
+
+What a refusal means: exit 1 with a `REFUSAL:` line means one node's registry
+entry names another node's secret NAME or workspace root — for example ct111
+pointing at `CT110_API_TOKEN`. That is a cross-node credential/workspace
+collision: the node's isolation guarantee is broken on paper before any
+deploy runs, so the run refuses and names both nodes and the colliding NAME.
+Do not provision or deploy until the registry entry points at its own NAME
+(the fix for ct111 is its own `CT111_*` secret and `/home/harness/work-cfo`
+workspace, never ct110's). Exit 2 means non-refusing errors (a missing pinned
+revision, an unparseable file) with isolation intact; exit 0 means every
+checked node passes.
+
 ## Acceptance test
 
 Run a single CFO smoke task end-to-end and verify it lands a PR. Success looks
