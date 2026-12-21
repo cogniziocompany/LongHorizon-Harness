@@ -492,3 +492,16 @@ def test_route_guard_compares_effective_auditor_profile(env):
     same = config["trios"]["kimi"].get("mcp_profile")
     if same:
         assert route(with_trio("qwen", auditor_mcp_profile=same)) == "qwen"
+
+
+def test_route_guard_effective_auditor_default_equals_explicit(env):
+    root, store, supervisor, clock, make = env
+    entry = _enqueue(store)
+    config = _config(quota_fallbacks={"kimi": "qwen"})
+    kimi = dict(config["trios"]["kimi"], mcp_profile="p")
+    qwen = dict(kimi, model="local", auditor_mcp_profile="p")
+    same = dict(config, trios=dict(config["trios"], kimi=kimi, qwen=qwen))
+    # kimi's auditor defaults to mcp_profile "p"; qwen names "p" explicitly: same effective profile.
+    assert make(same)._quota_route(entry, "provider_quota") == "qwen"
+    other = dict(same, trios=dict(same["trios"], qwen=dict(qwen, auditor_mcp_profile="q")))
+    assert make(other)._quota_route(entry, "provider_quota") is None
