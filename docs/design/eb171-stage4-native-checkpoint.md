@@ -151,6 +151,33 @@ trust anchor, and its location -- the run's own role dir, written by the harness
 itself, next to the ledger it already trusts -- is what makes it "native". A resume reads the
 handoff first, validates the whole chain against it, and only then rebuilds loop state.
 
+#### Trust root
+
+The review finding B3 (blocking for a doc whose leaf is "define trusted checkpoint"): the
+doc named no signer and no trust root, so what the trust model *is* must be stated
+explicitly. For slice 2 it is exactly this, and no more:
+
+* **Same process, same role dir, no cryptographic signer.** The chain and its sealed
+  handoff are written by the harness process itself, into the run's own
+  `role_dir/native_checkpoint/`, next to the ledger it already trusts. There is no key,
+  no signature, and no root of trust outside the run's directory.
+* **Tamper-evident, not tamper-proof.** The chain is tamper-*evident* against edits that
+  leave `handoff.json` intact: the per-link self-digest checks, the
+  `predecessor_digest` chaining (L997-1003) and the terminal receipt comparison
+  (L1019-1033) make any in-place edit of `base.json` or `deltas.jsonl` visible as an
+  `IncompleteContext` refusal on the next resume. It is **not** tamper-proof against an
+  attacker who can rewrite `handoff.json`: an attacker with write access to the role dir
+  can re-seal a receipt over a rebuilt chain, and nothing in slice 2 distinguishes a
+  `handoff.json` written by a different process (or rewritten by the same process after
+  tampering) from the original. The design claims evidence of tampering under that
+  boundary, not proof of integrity beyond it.
+* **If T4.1 requires more, it is a future slice.** A real signer (a key held outside the
+  role dir, a signature over `handoff.json` verified before chain validation) is out of
+  scope for slice 2; if T4.1's "trusted" requires one, it lands as a named later slice
+  with its own acceptance test (for example slice 9,
+  `test_handoff_signature_is_verified_before_chain_validation`), and the trust-root
+  statement above would be tightened in the same PR.
+
 **Key asymmetry the library requires.** Both triples are `{id, sequence, digest}` shaped,
 but the id key differs by link type: the *base* is identified under `checkpoint_id`
 (`CheckpointManifest.as_document` L229; `expected_base` therefore carries `checkpoint_id`),
@@ -162,6 +189,40 @@ key, is refused as `terminal content does not match trusted receipt` (L1032-1033
 zero-delta `expected_terminal` is `{"delta_id": base.checkpoint_id, "sequence": 0, "digest": base.digest}`
 -- a `delta_id` key holding the base's `checkpoint_id` value -- and every later reseal uses
 `delta_id` as well.
+
+**eb-40 -- the terminal receipt binds a content digest of the whole rebuilt state.**
+The review finding `easybutt0n-40` (blocking): the terminal receipt must bind the
+*content* of the full rebuilt round set, not merely the identity (id/sequence) of the last
+link -- otherwise the mandatory `rounds` schema (which is deliberately an empty object
+for the life of the chain, see the sibling-key paragraph below) would be satisfied
+vacuously while the real state lives in keys the receipt never covers. The closure, for
+slice 2:
+
+* **The digest is derived from the full chain.** `expected_terminal.digest` MUST be the
+  digest of the last link *as recomputed over the full chain*: each delta carries its
+  `predecessor_digest`, and `validate_chain` validates every link against the previous
+  link's recomputed digest (L997-1003), so the terminal `digest` the receipt seals is
+  the end of that chain of recomputations -- it covers the base and every delta that
+  precedes the terminal link, i.e. the content of the whole rebuilt state. A chain whose
+  middle was replaced, reordered or truncated cannot reproduce it.
+* **Resume recomputes it over the rebuilt round set and refuses on mismatch.** The C1
+  consumer rebuilds `rounds` from the validated chain and the terminal digest is
+  recomputed over that rebuilt round set by `validate_chain` itself; the whole-dict
+  comparison against `handoff.expected_terminal` (L1019-1033) is what refuses a
+  mismatch (`terminal content does not match trusted receipt`). A resume MUST NOT
+  accept a rebuilt round set whose recomputed terminal digest differs from the sealed
+  receipt -- the run fails closed (`native_checkpoint_restore_failed`), exactly as it
+  does for a tampered link.
+* **Forward test (slice 2, not implemented in this design-only PR):**
+  `test_terminal_digest_binds_rebuilt_rounds` in `tests/test_native_checkpoint.py`,
+  extending test 2 below (the in-place-replacement test at the section 3 list): the
+  same run, then a delta line is replaced in place with one carrying the same
+  `delta_id` and `sequence` but a different `changes` value. The recomputed terminal
+  digest over the rebuilt round set then differs from the sealed receipt, and the test
+  asserts BOTH refusals: the refusal reason contains `delta self-digest mismatch`
+  (L921-923) *and* the recomputed terminal digest is asserted different from the sealed
+  `expected_terminal.digest`, so the receipt's content binding -- not just the link
+  self-digest -- is what the test pins. The resume is refused and no prompt is issued.
 
 Two library facts shape the mapping:
 
@@ -210,8 +271,48 @@ not the source of truth.
 
 ### 2.4 Scope and schemas (what the handoff binds)
 
-* `scope = {"tenant_id": "lh-harness", "task_id": <sha256 of the task text>, "policy_revision": SCHEMA_ID}`. `_require_scope_binding` (L367-375) then refuses a chain whose base or any delta was written for a different task -- a cross-run splice fails at the base.
-* `required_state_schemas = {"task": {"type": "string", "min_length": 1}, "rounds": {"type": "object"}}`. The `task` schema makes the base's task text mandatory; a base that lost it is refused (`require_mandatory` L481-495).
+* `scope = {"tenant_id": "lh-harness", "task_id": <sha256 of the task text>, "policy_revision": <NATIVE_STATE_SCHEMAS_ID + ":" + document_digest(NATIVE_STATE_SCHEMAS)>}`. `_require_scope_binding` (L367-375) then refuses a chain whose base or any delta was written for a different task -- a cross-run splice fails at the base. `policy_revision` carries the pinned schema set's id and canonical digest, not the bare `SCHEMA_ID` -- see the eb-41 paragraph below.
+* `required_state_schemas` = the pinned constant `NATIVE_STATE_SCHEMAS` = `{"task": {"type": "string", "min_length": 1}, "rounds": {"type": "object"}}`. The `task` schema makes the base's task text mandatory; a base that lost it is refused (`require_mandatory` L481-495).
+
+**eb-41 -- the schema set is pinned and hashed, never self-declared by the producer.**
+The review finding `easybutt0n-41` (blocking): a producer that can change the schema set
+can narrow it (drop `task`) and nothing outside the run dir would notice, because at this
+design's starting point the producer self-declared `required_state_schemas` in the same
+`handoff.json` it also seals. The closure, for slice 2:
+
+* **Pinned constant, versioned id.** Slice 2 pins the schema set as a module-level
+  constant in the native-checkpoint helpers (`NATIVE_STATE_SCHEMAS` in `manager.py`,
+  alongside the existing pinned-version precedent `SCHEMA_ID = "trusted-handoff/v2"` in
+  `manifest.py` L47). It is identified by a versioned id,
+  `NATIVE_STATE_SCHEMAS_ID = "native-state-schemas/v1"`; any change to the set (adding or
+  removing a mandatory path, retyping one) is a version bump to `/v2`, never an in-place
+  edit. The producer has no code path that constructs a different schema set.
+* **`handoff.json` references the schema by id, not inline.** The sealed handoff's
+  `required_state_schemas` value is exactly the pinned constant, and
+  `scope["policy_revision"]` (one of the three pinned scope keys,
+  `PINNED_SCOPE_KEYS` at `manifest.py` L127, compared by `_require_scope_binding` at
+  L367-375) is set to `"<NATIVE_STATE_SCHEMAS_ID>:<canonical digest of the set>"` at
+  P1/P2 and validated by `validate_chain` on every consume. So the handoff carries the
+  set by its content-addressed id; the producer does not inline a free-form dict it
+  invented at seal time, and a base or delta written under a different schema set is
+  refused as a scope mismatch (`document scope mismatch: policy_revision`), not accepted.
+* **The schema set's own digest is compared.** The canonical digest is
+  `document_digest` (L191) over the pinned set under `canonical-json/v1`
+  (`CANONICAL_JSON_VERSION`, L50). Binding it into `scope.policy_revision` (the option
+  chosen here over a new `schemas_digest` field) means `validate_chain` already compares
+  it on every call: `_require_scope_binding` (L367-375) is called for the base
+  (`validate_checkpoint_manifest` L591) and for every delta (`validate_delta_manifest`
+  L880), so a narrowed schema set fails the chain at the first link that disagrees, and
+  the strict-xfail interaction in section 4 is preserved (no new `TrustedHandoff` field is
+  added, so the marker at `tests/test_checkpoint_manifest.py` L181-184 cannot flip).
+* **Forward test (slice 2, not implemented in this design-only PR):**
+  `test_handoff_refuses_a_narrowed_schema_set` in `tests/test_native_checkpoint.py` -- a
+  `handoff.json` whose `required_state_schemas` omits `task` (a narrowed set, and a
+  `policy_revision` digest that no longer matches the pinned set) must raise
+  `IncompleteContext` at `TrustedHandoff.from_document` (L340-353) or at
+  `validate_chain` (L943-1041); the resume refuses and the run fails closed exactly as
+  test 2 in section 3 does (`abort_reason="native_checkpoint_restore_failed"`, zero
+  prompts issued).
 
 **`rounds` is an object, and the recipe conforms to the library.** The library's schema
 predicate for `"type": "object"` is `isinstance(value, dict)`, strictly (`_validate_value`
