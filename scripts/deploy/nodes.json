@@ -6,7 +6,39 @@
     "static expressions, so a bad edit here can never change a production deploy);",
     "tests/test_deploy_node_targets.py fails when the two disagree. To add a node: add an entry",
     "here, add the node id to the workflow's `target` choice + its selection expressions, and",
-    "follow scripts/deploy/node/README.md."
+    "follow scripts/deploy/node/README.md.",
+    "",
+    "The per-node `pinned` block (easybutt0n-162 T2.1 slice b) states the revision identity each",
+    "DEPLOYED node is pinned to. Every value was read READ-ONLY from the live node - its installed",
+    "wheel's _build_info.json, its deploy/state/deployed_commit, its own config file, the Proxmox",
+    "host's template cache and the node's own systemd unit - never from a plan, a doc or a memory.",
+    "",
+    "  harness_sha      the FULL commit the node's installed wheel was built from. A branch name is",
+    "                   a moving pointer and is NOT an acceptable pin (host-preflight.py refuses a",
+    "                   harness_ref without a harness_sha).",
+    "  harness_ref      the branch the commit was taken from, for a human reading the file. It is",
+    "                   INFORMATIONAL only - never the sole pin.",
+    "  config_rev       the CONFIG SOURCE that governs the node, as `<file>@<short-sha>`. A node",
+    "                   whose configuration lives entirely in its settings store has no file to",
+    "                   name: it is written `settings-store@<commit>`, where the commit is the",
+    "                   harness build the store's rows are served by. It is re-derived FRESH from",
+    "                   what the node holds NOW: a store-only node names the build it runs today",
+    "                   (never the previous build), and a node whose config still comes from a",
+    "                   seed file names that file and the commit that last changed it - which is",
+    "                   only correct while the seed's values still match the store row by row.",
+    "                   The queue trios/capacities live in the store and are NOT covered by either",
+    "                   file name; a node's runtime config.toml has no repo provenance and is",
+    "                   therefore never named here.",
+    "  image_template   the VM-CT image the node was actually created from. The CT's `ostype` and",
+    "                   the host's template cache agree on it.",
+    "  workspace_root   the workspace root the node OWNS. Two nodes in one registry may never",
+    "                   claim the same root: host-preflight.py refuses a cross-node collision",
+    "                   (exit 1). ct111 owns /home/harness/work-cfo and must never be given",
+    "                   ct110's /home/harness/work.",
+    "",
+    "The pins are DECLARED STATE, not enforcement: nothing in the deploy workflow reads this file",
+    "at run time, so a pin that drifts is caught by scripts/deploy/node/host-preflight.py and by",
+    "review - not by a deploy."
   ],
   "defaultTarget": "ct110",
   "nodes": {
@@ -34,6 +66,13 @@
         "pveHost": "corsairai300",
         "pveSshUser": "root",
         "ctId": "110"
+      },
+      "pinned": {
+        "harness_ref": "main",
+        "harness_sha": "e218e549a8854e52e4cd4334977dfa3507f8657f",
+        "config_rev": "settings-store@e218e549",
+        "image_template": "local:vztmpl/ubuntu-24.04-standard_24.04-2_amd64.tar.zst",
+        "workspace_root": "/home/harness/work"
       }
     },
     "ct111": {
@@ -60,6 +99,13 @@
         "pveHost": "ptait07",
         "pveSshUser": "root",
         "ctId": "111"
+      },
+      "pinned": {
+        "harness_ref": "main",
+        "harness_sha": "e218e549a8854e52e4cd4334977dfa3507f8657f",
+        "config_rev": "settings.ct111.txt@01f109c",
+        "image_template": "local:vztmpl/ubuntu-24.04-standard_24.04-2_amd64.tar.zst",
+        "workspace_root": "/home/harness/work-cfo"
       }
     }
   }
