@@ -474,3 +474,21 @@ def test_route_guards(env):
         setattr(entry, key, value)
         assert route(entry, "provider_quota") is None
         setattr(entry, key, old)
+def test_route_guard_compares_effective_auditor_profile(env):
+    root, store, supervisor, clock, make = env
+    entry = _enqueue(store)
+    config = _config(quota_fallbacks={"kimi": "qwen"})
+    config["trios"]["qwen"] = dict(config["trios"]["kimi"], model="local")
+    route = lambda cfg: make(cfg)._quota_route(entry, "provider_quota")
+    assert route(config) == "qwen"
+
+    def with_trio(name, **extra):
+        return dict(config, trios=dict(config["trios"], **{name: dict(config["trios"][name], **extra)}))
+
+    # A differing auditor profile on EITHER side refuses the hop.
+    assert route(with_trio("qwen", auditor_mcp_profile="other")) is None
+    assert route(with_trio("kimi", auditor_mcp_profile="other")) is None
+    # An auditor profile equal to the shared mcp_profile is the same effective value.
+    same = config["trios"]["kimi"].get("mcp_profile")
+    if same:
+        assert route(with_trio("qwen", auditor_mcp_profile=same)) == "qwen"
