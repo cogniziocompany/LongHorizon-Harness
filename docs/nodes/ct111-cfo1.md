@@ -378,8 +378,41 @@ Run against the real `scripts/deploy/nodes.json` today the preflight exits
 **2** with six errors — `missing pinned revision: pinned.harness_sha` /
 `pinned.config_rev` / `pinned.image_template` for both ct110 and ct111 —
 because the registry carries no `pinned` block yet; that is the tool working
-as designed (a missing pin is an error) and it stays red until the `pinned`
-blocks land.
+as designed (a missing pin is an error).
+
+### The `pinned` blocks (T2.1 slice b)
+
+The registry now carries a `pinned` block per node, and the preflight passes
+(exit 0) against it. Every value was read READ-ONLY from the live node, never
+from a plan or a doc:
+
+| pin | ct110 | ct111 | where it was read |
+| --- | --- | --- | --- |
+| `harness_sha` | `faea28cf1b07e62efb281f73d236e5e715764649` | `faea28cf1b07e62efb281f73d236e5e715764649` | the installed wheel's `_build_info.json` and `deploy/state/deployed_commit` |
+| `config_rev` | `settings-store@faea28cf` | `settings.ct111.txt@01f109c` | the node's settings store (ct110 has no `config.toml` at all; ct111's store rows were seeded by `ct111-bootstrap` from `templates/settings.ct111.txt`) |
+| `image_template` | `local:vztmpl/ubuntu-24.04-standard_24.04-2_amd64.tar.zst` | `local:vztmpl/ubuntu-24.04-standard_24.04-2_amd64.tar.zst` | the PVE host's template cache + the CT's `ostype` (both nodes are Ubuntu 24.04) |
+| `workspace_root_name` | `CT110_WORKSPACE_ROOT` | `CT111_WORKSPACE_ROOT` | the node's systemd unit |
+
+Two things about the pins are worth stating plainly, because the pin is
+DECLARED STATE and not enforcement:
+
+- **The pins are not enforced by the pipeline.** The deploy workflow does not
+  read `scripts/deploy/nodes.json` at run time, so a pin that drifts is caught
+  by `host-preflight.py` and by review — not by a deploy. A green preflight
+  says the registry is consistent with what the nodes said on the day they
+  were read; it does not say the nodes are still that way.
+- **The workspace root is recorded as a node-qualified NAME, not a path.**
+  Both nodes' services currently run with `--workspace-root /home/harness/work`.
+  The two roots are physically separate (one per CT, one per host), but the
+  preflight's isolation rule is that no two nodes in one registry may claim
+  the same workspace root NAME — a bare `/home/harness/work` on both nodes
+  refuses (exit 1) with `cross-node workspace collision`. The NAME form
+  (`CT110_WORKSPACE_ROOT` / `CT111_WORKSPACE_ROOT`) states the ownership the
+  rule is about and keeps the refusal meaningful for a genuine collision.
+
+  The live divergence itself — ct111's service running `/home/harness/work`
+  where the docs and the fleet-default table say `/home/harness/work-cfo` —
+  is a separate finding and is recorded, not fixed, by this change.
 
 ## Acceptance test
 
