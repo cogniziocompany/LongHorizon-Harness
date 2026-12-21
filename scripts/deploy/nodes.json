@@ -21,7 +21,14 @@
     "  config_rev       the CONFIG SOURCE that governs the node, as `<file>@<short-sha>`. A node",
     "                   whose configuration lives entirely in its settings store has no file to",
     "                   name: it is written `settings-store@<commit>`, where the commit is the",
-    "                   harness build the store's rows were written against.",
+    "                   harness build the store's rows are served by. It is re-derived FRESH from",
+    "                   what the node holds NOW: a store-only node names the build it runs today",
+    "                   (never the previous build), and a node whose config still comes from a",
+    "                   seed file names that file and the commit that last changed it - which is",
+    "                   only correct while the seed's values still match the store row by row.",
+    "                   The queue trios/capacities live in the store and are NOT covered by either",
+    "                   file name; a node's runtime config.toml has no repo provenance and is",
+    "                   therefore never named here.",
     "  image_template   the VM-CT image the node was actually created from. The CT's `ostype` and",
     "                   the host's template cache agree on it.",
     "  workspace_root   the workspace root the node OWNS. Two nodes in one registry may never",
@@ -62,8 +69,8 @@
       },
       "pinned": {
         "harness_ref": "main",
-        "harness_sha": "faea28cf1b07e62efb281f73d236e5e715764649",
-        "config_rev": "settings-store@faea28cf",
+        "harness_sha": "e218e549a8854e52e4cd4334977dfa3507f8657f",
+        "config_rev": "settings-store@e218e549",
         "image_template": "local:vztmpl/ubuntu-24.04-standard_24.04-2_amd64.tar.zst",
         "workspace_root": "/home/harness/work"
       }
@@ -95,7 +102,7 @@
       },
       "pinned": {
         "harness_ref": "main",
-        "harness_sha": "faea28cf1b07e62efb281f73d236e5e715764649",
+        "harness_sha": "e218e549a8854e52e4cd4334977dfa3507f8657f",
         "config_rev": "settings.ct111.txt@01f109c",
         "image_template": "local:vztmpl/ubuntu-24.04-standard_24.04-2_amd64.tar.zst",
         "workspace_root": "/home/harness/work-cfo"
