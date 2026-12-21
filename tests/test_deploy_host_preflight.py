@@ -323,3 +323,133 @@ def test_node_ctid_mismatch_with_node_id_is_an_error(tmp_path: Path) -> None:
 
     assert result.returncode == 2
     assert "does not match the digits" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# B1: zero nodes checked must never be a pass (exit 2, reason names the
+# registry path). An empty registry ({}), a missing/empty "nodes" key, a
+# non-mapping "nodes" value, or a --node selection that matches nothing all
+# check ZERO nodes and must be an ERROR — never ok=true / exit 0.
+# ---------------------------------------------------------------------------
+
+
+def test_empty_registry_is_never_a_pass(tmp_path: Path) -> None:
+    # An empty registry ({}) checks no nodes. Before the B1 fix this was
+    # exit 0 / ok=true — a silent pass on missing data.
+    registry = _write_json(tmp_path, "nodes.json", {})
+
+    result = _run_preflight(registry)
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    payload = _payload(result)
+    assert payload["ok"] is False and payload["exit_code"] == 2
+    assert payload["nodes"] == {}
+    # The reason names the registry path and states the zero-checked rule.
+    assert "no nodes were checked" in result.stdout
+    assert str(registry) in result.stdout
+    assert any(
+        "no nodes were checked" in e and str(registry) in e
+        for e in payload["errors"]
+    )
+
+
+def test_empty_nodes_mapping_is_never_a_pass(tmp_path: Path) -> None:
+    # {"nodes": {}} — an explicit but empty nodes map: zero nodes checked.
+    registry = _write_json(tmp_path, "nodes.json",
+                           {"defaultTarget": "cta", "nodes": {}})
+
+    result = _run_preflight(registry)
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    payload = _payload(result)
+    assert payload["ok"] is False and payload["exit_code"] == 2
+    assert payload["nodes"] == {}
+    assert "no nodes were checked" in result.stdout
+    assert str(registry) in result.stdout
+    assert any(
+        "no nodes were checked" in e and str(registry) in e
+        for e in payload["errors"]
+    )
+
+
+def test_non_mapping_nodes_is_an_error(tmp_path: Path) -> None:
+    # "nodes" of the wrong type (a list, not a mapping) is an invalid registry:
+    # exit 2, reason names the registry path, zero nodes checked — never a
+    # traceback and never a pass.
+    registry = _write_json(tmp_path, "nodes.json",
+                           {"defaultTarget": "cta", "nodes": ["cta", "ctb"]})
+
+    result = _run_preflight(registry)
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "Traceback" not in result.stdout + result.stderr
+    payload = _payload(result)
+    assert payload["ok"] is False and payload["exit_code"] == 2
+    assert payload["nodes"] == {}
+    # The reason names the registry path and the type problem.
+    assert "'nodes' is not a mapping" in result.stdout
+    assert str(registry) in result.stdout
+    assert any(
+        "'nodes' is not a mapping" in e and str(registry) in e
+        for e in payload["errors"]
+    )
+
+
+def test_unknown_node_selection_matches_nothing_and_is_an_error(
+    tmp_path: Path,
+) -> None:
+    # --node naming a node that exists in NO registry entry checks zero nodes:
+    # besides the "not in registry" error, the run must also report that zero
+    # nodes were checked (naming the registry path) and exit 2 — never a pass.
+    node_a = _base_node("cta", 210, "pve-one")
+    node_a["pinned"]["workspace_root"] = "/srv/work/A"
+    registry = _write_json(tmp_path, "nodes.json", _registry(("cta", node_a)))
+
+    result = _run_preflight(registry, "--node", "nosuch")
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    payload = _payload(result)
+    assert payload["ok"] is False and payload["exit_code"] == 2
+    assert payload["nodes"] == {}
+    assert "node 'nosuch' not in registry" in result.stdout
+    assert "no nodes were checked" in result.stdout
+    assert any(
+        "no nodes were checked" in e and str(registry) in e
+        for e in payload["errors"]
+    )
+
+
+# ---------------------------------------------------------------------------
+# B3: the secret-NAME-shape warning must fire on a value-shaped string and be
+# absent on a plain NAME. If the check (host-preflight.py:331-335) is removed,
+# the first assertion fails and the suite goes red.
+# ---------------------------------------------------------------------------
+
+
+def test_secret_shape_warning_fires_only_on_value_shaped_string(
+    tmp_path: Path,
+) -> None:
+    node_a = _base_node("cta", 210, "pve-one")
+    node_b = _base_node("ctb", 211, "pve-two")
+    node_a["pinned"]["workspace_root"] = "/srv/work/A"
+    node_b["pinned"]["workspace_root"] = "/srv/work/B"
+    # Plain NAME on cta stays silent; a VALUE-shaped string on ctb warns.
+    node_b["secrets"]["extraSecret"] = "sk-live-9f8e7d6c5b4a3"  # value-shaped
+    registry = _write_json(tmp_path, "nodes.json", _registry(("cta", node_a), ("ctb", node_b)))
+
+    result = _run_preflight(registry)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    payload = _payload(result)
+    assert payload["ok"] is True and payload["errors"] == []
+    # The warning fired exactly for the value-shaped slot, naming node + slot.
+    assert any(
+        "secrets.extraSecret does not look like a secret NAME" in w
+        for w in payload["warnings"]
+    )
+    assert any("node 'ctb'" in w and "secrets.extraSecret" in w
+               for w in payload["warnings"])
+    # And it is ABSENT for the plain-NAME slots (apiToken/pveSshKey on both).
+    assert not any("apiToken" in w for w in payload["warnings"])
+    assert not any("pveSshKey" in w for w in payload["warnings"])
+    assert not any("node 'cta'" in w for w in payload["warnings"])

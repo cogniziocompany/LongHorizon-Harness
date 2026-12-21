@@ -242,7 +242,16 @@ def check_nodes(registry_path: Path, config_path: Path | None,
     """Run every check. Returns the report dict (see module docstring)."""
     registry = _load_registry(registry_path)
     config = _load_config(config_path) if config_path and config_path.is_file() else {}
-    nodes: dict[str, dict] = registry.get("nodes") or {}
+    raw_nodes = registry.get("nodes")
+    if raw_nodes is not None and not isinstance(raw_nodes, dict):
+        # A present-but-non-mapping "nodes" key (list, string, ...) is an
+        # invalid registry: error out (exit 2, same input-error style as
+        # :505) rather than crash or silently check zero nodes.
+        raise RuntimeError(
+            f"registry {registry_path}: 'nodes' is not a mapping of node "
+            f"names to entries (got {type(raw_nodes).__name__}); zero nodes checked"
+        )
+    nodes: dict[str, dict] = raw_nodes or {}
 
     selected = only if only else sorted(nodes)
     unknown = [n for n in selected if n not in nodes]
@@ -417,6 +426,15 @@ def _cross_node_checks(report: dict, nodes: dict, selected: list[str],
 
 def _finalise(report: dict) -> None:
     report["probes"] = run_probes()
+    if not report["nodes"]:
+        # Zero nodes checked must never be a pass: an empty registry ({}),
+        # a missing/empty "nodes" key, or a --node selection that matched
+        # nothing is an error (exit 2), never ok=true with nothing checked.
+        report["errors"].append(
+            f"registry {report['registry']}: no nodes were checked — the "
+            f"registry has no 'nodes' entries or the --node selection matched "
+            f"nothing; a registry with zero nodes checked is never a pass"
+        )
     if report["refusals"]:
         report["ok"] = False
         report["exit_code"] = EXIT_REFUSAL

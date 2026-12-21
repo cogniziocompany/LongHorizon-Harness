@@ -374,6 +374,13 @@ workspace, never ct110's). Exit 2 means non-refusing errors (a missing pinned
 revision, an unparseable file) with isolation intact; exit 0 means every
 checked node passes.
 
+Run against the real `scripts/deploy/nodes.json` today the preflight exits
+**2** with six errors — `missing pinned revision: pinned.harness_sha` /
+`pinned.config_rev` / `pinned.image_template` for both ct110 and ct111 —
+because the registry carries no `pinned` block yet; that is the tool working
+as designed (a missing pin is an error) and it stays red until the `pinned`
+blocks land.
+
 ## Acceptance test
 
 Run a single CFO smoke task end-to-end and verify it lands a PR. Success looks
