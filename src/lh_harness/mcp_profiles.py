@@ -500,9 +500,122 @@ def _project_config_default_display() -> str:
     try:
         from .config import resolve_run_config_path
 
-        return str(resolve_run_config_path())
+        # absolute: a B5 refusal names two sources from two processes, and a
+        # relative ``./.lh-harness/config.toml`` would not say WHICH one.
+        return str(Path(resolve_run_config_path()).resolve())
     except Exception:  # noqa: BLE001 - display only
         return ".lh-harness/config.toml"
+
+
+def worker_known_profile_names(
+    workspace: Path | str,
+    runs_root: Path | str | None = None,
+) -> tuple[str, ...]:
+    """The known-name set the WORKER of a launch will resolve against (B5).
+
+    easybutt0n-440 (PR 286 review, B5, "if they still differ, the refusal
+    names both sources"): both sides read ``known_profile_names``, which
+    resolves the project config through ``config.resolve_run_config_path``.
+    That resolution is PROCESS-relative -- ``LH_HARNESS_PROJECT_CONFIG``
+    first, then ``./.lh-harness/config.toml`` relative to the process cwd,
+    then ``<runs-root>/../config.toml`` from the process's own ``--runs-root``.
+    The launcher and the worker are two processes: the supervisor spawns the
+    worker with ``cwd=<the task workspace>`` and ``--runs-root=<runs root>``
+    (``supervisor.service``), so with the env variable unset the two can
+    legitimately resolve two different project configs.  This computes the
+    worker's view from exactly those two inputs -- the same resolver, run
+    under the worker's cwd and argv -- without spawning anything.  A caller
+    that passes what the supervisor will pass gets the set the worker gets.
+    """
+    from .config import resolve_run_config_path
+
+    explicit = os.environ.get("LH_HARNESS_PROJECT_CONFIG", "").strip()
+    if explicit:
+        # the explicit variable wins on both sides: one file, no difference
+        return known_profile_names()
+    argv = ["--runs-root", str(runs_root)] if runs_root is not None else []
+    previous = os.getcwd()
+    try:
+        os.chdir(Path(workspace))
+    except OSError:
+        argv_only = resolve_run_config_path(argv)
+        return known_profile_names(argv_only)
+    try:
+        # the resolution is cwd-relative (``./.lh-harness/config.toml``), so
+        # the set is read while still under the worker's cwd -- the relative
+        # path it returns is only meaningful there.
+        return known_profile_names(resolve_run_config_path(argv))
+    finally:
+        os.chdir(previous)
+
+
+def worker_project_config_source(
+    workspace: Path | str,
+    runs_root: Path | str | None = None,
+) -> str:
+    """Human-readable name of the project config the WORKER reads (B5 refusals).
+
+    Same inputs as ``worker_known_profile_names``; the text names the
+    variable when ``LH_HARNESS_PROJECT_CONFIG`` is set, else the file the
+    worker's resolution picks.
+    """
+    from .config import resolve_run_config_path
+
+    explicit = os.environ.get("LH_HARNESS_PROJECT_CONFIG", "").strip()
+    if explicit:
+        return f"project config LH_HARNESS_PROJECT_CONFIG={explicit}"
+    argv = ["--runs-root", str(runs_root)] if runs_root is not None else []
+    previous = os.getcwd()
+    try:
+        os.chdir(Path(workspace))
+    except OSError:
+        return f"project config {resolve_run_config_path(argv)}"
+    try:
+        # absolute, resolved under the worker's cwd (the resolution is relative)
+        worker_path = Path(resolve_run_config_path(argv)).resolve()
+    finally:
+        os.chdir(previous)
+    return f"project config {worker_path}"
+
+
+#: The one wording an unknown-name refusal carries; ``source_differ_refusal``
+#: recognises its own parser's refusal by it (never a caller's text).
+_UNKNOWN_REFUSAL_MARKER = "it is not a known profile"
+
+
+def source_differ_refusal(
+    launcher_refusal: str,
+    value: str,
+    *,
+    launcher_names: tuple[str, ...],
+    worker_names: tuple[str, ...],
+    launcher_source: str,
+    worker_source: str,
+) -> str:
+    """Compose the B5 refusal when launcher and worker known-name sources differ.
+
+    ``launcher_refusal`` is the parser's unknown-name refusal raised against the
+    LAUNCHER's known-name set.  When the worker's set (computed from the
+    worker's own inputs, ``worker_known_profile_names``) DOES know the name,
+    the two sides read different config sources and the refusal names BOTH:
+    the launcher's source and the worker's source, each with its own set.
+    The entry is still refused (fail closed -- the launcher cannot vouch for a
+    name it cannot see), but the operator now learns the two sources differ
+    instead of reading a bare "unknown profile" for a profile that exists.
+    When both sides refuse the name the original refusal is returned as is.
+    """
+    if _UNKNOWN_REFUSAL_MARKER not in launcher_refusal:
+        return launcher_refusal
+    if value not in worker_names or value in launcher_names:
+        return launcher_refusal
+    return (
+        f"{launcher_refusal} "
+        f"The worker would ACCEPT {value!r}: the launcher and the worker read different "
+        f"config sources -- launcher: {launcher_source} (known profiles: {launcher_names}); "
+        f"worker: {worker_source} (known profiles: {worker_names}). "
+        "Set LH_HARNESS_PROJECT_CONFIG to one file so both sides read the same config, "
+        "or add the profile to the launcher's config. No fallback; the entry is refused."
+    )
 
 
 def parse_profile_value(

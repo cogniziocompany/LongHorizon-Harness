@@ -14,6 +14,7 @@ fleet registry as ``maxConcurrentRuns``.  The tighter of the two wins.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import logging
@@ -560,6 +561,72 @@ def project_config_profile_source() -> str:
     from .mcp_profiles import project_config_source
 
     return project_config_source()
+
+
+def _refusal_requested_name(refusal: str) -> str | None:
+    """The profile name an unknown-name refusal text carries, or None.
+
+    The parser's own wording is ``refusing unknown mcp_profile <repr> for role
+    ...``; the name is the first ``repr`` after that fixed prefix.  Only the
+    parser's unknown-name wording qualifies (``_UNKNOWN_REFUSAL_MARKER``).
+    """
+    from .mcp_profiles import _UNKNOWN_REFUSAL_MARKER
+
+    if _UNKNOWN_REFUSAL_MARKER not in refusal:
+        return None
+    prefix = "refusing unknown mcp_profile "
+    start = refusal.find(prefix)
+    if start < 0:
+        return None
+    start += len(prefix)
+    end = refusal.find(" for role ", start)
+    if end < 0:
+        return None
+    try:
+        name = ast.literal_eval(refusal[start:end])
+    except (ValueError, SyntaxError):
+        return None
+    return name if isinstance(name, str) else None
+
+
+def profile_refusal_naming_both_sources(
+    refusal: str,
+    *,
+    workspace: str | Path,
+    runs_root: str | Path | None,
+) -> str:
+    """A launcher profile refusal, naming BOTH config sources when they differ (B5).
+
+    easybutt0n-440 (PR 286 review, B5): the launcher and the worker read the
+    known names from the SAME accessor, but the project config that accessor
+    resolves is process-relative (cwd + ``--runs-root``), so the two processes
+    can still resolve two files.  When the launcher refused a name as unknown
+    while the worker -- resolving under ITS cwd (the task workspace) and ITS
+    ``--runs-root`` -- would know it, the refusal names the launcher's source
+    AND the worker's source, each with its known set (``mcp_profiles.
+    source_differ_refusal``).  Every other refusal (padded, blank, mistyped,
+    unknown on both sides) is returned unchanged.  Nothing is spawned: the
+    worker's view is computed, not asked.
+    """
+    from .mcp_profiles import (
+        known_profile_names,
+        project_config_source,
+        source_differ_refusal,
+        worker_known_profile_names,
+        worker_project_config_source,
+    )
+
+    name = _refusal_requested_name(refusal)
+    if name is None:
+        return refusal
+    return source_differ_refusal(
+        refusal,
+        name,
+        launcher_names=known_profile_names(),
+        worker_names=worker_known_profile_names(workspace, runs_root),
+        launcher_source=project_config_source(),
+        worker_source=worker_project_config_source(workspace, runs_root),
+    )
 
 
 def _trio_is_all_none(trio: dict[str, Any]) -> bool:
@@ -2232,7 +2299,9 @@ class Launcher:
                 role_overrides=_trio_role_overrides(trio),
             )
         except ValueError as exc:
-            self._fail_permanently(entry, str(exc))
+            # easybutt0n-440 (B5): when the name is unknown HERE but known to
+            # the worker's config source, the refusal names both sources.
+            self._fail_permanently(entry, self._profile_refusal_text(entry, str(exc)))
             return False
         run_id: str | None = None
         # Eligibility guard, pre-burn (task 234): a role/profile combination
@@ -2301,7 +2370,9 @@ class Launcher:
                 {"auditor": auditor_spec}, agent=agent, model=model, mcp_profile=None
             )
         if profile_refusal is not None and is_profile_refusal(profile_refusal):
-            self._fail_permanently(entry, profile_refusal)
+            # easybutt0n-440 (B5): name BOTH config sources when the launcher
+            # refused a name the worker's source would accept.
+            self._fail_permanently(entry, self._profile_refusal_text(entry, profile_refusal))
             return False
         refusal = auditor_read_only_violation(
             {"auditor": auditor_spec},
@@ -2586,6 +2657,24 @@ class Launcher:
         if updated is not None:
             updated.last_checked_at = _now()
             self.queue_store.update(updated)
+
+    def _profile_refusal_text(self, entry: QueueEntry, refusal: str) -> str:
+        """``refusal``, naming both config sources when launcher and worker differ (B5).
+
+        The worker's view is computed from the two inputs the supervisor
+        spawns it with -- ``cwd=<entry.workspace resolved>`` and
+        ``--runs-root=<the supervisor's runs root>`` -- so the composed text
+        names the sources the real worker would read.  Any failure to compute
+        it (no ``runs_root`` on the supervisor, an unreadable workspace)
+        returns the original refusal unchanged: the refusal itself is never
+        lost, only the extra naming is.
+        """
+        try:
+            runs_root = getattr(self.supervisor, "runs_root", None)
+            workspace = _normalize_workspace(entry.workspace)
+            return profile_refusal_naming_both_sources(refusal, workspace=workspace, runs_root=runs_root)
+        except Exception:  # noqa: BLE001 - the refusal stands; only the naming is extra
+            return refusal
 
     def _fail_permanently(self, entry: QueueEntry, reason: str) -> None:
         """Fail ``entry`` for a configuration refusal a retry cannot fix.
