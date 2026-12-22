@@ -839,20 +839,89 @@ def test_b5_launcher_and_worker_share_the_known_name_source(tmp_path: Path, monk
     assert "boundary-extra" in launcher_names, "[B5] launcher side ignores LH_HARNESS_PROJECT_CONFIG"
     assert tuple(launcher_names) == tuple(worker_names), "[B5] launcher and worker known-name sources differ"
 
-    # Residual difference -> refusal naming both sources.  Drive the launcher's
-    # pre-start check with a profile the worker knows but a launcher that reads a
-    # different source would not; the refusal (if any) must name both.
+    # Residual difference -> refusal naming both sources.  On this head the two
+    # sides read ONE accessor, so the check above is the "same source" proof.
+    # The differ itself is driven through the launcher's REAL inputs below
+    # (``test_b5_differ_refusal_names_both_sources``); nothing is mocked.
     spec = {"manager": {"agent": "claude_code", "model": "m", "mcp_profile": "boundary-extra"}}
     refusal = role_profile_refusal(spec, agent="claude_code", model="m", mcp_profile=None)
     print(f"ROW|[B5]|launcher_check_source|manager|boundary-extra|{refusal!r}")
-    if refusal is not None:
-        assert "LH_HARNESS_PROJECT_CONFIG" in refusal or "project config" in refusal.lower(), refusal
-        assert "worker" in refusal.lower() and "launcher" in refusal.lower(), refusal
-    else:
-        # accepted: then the resolver (worker side) must accept it too -- one answer
-        resolved = mcp_profiles.resolve_profile("manager", role_profile="boundary-extra", gateway_key="k")
-        assert resolved.name == "boundary-extra", resolved
+    assert refusal is None, f"[B5] same source, known name, yet refused: {refusal!r}"
+    resolved = mcp_profiles.resolve_profile("manager", role_profile="boundary-extra", gateway_key="k")
+    assert resolved.name == "boundary-extra", resolved
     monkeypatch.delenv(ENV_PROJECT_CONFIG, raising=False)
+
+
+def test_b5_differ_refusal_names_both_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[B5] "if they still differ, the refusal names both sources".
+
+    The differ is produced through the code's REAL inputs, nothing mocked:
+    both sides resolve the project config through ``resolve_run_config_path``,
+    which is process-relative -- ``./.lh-harness/config.toml`` under the
+    process cwd, then ``<runs-root>/../config.toml`` -- and the supervisor
+    spawns the worker with ``cwd=<the task workspace>`` and ``--runs-root``
+    (``supervisor.service``).  With ``LH_HARNESS_PROJECT_CONFIG`` UNSET, the
+    launcher process (cwd = its own dir, this test's cwd) cannot see the task
+    workspace's own ``.lh-harness/config.toml``; the worker can.  A trio that
+    requests the workspace-only profile is therefore refused by the launcher
+    (fail closed -- it cannot vouch for a name it cannot see) and the refusal
+    must name the LAUNCHER's source AND the WORKER's source, each with its
+    known set.  Through ``Launcher.tick()`` with the spawn boundary guarded.
+    """
+    profile = "ws-only"
+    workspace = tmp_path / "ws"
+    (workspace / ".lh-harness").mkdir(parents=True)
+    (workspace / ".lh-harness" / "config.toml").write_text(
+        f'[run]\nagent = "claude_code"\n[run.mcp_profiles.{profile}]\nservers = ["kb"]\nread_only = true\n',
+        encoding="utf-8",
+    )
+    # the launcher's own cwd carries no project config (the autouse fixture
+    # chdir'd to tmp_path; LH_HARNESS_PROJECT_CONFIG / LH_HARNESS_RUNS_ROOT unset)
+    assert not (Path.cwd() / ".lh-harness" / "config.toml").is_file()
+    monkeypatch.delenv(ENV_PROJECT_CONFIG, raising=False)
+
+    launcher_names = mcp_profiles.known_profile_names()
+    worker_names = mcp_profiles.worker_known_profile_names(workspace, tmp_path / "runs")
+    print(f"ROW|[B5]|differ|run|launcher_names|{launcher_names}")
+    print(f"ROW|[B5]|differ|run|worker_names|{worker_names}")
+    assert profile not in launcher_names, "[B5] pre-condition: the launcher must NOT see the workspace-only profile"
+    assert profile in worker_names, "[B5] pre-condition: the worker must see the workspace-only profile"
+
+    root = tmp_path / "runs"
+    root.mkdir(parents=True)
+    store = QueueStore(root)
+    config = default_queue_config()
+    # The workspace EXISTS here (it carries the config only the worker sees),
+    # so the eligibility pass would run its read-only ``git status`` occupancy
+    # probe on it before ``_launch``.  ``occupancy_ignore_dirty`` is the
+    # documented queue-config key that disables exactly those two probes
+    # (launcher.py, task 173 scope 4); a real config input, not a mock, and
+    # orthogonal to the profile check -- it keeps the spawn boundary at zero.
+    config["occupancy_ignore_dirty"] = True
+    config["trios"]["kimi"] = {"agent": "claude_code", "model": "m", "mcp_profile": profile}
+    supervisor = _FakeSupervisor(root)
+    launcher = Launcher(supervisor, store, queue_config=config, probe_open_pr=lambda *a, **k: None)
+    store.create({"name": "b5", "task": "t", "workspace": str(workspace), "trio": "kimi", "priority": 0, "requested_by": "ci"})
+    with SpawnGuard() as guard:
+        asyncio.run(launcher.tick())
+    assert not guard.calls, guard.calls
+    created = len(supervisor.created)
+    entry = store.list()[0]
+    text = " | ".join([*(entry.skip_reasons or [])]) + " | " + (entry.reason or "")
+    launcher_source = launcher_mod.project_config_profile_source()
+    worker_source = mcp_profiles.worker_project_config_source(workspace, root)
+    print(f"ROW|[B5]|differ|run|{profile!r}|status={entry.status}|created={created}")
+    print(f"ROW|[B5]|differ|run|launcher_source|{launcher_source}")
+    print(f"ROW|[B5]|differ|run|worker_source|{worker_source}")
+    print(f"ROW|[B5]|differ|run|reason|{text!r}")
+    assert created == 0 and not guard.calls, f"[B5] a source-differ profile was launched (created={created})"
+    assert entry.status == "failed", f"[B5] the entry is not refused: {entry.status}"
+    assert profile in text, f"[B5] the refusal does not name the profile: {text!r}"
+    assert launcher_source in text, f"[B5] the refusal does not name the LAUNCHER's source: {text!r}"
+    assert worker_source in text, f"[B5] the refusal does not name the WORKER's source: {text!r}"
+    assert launcher_source != worker_source, "[B5] pre-condition: the two sources must differ for this cell"
+    assert "launcher" in text.lower() and "worker" in text.lower(), text
+    assert str(launcher_names) in text and str(worker_names) in text, "[B5] the refusal must carry both known sets"
 
 
 # ---------------------------------------------------------------------------
