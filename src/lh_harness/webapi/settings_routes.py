@@ -374,7 +374,12 @@ def register_settings_routes(
             seen.add(row["name"])
             cleaned.append(row)
         if errors:
-            raise HTTPException(status_code=422, detail="; ".join(errors))
+            # easybutt0n-440 (PR 286 review, B-1/N2): a profile-value refusal
+            # is a 400 carrying the parser's reason (the admin wrote a value
+            # that is not a profile); every other row validation keeps the
+            # route's 422.  Either way nothing above has been written.
+            status = 400 if any(isinstance(error, _TrioProfileError) for error in errors) else 422
+            raise HTTPException(status_code=status, detail="; ".join(errors))
         with store._db() as db:
             for row in cleaned:
                 old = db.execute("SELECT * FROM queue_trio WHERE name = ?", (row["name"],)).fetchone()
@@ -619,6 +624,17 @@ _TRIO_ROW_FIELDS = {"name", "agent", "model", "mcp_profile", "enabled"} | set(TR
 _NAME_LIMIT = 64
 
 
+class _TrioProfileError(str):
+    """A trio row's ``mcp_profile`` refusal (easybutt0n-440, PR 286 review B-1/N2).
+
+    The ONE parser's reason, carried as a ``str`` so every existing consumer
+    of ``_clean_trio_row``'s ``(row, error)`` contract (the MCP
+    ``set_trio_model`` tool, the ``"; ".join(errors)`` aggregate) reads it
+    unchanged; ``PUT /api/queue/trios`` tells it apart by type and answers
+    400 for it alone, where every other row validation keeps its status.
+    """
+
+
 def _old_roles(old: Any) -> dict[str, str]:
     """The stored per-role overrides of a fetched queue_trio row (for audit)."""
 
@@ -639,7 +655,9 @@ def _clean_trio_row(raw: Any, models_by_agent: dict[str, Any]) -> tuple[dict[str
     of truth the workbench dropdowns are drawn from -- so an admin cannot
     schedule work on a model the backend cannot actually route to.  ``model``
     and ``mcp_profile`` may be null (the launcher then falls back per key to
-    config.toml), matching what the one-time seed writes.
+    config.toml), matching what the one-time seed writes.  ``mcp_profile`` is
+    additionally a WRITTEN profile value: through the ONE parser, so only a
+    missing field or null is unset and anything else refused (``_TrioProfileError``).
     """
 
     if not isinstance(raw, dict):
@@ -667,11 +685,21 @@ def _clean_trio_row(raw: Any, models_by_agent: dict[str, Any]) -> tuple[dict[str
         known = {str(entry.get("id")) for entry in entries if isinstance(entry, dict)}
         if model not in known:
             return None, f"trio {trio!r}: unknown model {model!r} for agent {agent!r} in the live model list"
-    profile = raw.get("mcp_profile")
-    if profile is not None:
-        if not isinstance(profile, str):
-            return None, f"trio {trio!r}: mcp_profile must be a string or null"
-        profile = profile.strip() or None
+    # easybutt0n-440 (PR 286 review, B-1/N2): the profile is a WRITTEN value,
+    # so it goes through the ONE parser -- the same call the seed and the
+    # launcher merge make for this very row.  Only a missing field or JSON
+    # null is unset (``None``); a blank, a padded name, a wrong case, a typo,
+    # a list, a number or a boolean is REFUSED here with the parser's reason,
+    # before anything is written.  Before, ``"   "`` was nulled and stored,
+    # and the launcher merge then read that row as ``mcp_profile: null`` --
+    # putting a trio that the bootstrap config had pinned to ``graphify``
+    # back on the default path WITH tools on its next launch.
+    from ..mcp_profiles import _UNSET, parse_profile_value
+
+    try:
+        profile = parse_profile_value("trio", raw.get("mcp_profile", _UNSET), source=f"queue trio {trio!r} mcp_profile")
+    except ValueError as exc:
+        return None, _TrioProfileError(f"trio {trio!r}: {exc}")
     enabled = raw.get("enabled", True)
     if not isinstance(enabled, bool):
         return None, f"trio {trio!r}: enabled must be true or false"
