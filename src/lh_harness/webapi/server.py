@@ -2320,6 +2320,17 @@ def create_app(
         launcher = Launcher(
             supervisor, queue_store, queue_config=queue_config, probe_open_pr=probe_open_pr
         )
+        # easybutt0n-440 (PR 286 review, B-2 / SEARCH G1+G2): the resume-time
+        # queue-entry profile hook is installed ONCE here, at app construction,
+        # so every resume path on this supervisor -- POST /api/runs/{id}/resume
+        # AND the maintenance resume (``_resume_manifest_records``, shared by
+        # POST /api/maintenance/resume and the failed-suspend cleanup) -- reads
+        # the entry's profile for a record that carries none.  Per-request
+        # installation left the maintenance path on the default with tools
+        # whenever no /api/runs resume had run yet in this process.
+        supervisor._queue_profile_resolver = _queue_entry_profile_resolver(
+            queue_store, launcher
+        )
 
     # Task 235: the overseer-state tools read the migrated apparatus archive
     # (tasks/, queue/done, queue/blocked, docs/) from this checkout. Resolve
@@ -4670,10 +4681,9 @@ def create_app(
             # is used for BOTH the reservation and the worker argv, never the
             # default; an entry naming a nonexistent profile is refused with
             # the reason (the ValueError below -> 409).  A record that carries
-            # a profile never reaches this hook.
-            supervisor._queue_profile_resolver = _queue_entry_profile_resolver(
-                queue_store, launcher
-            )
+            # a profile never reaches this hook.  The hook itself is installed
+            # once in ``create_app`` (next to the Launcher), so it is in place
+            # here and on the maintenance resume alike.
             created = supervisor.resume(
                 run_id,
                 mode=mode,

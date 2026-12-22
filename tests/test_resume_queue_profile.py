@@ -496,3 +496,154 @@ def test_wired_record_without_a_queue_link_is_today(monkeypatch, tmp_path: Path)
 
     assert _argv_profile_flags(owner) == []
     assert _reserved_role_profiles(owner) == {"manager": None, "executor": None, "auditor": None}
+
+
+# --- G1 (round 4): the maintenance-resume path gets the same B-2 protection --------------
+# SEARCH round 3, gap G1: ``_resume_manifest_records`` (webapi/server.py, the shared body of
+# POST /api/maintenance/resume and the failed-suspend cleanup) calls ``supervisor.resume(...,
+# mode="continue")`` WITHOUT installing the queue-entry resolver.  On a process where no
+# POST /api/runs/{id}/resume request has run yet, the g2 record parked by a suspend is
+# re-launched on the DEFAULT with tools through this route.  The fix installs the resolver
+# once at app construction (create_app), so every resume path has it.
+
+_MAINTENANCE_AUTH = {"Authorization": "Bearer secret"}
+
+
+def _maintenance_app(monkeypatch, tmp_path: Path, trios: dict[str, Any]) -> tuple[Any, Any, RunSupervisor, Any, Path]:
+    """A real create_app over a REAL RunSupervisor (spawn stubbed) and a real QueueStore
+    entry on ``trios["kimi"]`` -- the review's g2 setup reached through the maintenance
+    resume route.  The trios reach the app's launcher the way they do in production:
+    a ``config.toml`` next to the runs root (``create_app`` reads
+    ``runs_root/.lh-harness/config.toml``), never a hand-fed launcher.
+    Returns (TestClient, app, supervisor, entry, runs_root)."""
+    from fastapi.testclient import TestClient
+
+    from lh_harness.queue import QueueStore
+    from lh_harness.webapi.server import create_app
+
+    monkeypatch.setattr(
+        "lh_harness.supervisor.service.subprocess.Popen",
+        lambda *args, **kwargs: FakeProcess(),
+    )
+    monkeypatch.setattr("lh_harness.supervisor.service.os.killpg", lambda *args, **kwargs: None)
+    root = tmp_path / "runs"
+    root.mkdir(parents=True)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    # The required trios are kimi and qwen; the test's trios override kimi's profile.
+    qwen = trios.get("qwen") or {"agent": "claude_code", "model": "qwen-max"}
+    kimi = dict(trios["kimi"])
+    kimi.setdefault("agent", "claude_code")
+    lines = ["[queue.trios.kimi]", f"agent = {json.dumps(kimi['agent'])}"]
+    if kimi.get("model"):
+        lines.append(f"model = {json.dumps(kimi['model'])}")
+    if "mcp_profile" in kimi:
+        lines.append(f"mcp_profile = {json.dumps(kimi['mcp_profile'])}")
+    lines += ["", "[queue.trios.qwen]", f"agent = {json.dumps(qwen['agent'])}"]
+    if qwen.get("model"):
+        lines.append(f"model = {json.dumps(qwen['model'])}")
+    (root / ".lh-harness").mkdir()
+    (root / ".lh-harness" / "config.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    store = QueueStore(root)
+    store.create({"name": "g1", "task": "t", "workspace": str(workspace), "trio": "kimi", "priority": 0, "requested_by": "ci"})
+    entry = next(e for e in store.list() if e.trio == "kimi")
+    sup = RunSupervisor(root, workspace_root=workspace)
+    app = create_app(runs_root=root, supervisor=sup, auth_token="secret", bind_host="testserver", probe_open_pr=None)
+    # Plain TestClient: the lifespan never starts the launcher loop, so no tick races.
+    return TestClient(app), app, sup, entry, root
+
+
+def _park_in_manifest(root: Path, suspend_id: str, run_id: str, queue_id: str | None) -> None:
+    """Seed the per-suspend manifest exactly as the suspend job writes it."""
+    from lh_harness.launcher import maintenance_manifest_path
+
+    path = maintenance_manifest_path(root, suspend_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "suspend_id": suspend_id,
+                "reason": "deploy",
+                "created_at": "2099-01-01T00:00:00Z",
+                "runs": [{"run_id": run_id, "queue_id": queue_id}],
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_g1_maintenance_resume_uses_the_entry_profile_for_reservation_and_argv(monkeypatch, tmp_path: Path) -> None:
+    """G1: a pre-PR record (no mcp_profile key) parked by a suspend, whose queue entry's trio
+    NOW pins ``none``, resumed through POST /api/maintenance/resume on a FRESH process (no
+    /api/runs resume has run) carries ``none`` on BOTH the worker argv and the reservation --
+    never the default with tools."""
+    none_trio = {"agent": "claude_code", "model": "kimi-k3", "mcp_profile": "none"}
+    client, _app, sup, entry, root = _maintenance_app(monkeypatch, tmp_path, {"kimi": none_trio})
+    run_id = "20990101T000000Z_g1"
+    _terminal_pre_pr_run(sup, run_id, queue_id=entry.queue_id)
+    _park_in_manifest(root, "g1-window", run_id, entry.queue_id)
+    # Fresh process: no /api/runs resume request has run in this app.  On a
+    # fixed tree the hook is already in place from create_app; on an unfixed
+    # one it is the constructor default (or absent before B-2) and the
+    # maintenance resume below re-launches on the default.
+
+    response = client.post("/api/maintenance/resume", json={"suspend_id": "g1-window"}, headers=_MAINTENANCE_AUTH)
+
+    assert response.status_code == 200, response.text
+    [item] = response.json()["runs"]
+    assert item["run_id"] == run_id and item["ok"] is True, item
+    owner = sup.owner(run_id)
+    assert _argv_profile_flags(owner) == ["--auditor-mcp-profile=none", "--executor-mcp-profile=none", "--manager-mcp-profile=none"]
+    assert _reserved_role_profiles(owner) == {"manager": "none", "executor": "none", "auditor": "none"}
+    # A continue carries the profile per role; the run-level key of a pre-PR
+    # record stays absent (continue preserves the record's own keys), never a
+    # tools-bearing name.
+    assert owner.get("mcp_profile") is None
+
+
+def test_g1_maintenance_resume_of_a_nonexistent_entry_profile_is_refused_never_the_default(monkeypatch, tmp_path: Path) -> None:
+    """G1: through the maintenance route too, an entry whose trio NOW names a profile the
+    parser refuses (the review's (f): the profile was usable at launch and is not any more --
+    a settings-DB row or a renamed profile) makes the resume FAIL with the reason -- the run
+    stays parked in the manifest for a retry -- instead of re-launching on the default.
+    The unusable value is placed on the launcher's live merged trios, the state the
+    resolver reads; a typo in config.toml itself is refused earlier, at create_app."""
+    none_trio = {"agent": "claude_code", "model": "kimi-k3", "mcp_profile": "none"}
+    client, app, sup, entry, root = _maintenance_app(monkeypatch, tmp_path, {"kimi": none_trio})
+    run_id = "20990101T000000Z_g1typo"
+    _terminal_pre_pr_run(sup, run_id, queue_id=entry.queue_id)
+    _park_in_manifest(root, "g1-window", run_id, entry.queue_id)
+    app.state.launcher._config["trios"]["kimi"]["mcp_profile"] = "nnoe"
+
+    response = client.post("/api/maintenance/resume", json={"suspend_id": "g1-window"}, headers=_MAINTENANCE_AUTH)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    [item] = body["runs"]
+    assert item["ok"] is False, item
+    assert "nnoe" in (item["error"] or "") and entry.queue_id in (item["error"] or ""), item
+    # Refused: nothing was reserved (no new owner with a live command) and the manifest keeps it.
+    from lh_harness.launcher import maintenance_manifest_path
+
+    assert maintenance_manifest_path(root, "g1-window").exists()
+    owner = sup.owner(run_id)
+    assert owner.get("command") == ["stale"] and owner.get("pid") == 999_999, owner
+
+
+def test_g1_maintenance_resume_of_an_old_entry_and_old_record_is_today(monkeypatch, tmp_path: Path) -> None:
+    """Guard (green on both sides): old entry (trio names no profile) AND old record -> the
+    maintenance resume is exactly today's default path: no profile flag, no reservation pin."""
+    client, _app, sup, entry, root = _maintenance_app(monkeypatch, tmp_path, {"kimi": {"agent": "claude_code", "model": "kimi-k3"}})
+    run_id = "20990101T000000Z_g1old"
+    _terminal_pre_pr_run(sup, run_id, queue_id=entry.queue_id)
+    _park_in_manifest(root, "g1-window", run_id, entry.queue_id)
+
+    response = client.post("/api/maintenance/resume", json={"suspend_id": "g1-window"}, headers=_MAINTENANCE_AUTH)
+
+    assert response.status_code == 200, response.text
+    assert [item["ok"] for item in response.json()["runs"]] == [True], response.text
+    owner = sup.owner(run_id)
+    assert _argv_profile_flags(owner) == []
+    assert _reserved_role_profiles(owner) == {"manager": None, "executor": None, "auditor": None}
