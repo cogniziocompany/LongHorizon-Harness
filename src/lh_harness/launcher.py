@@ -765,6 +765,42 @@ def _launch_role_configs(
     return configs
 
 
+def queue_entry_role_profiles(
+    entry: QueueEntry,
+    trios: dict[str, Any],
+) -> dict[str, dict[str, str]] | None:
+    """The per-role MCP profile pins a launch of ``entry`` would carry, or None.
+
+    easybutt0n-440 (PR 286 review, B-2).  The resume side of the launcher's
+    own launch rule: the SAME ``_role_configs`` precedence ``_launch`` uses
+    (manager/executor take the trio's ``mcp_profile``, the auditor takes
+    ``auditor_mcp_profile`` when set, else it; the trio's per-role agent/model
+    overrides ride along), run over the merged trios the launcher holds THIS
+    pass, so "the entry's profile" means exactly what launching that entry now
+    would put on the run.  Only the ``mcp_profile`` field is kept, per role.
+
+    Returns None when the entry's trio names no profile (an old entry, a null
+    trio profile, the literal ``default`` = the built-in default, or a trio
+    that is not configured) -- "the entry names none".  A padded, blank,
+    wrongly typed or unknown trio profile is the ONE parser's ``ValueError``
+    (``_profile_set``), exactly as a launch of that entry would refuse it.
+    """
+    trio = trios.get(getattr(entry, "trio", "")) if isinstance(trios, dict) else None
+    if not isinstance(trio, dict):
+        return None
+    specs = _role_configs(
+        str(trio.get("agent") or "codex"),
+        trio.get("model"),
+        trio.get("mcp_profile"),
+        trio.get("auditor_mcp_profile"),
+        role_overrides=_trio_role_overrides(trio),
+    )
+    pins: dict[str, dict[str, str]] = {
+        role: {"mcp_profile": spec["mcp_profile"]} for role, spec in specs.items() if spec.get("mcp_profile")
+    }
+    return pins or None
+
+
 def _now() -> float:
     return time.time()
 

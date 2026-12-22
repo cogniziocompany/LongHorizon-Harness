@@ -1541,6 +1541,47 @@ def _queue_run_map(
     return mapping
 
 
+def _queue_entry_profile_resolver(
+    queue_store: QueueStore | PgQueueStore | None,
+    launcher: Any | None,
+) -> Callable[[dict[str, Any]], dict[str, Any] | None] | None:
+    """The resume-time hook that names a run's queue entry's MCP profile.
+
+    easybutt0n-440 (PR 286 review, B-2).  Installed on the supervisor by the
+    resume route.  Given the owner record of a run that carries no profile, it
+    reads the entry the record came from (``queue_id``) out of the store this
+    API owns and returns the per-role profile pins a launch of that entry
+    would carry NOW -- ``launcher.queue_entry_role_profiles`` over the merged
+    trios the launcher holds this pass (settings-DB rows over the bootstrap
+    config).  None when there is no store, no launcher, no ``queue_id``, no
+    such entry, or the entry's trio names no profile: "the entry names none".
+
+    A profile the entry names that the ONE parser refuses (unknown, padded,
+    blank, wrongly typed) propagates as the parser's ``ValueError`` -- the
+    supervisor wraps it into the resume refusal; nothing here defaults it.
+    A store failure reads as "no entry" (the resume keeps today's path for
+    an unlinked record) rather than failing the resume.
+    """
+    if queue_store is None or launcher is None:
+        return None
+    from ..launcher import queue_entry_role_profiles
+
+    def _resolve(owner: dict[str, Any]) -> dict[str, Any] | None:
+        queue_id = str(owner.get("queue_id") or "")
+        if not queue_id:
+            return None
+        try:
+            entry = queue_store.get(queue_id)
+        except Exception:
+            return None
+        if entry is None:
+            return None
+        trios = getattr(launcher, "_config", {}).get("trios", {})
+        return queue_entry_role_profiles(entry, trios if isinstance(trios, dict) else {})
+
+    return _resolve
+
+
 def _time_limit_view(queue_link: dict[str, Any], now: float) -> dict[str, Any] | None:
     """``{minutes, expires_at, remaining_seconds}`` for a limited run, else None."""
 
@@ -4622,6 +4663,17 @@ def create_app(
                     )
                 except Exception:
                     pass
+            # easybutt0n-440 (PR 286 review, B-2): a run whose owner record
+            # carries no mcp_profile (a pre-PR record) consults, on resume, the
+            # queue entry it came from -- the entry this API owns.  The entry's
+            # profile (its trio's, by the launcher's own per-role precedence)
+            # is used for BOTH the reservation and the worker argv, never the
+            # default; an entry naming a nonexistent profile is refused with
+            # the reason (the ValueError below -> 409).  A record that carries
+            # a profile never reaches this hook.
+            supervisor._queue_profile_resolver = _queue_entry_profile_resolver(
+                queue_store, launcher
+            )
             created = supervisor.resume(
                 run_id,
                 mode=mode,
