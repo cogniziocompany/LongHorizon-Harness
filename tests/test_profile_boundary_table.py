@@ -216,18 +216,34 @@ def _layer_web_api(value: Any, role: str, *, tmp: Path, monkeypatch: pytest.Monk
         if role != RUN_LEVEL:
             body["roles"] = {role: {"mcp_profile": value}}
     try:
+        present = "mcp_profile" in body if role == RUN_LEVEL else role in (body.get("roles") or {}) and "mcp_profile" in (body.get("roles") or {}).get(role, {})
         if role == RUN_LEVEL:
-            out = _body_text(body.get("mcp_profile"), field="mcp_profile", max_chars=64) or None
+            out = _body_text(body.get("mcp_profile"), field="mcp_profile", max_chars=64, strip=False)
         else:
             raw = (body.get("roles") or {}).get(role, {})
             out = raw.get("mcp_profile")
             if out is not None:
-                out = _body_text(out, field=f"roles.{role}.mcp_profile", max_chars=64) or None
+                out = _body_text(out, field=f"roles.{role}.mcp_profile", max_chars=64, strip=False)
+        # the server: a missing key or null reads as unset; "" written stays "" for the parser
+        out = None if (out == "" and not present) else out
     except Exception as exc:  # HTTPException on base
         raise Refused(str(getattr(exc, "detail", exc))) from exc
-    if out is None:
-        return "UNSET"
-    return f"KNOWN:{out}"
+    # what create_run does with what the body gave: the supervisor's normaliser
+    # (the ONE parser at the supervisor boundary) decides known / refused.
+    role_configs = {r: {} for r in ALL_ROLES}
+    if out is not None and role != RUN_LEVEL:
+        role_configs[role]["mcp_profile"] = out  # type: ignore[assignment]
+    try:
+        resolved = _normalise_role_configs(
+            role_configs, agent="claude_code", model="m",
+            mcp_profile=out if role == RUN_LEVEL else None,
+        )
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
+    if role == RUN_LEVEL:
+        return _run_level_effect(resolved)
+    got = _spec_profile(resolved, role)
+    return "UNSET" if got is MISSING else f"KNOWN:{got}"
 
 
 def _layer_supervisor(value: Any, role: str, *, tmp: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
@@ -235,7 +251,9 @@ def _layer_supervisor(value: Any, role: str, *, tmp: Path, monkeypatch: pytest.M
     role_configs: dict[str, dict[str, Any]] | None
     mcp_profile: Any = None
     if role == RUN_LEVEL:
-        role_configs = None
+        # no per-role flag: empty role specs, so the cell shows what the run-level
+        # value alone makes of every role (inheritance), through the normaliser
+        role_configs = {r: {} for r in ALL_ROLES}
         mcp_profile = value if value is not MISSING else None
     else:
         role_configs = {r: {} for r in ALL_ROLES}
@@ -415,6 +433,17 @@ def _mini_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _worker_parser_outcome(flag: Any, role: str) -> Any:
+    """What the worker's own pre-start check (``_build_agent``) does with a flag value."""
+    if flag is None:
+        return "UNSET"
+    try:
+        mcp_profiles.parse_profile_value(role, flag, source="worker argv")
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
+    return flag
+
+
 def _layer_worker_rebuild(value: Any, role: str, *, tmp: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     """``cli._public_role_configs_from_args``: the flag the worker argv carries ->
     the rebuilt role spec (the reservation check + the profile the role runs with).
@@ -435,7 +464,7 @@ def _layer_worker_rebuild(value: Any, role: str, *, tmp: Path, monkeypatch: pyte
     if role == RUN_LEVEL:
         # the run-level flag is what every role resolves to (``_resolve_role_option``)
         effective = {
-            r: cli._resolve_role_option(args, r, "mcp_profile") for r in ALL_ROLES
+            r: _worker_parser_outcome(cli._resolve_role_option(args, r, "mcp_profile"), r) for r in ALL_ROLES
         }
         outs = set(effective.values())
         if outs == {None}:
@@ -538,6 +567,28 @@ def _entry(trio: str = "kimi", workspace: str = "./w") -> QueueEntry:
     )
 
 
+class _isolated_cell:
+    """A layer may pin env (state root, project config) for its own cell; nothing it
+    pins may leak into the next cell, or a profile a cell defines becomes "known"
+    to every later layer.  Environment names are snapshotted by NAME only; values
+    are restored without ever being printed."""
+
+    def __enter__(self) -> None:
+        import os
+
+        self._saved = {k: os.environ[k] for k in list(os.environ) if k.startswith("LH_HARNESS_")}
+        self._cwd = os.getcwd()
+
+    def __exit__(self, *exc: object) -> None:
+        import os
+
+        for k in list(os.environ):
+            if k.startswith("LH_HARNESS_") and k not in self._saved:
+                del os.environ[k]
+        os.environ.update(self._saved)
+        os.chdir(self._cwd)
+
+
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     """No gateway key, no web-default profile, no project config, no user profiles
@@ -583,7 +634,7 @@ def test_profile_value_boundary_table(tmp_path: Path, monkeypatch: pytest.Monkey
                     continue
                 cell_dir = tmp_path / vid / layer_name / role
                 cell_dir.mkdir(parents=True, exist_ok=True)
-                with SpawnGuard() as guard:
+                with _isolated_cell(), SpawnGuard() as guard:
                     try:
                         raw = layer(value, role, tmp=cell_dir, monkeypatch=monkeypatch)
                         outcome = _classify(raw)
@@ -594,6 +645,9 @@ def test_profile_value_boundary_table(tmp_path: Path, monkeypatch: pytest.Monkey
                         continue
                     except Refused as refusal:
                         outcome = f"REFUSED:{refusal.text}"
+                    except ValueError as exc:
+                        # the ONE parser's refusal type: a refusal carrying the reason
+                        outcome = f"REFUSED:{exc}"
                     except Exception as exc:  # any other escape is a fall-through shape
                         outcome = f"FELL_THROUGH:{type(exc).__name__}:{exc}"
                 spawn_total += len(guard.calls)
