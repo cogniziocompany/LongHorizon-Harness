@@ -38,6 +38,7 @@ from .control_bus import (
     _read_json_file,
     _read_jsonl,
 )
+from ..run_event_types import assert_event_type_is_not_reserved
 from .lifecycle import (
     ACTIVE_STATUSES,
     MAX_RESUME_EPOCH,
@@ -1317,6 +1318,11 @@ class RunSupervisor:
         before it is appended.
         """
 
+        # easybutt0n-450: the supervisor writes parking provenance only; the
+        # harness's ruling is refused here like at every other ledger writer.
+        # Checked outside the swallow-all below so a refusal is a real error.
+        assert_event_type_is_not_reserved(event_type)
+        assert_event_type_is_not_reserved((payload or {}).get("type"))
         try:
             logs = self._run_logs_dir(run_id)
             role_dir = logs / "role_orchestration"
@@ -2186,6 +2192,7 @@ class RunSupervisor:
         resume: bool = False,
         queue_id: str | None = None,
         trio: str | None = None,
+        attempt: int = 1,
     ) -> list[str]:
         # Always launch through the interpreter that owns this supervisor.
         # A PATH lookup can select an older globally installed console script
@@ -2228,6 +2235,11 @@ class RunSupervisor:
             command.append(f"--queue-id={queue_id}")
         if trio:
             command.append(f"--trio={trio}")
+        # easybutt0n-450: the queue entry's attempt, so the worker stamps it on
+        # every check_result and verification event.  Only passed when the
+        # launcher supplied a real counter; a direct launch keeps the default.
+        if attempt and int(attempt) > 1:
+            command.append(f"--attempt={int(attempt)}")
         for role in _ROLE_KEYS:
             spec = (role_configs or {}).get(role)
             if not spec:
@@ -2240,6 +2252,17 @@ class RunSupervisor:
             if spec.get("mcp_profile"):
                 command.append(f"--{role}-mcp-profile={spec['mcp_profile']}")
         return command
+
+    @staticmethod
+    def _owner_attempt(owner: dict[str, Any]) -> int:
+        # easybutt0n-450: the owner record's attempt counter, falling back to
+        # 1 for records written before the field existed (or by a corrupt
+        # value) so a resume never stamps a bogus attempt.
+        try:
+            value = int((owner or {}).get("attempt") or 1)
+        except (TypeError, ValueError):
+            return 1
+        return value if value > 0 else 1
 
     def create_run(
         self,
@@ -2268,6 +2291,9 @@ class RunSupervisor:
         queue_id: str | None = None,
         trio: str | None = None,
         work_origin: dict[str, Any] | None = None,
+        # easybutt0n-450: the queue entry's attempt, forwarded to the worker
+        # as ``--attempt``.  Direct launches leave it at 1.
+        attempt: int = 1,
     ) -> dict[str, Any]:
         """Create one worker, replaying a durable result for request retries."""
 
@@ -2292,6 +2318,7 @@ class RunSupervisor:
                 queue_id=queue_id,
                 trio=trio,
                 work_origin=work_origin,
+                attempt=attempt,
             )
         request = {
             "task": task,
@@ -2389,6 +2416,7 @@ class RunSupervisor:
                 _idempotency_fingerprint=fingerprint,
                 queue_id=queue_id,
                 trio=trio,
+                attempt=attempt,
             )
             self._write_idempotency(
                 path,
@@ -2434,6 +2462,7 @@ class RunSupervisor:
         queue_id: str | None = None,
         trio: str | None = None,
         work_origin: dict[str, Any] | None = None,
+        attempt: int = 1,
     ) -> dict[str, Any]:
         if self.attached_only:
             raise ValueError("this API is attached to an existing worker and cannot create runs")
@@ -2490,6 +2519,7 @@ class RunSupervisor:
                 queue_id=queue_id,
                 trio=trio,
                 work_origin=work_origin,
+                attempt=attempt,
             )
 
     def _create_run_once_reserved(
@@ -2520,6 +2550,7 @@ class RunSupervisor:
         queue_id: str | None = None,
         trio: str | None = None,
         work_origin: dict[str, Any] | None = None,
+        attempt: int = 1,
     ) -> dict[str, Any]:
         workspace_path.mkdir(parents=True, exist_ok=True)
         # Re-resolve after mkdir: a pre-existing symlink or a concurrently
@@ -2574,6 +2605,7 @@ class RunSupervisor:
             workspace_base_mode=workspace_base_mode,
             queue_id=queue_id,
             trio=trio,
+            attempt=attempt,
         )
         started_at = time.time()
         # Reserve the run before launching a process.  This closes the orphan
@@ -2618,6 +2650,13 @@ class RunSupervisor:
             reservation["queue_id"] = str(queue_id)[:100]
         if trio:
             reservation["trio"] = str(trio)[:100]
+        # easybutt0n-450: durable attempt counter, so an in-place resume keeps
+        # stamping the same attempt on its events as the original launch.
+        try:
+            attempt_value = int(attempt or 1)
+        except (TypeError, ValueError):
+            attempt_value = 1
+        reservation["attempt"] = attempt_value if attempt_value > 0 else 1
         # easybutt0n-17: the optional, record-only work-origin block, copied
         # from the queue entry onto the run.  It records WHERE the work came
         # from (a YouTrack ticket, a goal-board item, an ops chore) so a
@@ -3792,6 +3831,9 @@ class RunSupervisor:
             # continue, exactly like the workspace-base mode above.
             queue_id=str(owner.get("queue_id")) if owner.get("queue_id") else None,
             trio=str(owner.get("trio")) if owner.get("trio") else None,
+            # easybutt0n-450: keep the attempt counter across an in-place
+            # continue, exactly like the queue provenance above.
+            attempt=self._owner_attempt(owner),
             resume=True,
         )
         reservation = {
