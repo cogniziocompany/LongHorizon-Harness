@@ -52,7 +52,12 @@ from .restart_recovery import (
 )
 from .settings_store import SettingsStore, active_runtime, open_from_environment, trio_role_overrides
 from .supervisor.lifecycle import ACTIVE_STATUSES, TERMINAL_STATUSES, canonical_lifecycle_status
-from .supervisor.service import _ROLE_KEYS, auditor_read_only_violation, role_profile_refusal
+from .supervisor.service import (
+    _ROLE_KEYS,
+    auditor_read_only_violation,
+    is_profile_refusal,
+    role_profile_refusal,
+)
 from .workspace_guard import (
     WorkspaceBaseError,
     prepare_workspace_base,
@@ -509,20 +514,46 @@ def _trio_role_overrides(trio: dict[str, Any]) -> dict[str, dict[str, str]]:
     return overrides
 
 
-def _profile_set(value: object) -> str | None:
-    """Normalise a trio/profile value to a name, or None when "not set".
+def _profile_set(value: object, *, source: str = "queue trio mcp_profile") -> str | None:
+    """Parse a trio/profile value through the ONE parser, or None when unset.
 
-    easybutt0n-440: ``None``, an empty/blank string and the literal ``default``
-    all mean "no trio-level choice", so such a trio keeps producing exactly
-    the role specs, reservation and worker command it produced before the
-    profile round-trip existed.
+    easybutt0n-440 (PR 286 review, B1/B2): the value goes through
+    ``mcp_profiles.parse_profile_value`` -- a padded name, a blank string, a
+    list, a number or a boolean is a REFUSAL (``ValueError``), never trimmed
+    and never read as "not set".  Only a missing field (``None`` here) is
+    unset.  The literal ``default`` is a known name the caller treats as "no
+    trio-level override": the trio explicitly wrote ``default`` and the run
+    gets the built-in ``default`` -- the same role specs, reservation and
+    worker command it produced before the profile round-trip existed.  That is
+    an explicit choice, not a fall-through: nothing else lands there.
     """
-    if not isinstance(value, str):
-        return None
-    name = value.strip()
-    if not name or name == "default":
+    from .mcp_profiles import _UNSET, parse_profile_value
+
+    if value is None:
+        value = _UNSET
+    name = parse_profile_value("trio", value, source=source)
+    if name is None or name == "default":
         return None
     return name
+
+
+def launcher_known_profile_names() -> tuple[str, ...]:
+    """The profile names the LAUNCHER checks against (easybutt0n-440, B5).
+
+    The SAME source the worker resolves against: ``mcp_profiles.known_profile_names``,
+    which reads built-ins, user profiles and the project config through the one
+    ``resolve_run_config_path`` (``LH_HARNESS_PROJECT_CONFIG`` included).
+    """
+    from .mcp_profiles import known_profile_names
+
+    return known_profile_names()
+
+
+def project_config_profile_source() -> str:
+    """Human-readable name of the project config both sides read (B5 refusals)."""
+    from .mcp_profiles import project_config_source
+
+    return project_config_source()
 
 
 def _trio_is_all_none(trio: dict[str, Any]) -> bool:
@@ -1034,20 +1065,36 @@ class Launcher:
     def _project_role_mcp_profile(role: str) -> str | None:
         """Return ``[run.roles.<role>] mcp_profile`` from the project config.
 
-        The same cwd-relative path ``_load_project_queue_config`` already
-        resolves; unreadable/missing config reads as unset.  Task 234: the
-        pre-burn auditor check honours this binding so a deployment can fix
-        the auditor's profile in config without touching the trio profiles.
+        easybutt0n-440 (PR 286 review, B5): read from the SAME project config
+        the worker reads -- ``config.resolve_run_config_path()``, so
+        ``LH_HARNESS_PROJECT_CONFIG`` and the node-level file are honoured
+        exactly as the worker's argparse defaults honour them.  Before, this
+        hard-coded ``./.lh-harness/config.toml`` and silently ignored the
+        explicit variable.  Task 234: the pre-burn auditor check honours this
+        binding so a deployment can fix the auditor's profile in config
+        without touching the trio profiles.
+
+        The value is returned RAW (B1: never trimmed here); the parser in
+        the caller's check refuses a padded or blank one.  Missing or null
+        reads as unset.  A profile the config DOES name is read through the
+        ONE parser (``config._profile_name``): a padded, blank or unknown name
+        raises ``ProjectConfigError`` naming the key, and that refusal
+        propagates -- it is never turned into "unset" here (B4).  Only a
+        config that cannot be read at all reads as unset.
         """
 
+        from .config import ProjectConfigError, resolve_run_config_path
+
         try:
-            project = load_run_defaults(PROJECT_CONFIG_PATH)
+            project = load_run_defaults(resolve_run_config_path())
+        except ProjectConfigError:
+            raise
         except Exception:
             return None
         value = project.get(f"{role}_mcp_profile")
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-        return None
+        if value is None or not isinstance(value, str):
+            return None
+        return value
 
     @property
     def stall_fired(self) -> bool:
@@ -2171,7 +2218,7 @@ class Launcher:
         if config_auditor_profile:
             auditor_spec["mcp_profile"] = config_auditor_profile
         elif auditor_mcp_profile:
-            auditor_spec["mcp_profile"] = str(auditor_mcp_profile).strip()
+            auditor_spec["mcp_profile"] = str(auditor_mcp_profile)
         # easybutt0n-440 (PR 286 review, CHANGES): FAIL CLOSED on the MCP
         # profile.  A profile name requested for ANY role -- manager,
         # executor or auditor -- that is not a known profile (typo, wrong
@@ -2186,7 +2233,17 @@ class Launcher:
         # refusal, so the entry FAILS with the reason on the entry and in a
         # service event, and no attempt is burned on a retry.
         profile_refusal = role_profile_refusal(role_configs, agent=agent, model=model, mcp_profile=None)
-        if profile_refusal is not None and "refusing unknown mcp_profile" in profile_refusal:
+        # easybutt0n-440 (PR 286 review, B4): the PROJECT-CONFIG auditor profile
+        # is checked here too, BEFORE anything starts, like every other role --
+        # over the same spec the read-only check below already resolves.  And
+        # EVERY profile refusal counts (``is_profile_refusal``), not only the
+        # unknown-name wording: a padded, blank or mistyped profile in the
+        # project config is refused here, never launched.
+        if profile_refusal is None and config_auditor_profile is not None:
+            profile_refusal = role_profile_refusal(
+                {"auditor": auditor_spec}, agent=agent, model=model, mcp_profile=None
+            )
+        if profile_refusal is not None and is_profile_refusal(profile_refusal):
             self._fail_permanently(entry, profile_refusal)
             return False
         refusal = auditor_read_only_violation(

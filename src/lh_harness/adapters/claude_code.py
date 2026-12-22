@@ -95,7 +95,13 @@ class ClaudeCodeAdapter(CommandAgentAdapter):
         # an explicit MCP config (plugin, --*-mcp-config or the env override)
         # would otherwise be injected alongside it -- never silently run a
         # role that asked for no tools with a tools-bearing config.
-        if mcp_profile == "none" and mcp_config:
+        # easybutt0n-440 (PR 286 review, B1): compare the PARSED name, never the
+        # raw value -- a padded ``none `` is refused by the parser (in
+        # ``cli._build_agent`` before this adapter is built) and would never
+        # match here; this guard still holds for any other caller.
+        from ..mcp_profiles import parse_profile_value
+
+        if parse_profile_value(role, mcp_profile, source="claude_code adapter") == "none" and mcp_config:
             raise ValueError(
                 f"MCP profile 'none' for role {role!r} cannot be applied: an explicit "
                 f"MCP config ({mcp_config}) would still be injected; refusing to run "

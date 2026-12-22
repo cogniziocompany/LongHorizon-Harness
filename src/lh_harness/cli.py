@@ -2954,13 +2954,20 @@ def _explicit_role_profiles(args: argparse.Namespace) -> dict[str, str]:
     flags = getattr(args, "_role_mcp_profile_flags", None)
     if not isinstance(flags, dict):
         return {}
+    from .mcp_profiles import parse_profile_value
+
     explicit: dict[str, str] = {}
     for role in ("manager", "executor", "auditor"):
         if not flags.get(f"{role}_mcp_profile"):
             continue
         value = getattr(args, f"{role}_mcp_profile", None)
-        if isinstance(value, str) and value.strip():
-            explicit[role] = value.strip()
+        # easybutt0n-440 (PR 286 review, B1/B2): the flag's value is returned
+        # RAW through the ONE parser -- never trimmed here, and a blank on
+        # the flag is a written blank the parser refuses (only argparse's
+        # None default, i.e. no value, is unset).
+        name = parse_profile_value(role, value, source=f"--{role}-mcp-profile")
+        if name is not None:
+            explicit[role] = name
     return explicit
 
 
@@ -3221,22 +3228,22 @@ def _build_agent(
     # ``Unknown agent`` branch, so a future adapter cannot inherit the drop.
     # The refusal names the role, the agent and the fact that ``none`` is
     # valid only with claude_code.
-    if mcp_profile is not None and str(mcp_profile).strip() == "none" and name != "claude_code":
+    # easybutt0n-440 (PR 286 review, B1/B2): the worker's own pre-start check
+    # runs the value through the ONE parser.  It refuses a padded name, a
+    # blank, a wrongly typed value or an unknown name (so a hand-built worker
+    # argv can never be renamed onto ``default``), and returns the PARSED
+    # name -- ``none`` is compared as that parsed name, never as the raw
+    # argv string (no later code compares a raw value).
+    from .mcp_profiles import parse_profile_value
+
+    parsed_profile = parse_profile_value(role, mcp_profile, source="worker argv")
+    if parsed_profile == "none" and name != "claude_code":
         raise ValueError(
             f"refusing to start role {role} with mcp_profile none for agent {name!r}: "
             "only claude_code can honour profile none (no MCP tools); "
             f"agent {name!r} would silently ignore it and run with tools. "
             "Bind the role to claude_code or give it a profile that agent supports."
         )
-    # Item 1 at the worker: a profile name passed on the worker command line
-    # that is not a known profile refuses to start here too (the same
-    # shared check the resolver, supervisor and launcher apply), so a
-    # hand-built worker argv can never be renamed onto ``default``.
-    from .mcp_profiles import unknown_profile_refusal
-
-    unknown = unknown_profile_refusal(role, mcp_profile)
-    if unknown is not None:
-        raise ValueError(unknown)
     if name == "codex":
         from .adapters.codex import CodexAdapter
 

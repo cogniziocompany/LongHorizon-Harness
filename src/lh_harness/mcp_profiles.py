@@ -274,6 +274,11 @@ def _load_user_profiles() -> dict[str, McpProfile]:
         return {}
     profiles: dict[str, McpProfile] = {}
     for name, spec in data.items():
+        if isinstance(name, str) and (name != name.strip() or not name):
+            # easybutt0n-440 (B1/B2): a profile defined under a padded or blank
+            # name can never be addressed; refuse the file rather than silently
+            # keeping a name the parser would refuse by value.
+            raise ValueError(f"refusing user mcp profile name {name!r}: a profile name must not carry leading, trailing or embedded whitespace, and must not be blank")
         if not isinstance(spec, dict) or not isinstance(name, str):
             continue
         servers = spec.get("servers")
@@ -296,9 +301,17 @@ def _load_user_profiles() -> dict[str, McpProfile]:
 
 
 def _load_project_profiles(path: Path | str | None) -> dict[str, McpProfile]:
-    """Load project-level profiles from .lh-harness/config.toml [run.mcp_profiles.<name>]."""
+    """Load project-level profiles from the project config [run.mcp_profiles.<name>].
+
+    easybutt0n-440 (B5): with no explicit path the project config is resolved the
+    same way every run default is (``config.resolve_run_config_path``), so
+    ``LH_HARNESS_PROJECT_CONFIG`` is honoured here exactly as the worker's
+    argparse defaults honour it.
+    """
     if path is None:
-        path = Path(".lh-harness/config.toml")
+        from .config import resolve_run_config_path
+
+        path = resolve_run_config_path()
     source = Path(path)
     if not source.is_file():
         return {}
@@ -317,6 +330,11 @@ def _load_project_profiles(path: Path | str | None) -> dict[str, McpProfile]:
         return {}
     profiles: dict[str, McpProfile] = {}
     for name, spec in raw_profiles.items():
+        if isinstance(name, str) and (name != name.strip() or not name):
+            # easybutt0n-440 (B1/B2): a profile defined under a padded or blank
+            # name can never be addressed; refuse the file rather than silently
+            # keeping a name the parser would refuse by value.
+            raise ValueError(f"refusing project mcp profile name {name!r}: a profile name must not carry leading, trailing or embedded whitespace, and must not be blank")
         if not isinstance(spec, dict) or not isinstance(name, str):
             continue
         servers = spec.get("servers")
@@ -338,20 +356,27 @@ def _load_project_profiles(path: Path | str | None) -> dict[str, McpProfile]:
     return profiles
 
 
-def _web_default_profile(role: str | None = None) -> str | None:
-    """Read a web-default env profile name.
+def _web_default_profile_entry(role: str | None = None) -> tuple[str, str | None]:
+    """Read a web-default env profile name: ``(env name, raw value or None)``.
 
     Web-default envs are exposed for the public role names (manager, executor,
-    auditor), not the internal sub-roles.
+    auditor), not the internal sub-roles.  easybutt0n-440 (B1): the value is
+    returned RAW -- never trimmed here -- so the parser refuses a padded name
+    instead of silently accepting it.  An absent variable is unset.  A variable
+    set to the empty string is ALSO unset for the environment only: ``VAR=``
+    is the shell's spelling of "remove the setting" (it cannot carry null), and
+    it was unset before this change; every other written value reaches the
+    parser as written.
     """
     if role:
         public_role = _public_role(role)
         env_name = f"LH_HARNESS_WEB_DEFAULT_{public_role.upper()}_MCP_PROFILE"
-        value = os.environ.get(env_name)
-        if value:
-            return value.strip() or None
-    value = os.environ.get("LH_HARNESS_WEB_DEFAULT_MCP_PROFILE")
-    return value.strip() if value else None
+        if env_name in os.environ:
+            return env_name, os.environ[env_name] or None
+    name = "LH_HARNESS_WEB_DEFAULT_MCP_PROFILE"
+    if name in os.environ:
+        return name, os.environ[name] or None
+    return name, None
 
 
 def _public_role(role: str) -> str:
@@ -383,6 +408,15 @@ def known_profile_names(
     the refusal text both read this one list, so a refusal always names the
     same set the resolver would have accepted.  Order is stable (built-ins
     first, as declared), duplicates dropped.
+
+    easybutt0n-440 (PR 286 review, B5): with no explicit path the project
+    profiles are read from the ONE project-config resolution every other
+    run default uses (``config.resolve_run_config_path``:
+    ``LH_HARNESS_PROJECT_CONFIG``, then ``./.lh-harness/config.toml``, then
+    the node-level file next to the runs root).  The launcher, the worker
+    argv and the resolver therefore read the SAME source; before, this
+    function hard-coded ``./.lh-harness/config.toml`` and silently ignored
+    ``LH_HARNESS_PROJECT_CONFIG``.
     """
     names: list[str] = []
     for source in (
@@ -396,13 +430,96 @@ def known_profile_names(
     return tuple(names)
 
 
+def project_config_source() -> str:
+    """Human-readable name of the project config the known names are read from.
+
+    Names the variable when ``LH_HARNESS_PROJECT_CONFIG`` is set, so a refusal
+    that names both sources (B5) can say where each side read from.
+    """
+    explicit = os.environ.get("LH_HARNESS_PROJECT_CONFIG", "").strip()
+    if explicit:
+        return f"project config LH_HARNESS_PROJECT_CONFIG={explicit}"
+    return f"project config {_project_config_default_display()}"
+
+
+def _project_config_default_display() -> str:
+    try:
+        from .config import resolve_run_config_path
+
+        return str(resolve_run_config_path())
+    except Exception:  # noqa: BLE001 - display only
+        return ".lh-harness/config.toml"
+
+
+def parse_profile_value(
+    role: str,
+    value: object,
+    *,
+    source: str,
+    project_config_path: Path | str | None = None,
+) -> str | None:
+    """THE parser of a profile value (easybutt0n-440, PR 286 review B1/B2/B5).
+
+    Every layer -- web API, supervisor, launcher, worker argv, project and
+    user config, retry, continue, resume -- calls this one function and acts
+    on exactly one of three outcomes:
+
+      * ``None``  -- UNSET.  Only a missing field (``_UNSET``) or JSON
+        ``None`` is unset.  Nothing else is.
+      * a ``str`` -- a KNOWN profile name, returned byte for byte as written.
+      * raises ``ValueError`` -- a REFUSAL carrying the reason.
+
+    Refused, never trimmed, never defaulted: a padded name (any leading or
+    trailing whitespace, tab included -- B1), a blank string, a list, a
+    number, a boolean (B2), a typo, a wrong case.  Nothing that somebody
+    wrote ever becomes ``default`` (or ``none``) by falling through.
+
+    The literal ``default`` is a known built-in name and is returned as
+    such -- it is NOT special-cased here; the caller decides what a known
+    name means for its layer (the resolver treats it as the built-in
+    ``default`` profile, as before).
+    """
+    if value is _UNSET or value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, str):
+        raise ValueError(
+            f"refusing mcp_profile {value!r} ({type(value).__name__}) for role {role} from {source}: "
+            "a profile name must be a string; known profiles: none (no MCP servers) or a named profile"
+        )
+    if value != value.strip(" \t\r\n\f\v") or any(ch.isspace() for ch in value):
+        raise ValueError(
+            f"refusing mcp_profile {value!r} for role {role} from {source}: "
+            "a profile name must not carry leading, trailing or embedded whitespace "
+            "(padded names are refused, never trimmed); no fallback"
+        )
+    if not value:
+        raise ValueError(
+            f"refusing mcp_profile {value!r} for role {role} from {source}: "
+            "a blank profile name is not 'not set'; only a missing field or null is unset. "
+            "Write a known profile name or omit the field"
+        )
+    known = known_profile_names(project_config_path)
+    if value not in known:
+        raise ValueError(
+            f"refusing unknown mcp_profile {value!r} for role {role} from {source}: "
+            f"it is not a known profile (typo, wrong case or removed); "
+            f"no fallback. Known profiles: {known}"
+        )
+    return value
+
+
+#: The sentinel a caller passes for a MISSING field (distinct from JSON ``None``,
+#: which is also unset -- both are, and nothing else is).
+_UNSET = object()
+
+
 def unknown_profile_refusal(
     role: str,
     requested: object,
     *,
     project_config_path: Path | str | None = None,
 ) -> str | None:
-    """The fail-closed refusal for a requested profile name that is unknown, else None.
+    """The fail-closed refusal for a requested profile value, else None.
 
     easybutt0n-440 (PR 286 review, CHANGES): a profile name requested for a
     role that is not a known profile -- a typo, a wrong case, a profile
@@ -412,30 +529,18 @@ def unknown_profile_refusal(
     documents.  Wrong case is a refusal, not a silent correction: nothing
     here folds case.
 
-    "Not set" (``None`` / ``""``) and the literal ``default`` are NOT a
-    requested name and keep today's behaviour: they return ``None``.  The
-    text names the role, the requested name and every known profile, and is
-    the one wording the resolver, the supervisor, the launcher and the
-    worker all surface.
+    easybutt0n-440 (PR 286 review, B1/B2): the request goes through the ONE
+    parser (``parse_profile_value``).  Only ``None`` (a missing field / JSON
+    null) is "not set"; a blank string, a padded name, a list, a number or a
+    boolean is a refusal.  The text names the role, the requested value and
+    every known profile, and is the one wording the resolver, the supervisor,
+    the launcher and the worker all surface.
     """
-    if requested is None:
-        return None
-    if not isinstance(requested, str):
-        return (
-            f"refusing mcp_profile {requested!r} for role {role}: a profile name must be a string; "
-            "known profiles: none (no MCP servers) or a named profile"
-        )
-    name = requested.strip()
-    if not name or name == "default":
-        return None
-    known = known_profile_names(project_config_path)
-    if name in known:
-        return None
-    return (
-        f"refusing unknown mcp_profile {name!r} for role {role}: "
-        f"it is not a known profile (typo, wrong case or removed); "
-        f"no fallback. Known profiles: {known}"
-    )
+    try:
+        parse_profile_value(role, requested, source="request", project_config_path=project_config_path)
+    except ValueError as exc:
+        return str(exc)
+    return None
 
 
 def list_available_profiles(
@@ -503,12 +608,40 @@ def resolve_profile(
     built-in ``default`` / ``audit`` carry tools, and a quiet fallback to
     them is the worst failure for a trio that reads confidential documents.
     See ``unknown_profile_refusal``; "not set" and ``default`` are unchanged.
+
+    easybutt0n-440 (PR 286 review, B1/B2): EVERY written candidate at EVERY
+    precedence level -- the two overrides, both config spellings and the
+    web-default env -- goes through the ONE parser (``parse_profile_value``).
+    A refusal at any level raises; a candidate that reads as unset lets the
+    next level decide; the built-in default applies only when NOTHING was
+    written.  Nothing written ever becomes ``default`` (or ``none``) by
+    falling through.
     """
     config = config or {}
-    for requested in (role_profile, run_profile):
-        refusal = unknown_profile_refusal(role, requested, project_config_path=project_config_path)
-        if refusal is not None:
-            raise ValueError(refusal)
+    # easybutt0n-440 (B1/B2): every WRITTEN candidate goes through the ONE
+    # parser first.  A refusal anywhere in the chain refuses the resolution --
+    # a padded name, a blank, a list, a number or a boolean is never skipped
+    # over to let the next candidate (or the built-in default) win.
+    written: list[tuple[str, str]] = []  # (source label, raw value)
+    if role_profile is not None:
+        written.append((f"API/CLI role override for {role}", role_profile))
+    if run_profile is not None:
+        written.append(("API/CLI run-level override", run_profile))
+    roles_config = config.get("roles", {}) if isinstance(config, dict) else {}
+    if isinstance(roles_config, dict):
+        role_config = roles_config.get(role, {})
+        if isinstance(role_config, dict) and "mcp_profile" in role_config:
+            written.append((f"config [run.roles.{role}]", role_config["mcp_profile"]))
+    if isinstance(config, dict) and "mcp_profile" in config:
+        written.append(("config run.mcp_profile", config["mcp_profile"]))
+    # Per-role web-default takes precedence over global web-default.
+    public_role = _public_role(role)
+    env_name, env_value = _web_default_profile_entry(role)
+    if env_value is None:
+        env_name, env_value = _web_default_profile_entry(None)
+    if env_value is not None:
+        written.append((f"env {env_name}", env_value))
+
     user_profiles = _load_user_profiles()
     project_profiles = _load_project_profiles(project_config_path)
     all_profiles: dict[str, McpProfile] = {}
@@ -518,62 +651,19 @@ def resolve_profile(
         for name, profile in profiles.items():
             all_profiles.setdefault(name, profile)
 
-    candidates: list[tuple[str, str]] = []
-    if role_profile:
-        candidates.append((role_profile, f"API/CLI role override for {role}"))
-    if run_profile:
-        candidates.append((run_profile, "API/CLI run-level override"))
-
-    roles_config = config.get("roles", {}) if isinstance(config, dict) else {}
-    if isinstance(roles_config, dict):
-        role_config = roles_config.get(role, {})
-        if isinstance(role_config, dict) and role_config.get("mcp_profile"):
-            candidates.append((str(role_config["mcp_profile"]), f"config [run.roles.{role}]"))
-    if config.get("mcp_profile"):
-        candidates.append((str(config["mcp_profile"]), "config run.mcp_profile"))
-
-    # Per-role web-default takes precedence over global web-default.
-    public_role = _public_role(role)
-    env_default = _web_default_profile(role)
-    global_default = _web_default_profile()
-    if env_default:
-        # If env_default came from the per-role env, say so; otherwise it came
-        # from the global env.
-        per_role_env_name = f"LH_HARNESS_WEB_DEFAULT_{public_role.upper()}_MCP_PROFILE"
-        if os.environ.get(per_role_env_name):
-            env_reason = f"env {per_role_env_name}"
-        else:
-            env_reason = "env LH_HARNESS_WEB_DEFAULT_MCP_PROFILE"
-        candidates.append((env_default, env_reason))
-    elif global_default:
-        candidates.append((global_default, "env LH_HARNESS_WEB_DEFAULT_MCP_PROFILE"))
-
-    default_name = _default_profile_for_role(role)
-    candidates.append((default_name, "built-in default"))
-
-    requested_name: str | None = None
     resolved_name: str | None = None
     reason: str = ""
-    for name, src in candidates:
-        if requested_name is None:
-            requested_name = name
-        if name in all_profiles:
-            resolved_name = name
-            reason = src
-            break
+    for src, raw in written:
+        name = parse_profile_value(role, raw, source=src, project_config_path=project_config_path)
+        if name is None:
+            continue  # unset: the next candidate in the precedence chain
+        resolved_name = name
+        reason = src
+        break
 
     if resolved_name is None:
-        if requested_name is not None:
-            # An explicit candidate was requested but is not a known profile.
-            fallback = _default_profile_for_role(role)
-            resolved_name = fallback
-            reason = f"unknown profile {requested_name!r}; falling back to built-in {fallback}"
-        else:
-            resolved_name = "none"
-            reason = "no matching profile found"
-    elif requested_name != resolved_name:
-        # A higher-precedence candidate was unknown; the next candidate won.
-        reason = f"unknown profile {requested_name!r}; falling back to {resolved_name} ({reason})"
+        resolved_name = _default_profile_for_role(role)
+        reason = "built-in default"
 
     profile = all_profiles.get(resolved_name)
     if profile is None:

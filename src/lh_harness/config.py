@@ -826,7 +826,7 @@ def _flatten_queue_table(queue: dict[str, Any]) -> dict[str, Any]:
         normalized_trios[name] = {
             "agent": agent,
             "model": str(spec.get("model", "")).strip() or None,
-            "mcp_profile": str(spec.get("mcp_profile", "")).strip() or None,
+            "mcp_profile": _trio_profile(spec.get("mcp_profile")),
         }
         for role_key in sorted(_TRIO_ROLE_KEYS & set(spec)):
             role_value = str(spec.get(role_key, "")).strip()
@@ -1001,7 +1001,10 @@ def _flatten_run_table(run: dict[str, Any]) -> dict[str, Any]:
             raise ProjectConfigError("run.guard_exclude_paths must be an array of non-empty strings")
         defaults["guard_exclude_path"] = list(value)
     if "mcp_profile" in run:
-        defaults["mcp_profile"] = _string(run["mcp_profile"], "run.mcp_profile")
+        # easybutt0n-440 (B1/B2): the project config is a written value like any
+        # other; the ONE parser reads it (padded, blank, unknown -> refused with
+        # a reason naming the key, never trimmed and never falling back).
+        defaults["mcp_profile"] = _profile_name(run["mcp_profile"], "run.mcp_profile")
     if "allow_auditor_write_mcp" in run:
         defaults["allow_auditor_write_mcp"] = _boolean(
             run["allow_auditor_write_mcp"], "run.allow_auditor_write_mcp"
@@ -1038,7 +1041,7 @@ def _flatten_run_table(run: dict[str, Any]) -> dict[str, Any]:
                 values["reasoning_effort"], f"run.roles.{role}.reasoning_effort"
             )
         if "mcp_profile" in values:
-            defaults[f"{role}_mcp_profile"] = _string(
+            defaults[f"{role}_mcp_profile"] = _profile_name(
                 values["mcp_profile"], f"run.roles.{role}.mcp_profile"
             )
 
@@ -1082,6 +1085,26 @@ def _flatten_run_table(run: dict[str, Any]) -> dict[str, Any]:
             "run.context.tool_output_trimming_enabled",
         )
     return defaults
+
+
+def _profile_name(value: object, key: str) -> str:
+    """easybutt0n-440: read a written profile name through the ONE parser; the
+    parser's refusal is reported as a project-config error naming the key."""
+    from .mcp_profiles import parse_profile_value
+
+    name = parse_profile_value("run", value, source=f"project config {key}")
+    if name is None:
+        raise ProjectConfigError(f"{key} must be a known profile name (got null)")
+    return name
+
+
+def _trio_profile(value: object) -> str | None:
+    """easybutt0n-440: a queue trio's mcp_profile, read through the ONE parser.
+    A missing/null field is unset; anything else is a known name or a refusal
+    naming the trio -- never trimmed, never blank-as-unset."""
+    from .mcp_profiles import parse_profile_value
+
+    return parse_profile_value("trio", value, source="queue trio mcp_profile")
 
 
 def _string(value: Any, name: str) -> str:

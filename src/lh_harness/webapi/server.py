@@ -1428,11 +1428,11 @@ def _optional_extra_rounds(value: Any) -> int | None:
     return value
 
 
-def _body_text(value: Any, *, field: str, required: bool = False, max_chars: int = 100_000) -> str:
+def _body_text(value: Any, *, field: str, required: bool = False, max_chars: int = 100_000, strip: bool = True) -> str:
     if value is None:
         text = ""
     elif isinstance(value, str):
-        text = value.strip()
+        text = value.strip() if strip else value
     else:
         raise HTTPException(status_code=422, detail=f"{field} must be a string")
     if required and not text:
@@ -3893,7 +3893,13 @@ def create_app(
             )
             if prompt_language not in {"en", "zh"}:
                 raise ValueError("prompt_language must be en or zh")
-            mcp_profile = _body_text(body.get("mcp_profile"), field="mcp_profile", max_chars=64) or None
+            # easybutt0n-440 (PR 286 review, B1/B2): the profile value is read
+            # RAW (never stripped here) and a blank is NOT turned into unset:
+            # the ONE parser in ``create_run`` decides -- a padded name, a
+            # blank, or a non-string is refused with the reason.  Only a
+            # missing field or JSON null is unset.
+            mcp_profile = _body_text(body.get("mcp_profile"), field="mcp_profile", max_chars=64, strip=False)
+            mcp_profile = None if mcp_profile == "" and "mcp_profile" not in body else mcp_profile
             youtrack_issue_id = _body_text(body.get("youtrack_issue_id"), field="youtrack_issue_id", max_chars=64) or None
             # Workspace branch guard: identical semantics to the queue
             # Launcher's launch path (task 195 / task 200).  A non-default

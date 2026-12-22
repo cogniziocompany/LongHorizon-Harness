@@ -172,6 +172,16 @@ def _normalise_role_configs(
     resolution against the deployment's gateway key and project config.
     """
 
+    from ..mcp_profiles import parse_profile_value
+
+    # easybutt0n-440 (B1/B2/B3): the run-level profile is parsed ONCE here, at
+    # the supervisor boundary, whatever the roles carry -- so a bad run-level
+    # value is refused even when every role has its own value, and even when
+    # there are no role configs at all.  The parsed name (not the raw value)
+    # is what the roles inherit below.
+    run_profile_name = (
+        parse_profile_value("run", mcp_profile, source="mcp_profile") if mcp_profile is not None else None
+    )
     if value is None:
         return {}
     if not isinstance(value, dict):
@@ -219,13 +229,23 @@ def _normalise_role_configs(
                     f"roles.{role}.agent {role_agent} does not accept a reasoning effort"
                 )
             result[role]["reasoning_effort"] = role_effort
-        raw_mcp_profile = raw.get("mcp_profile")
-        if raw_mcp_profile is None and mcp_profile:
-            raw_mcp_profile = mcp_profile
-        if raw_mcp_profile is not None:
-            if not isinstance(raw_mcp_profile, str) or not raw_mcp_profile.strip():
-                raise ValueError(f"roles.{role}.mcp_profile must be a non-empty string")
-            result[role]["mcp_profile"] = raw_mcp_profile.strip()
+        # easybutt0n-440 (PR 286 review, B1/B2): the role's own value, else the
+        # run-level one, goes through the ONE parser.  A missing field and null
+        # are unset; a padded, blank, list, number or boolean value is a
+        # refusal naming the role and the field -- never trimmed, never
+        # coerced.  The run-level ``mcp_profile`` is applied per role here
+        # exactly as before (a role's own value wins), and it is ALSO kept on
+        # the run record (``reservation["mcp_profile"]``) so retry / continue
+        # can re-apply it (B3).
+        raw_mcp_profile = raw.get("mcp_profile", _UNSET_PROFILE)
+        if raw_mcp_profile is _UNSET_PROFILE or raw_mcp_profile is None:
+            # absent, or JSON null (also unset): the run-level value decides,
+            # exactly the precedence used before (null is not a written name)
+            raw_mcp_profile = run_profile_name if run_profile_name is not None else _UNSET_PROFILE
+        if raw_mcp_profile is not _UNSET_PROFILE:
+            name = parse_profile_value(role, raw_mcp_profile, source=f"roles.{role}.mcp_profile")
+            if name is not None:
+                result[role]["mcp_profile"] = name
         # Resolve just enough to enforce the auditor read-only rule.  A dummy
         # gateway key keeps non-none profiles from being coerced to "none".
         from ..mcp_profiles import resolve_profile
@@ -244,6 +264,18 @@ def _normalise_role_configs(
     return result
 
 
+#: Sentinel for "the field is absent" at the supervisor boundary: the parser's
+#: own ``mcp_profiles._UNSET`` (one sentinel, one meaning: absent IS unset).
+#: Imported lazily like every ``mcp_profiles`` import in the supervisor stack.
+def _unset_profile() -> object:
+    from ..mcp_profiles import _UNSET
+
+    return _UNSET
+
+
+_UNSET_PROFILE = _unset_profile()
+
+
 def role_profile_refusal(
     role_configs: object,
     *,
@@ -259,9 +291,12 @@ def role_profile_refusal(
     call would raise.  Two refusals qualify, both about the MCP profile:
 
     * an auditor bound to a non-read-only profile (the task-234 rule);
-    * a profile name requested for ANY role that is not a known profile
-      (``mcp_profiles.unknown_profile_refusal``): typo, wrong case, removed
-      -- never renamed to the built-in ``default`` / ``audit``.
+    * any profile VALUE the ONE parser refuses (``mcp_profiles.parse_profile_value``):
+      a padded name, a blank string, a list / number / boolean, a typo, a
+      wrong case, a removed profile -- never renamed to the built-in
+      ``default`` / ``audit`` and never trimmed (PR 286 review, B4: before,
+      only the unknown-name wording was recognised here, so a padded or
+      blank profile refused by the normaliser did not stop the launcher).
 
     Anything else ``_normalise_role_configs`` raises (a bad agent, a bad
     model) is not a profile refusal and is left to ``create_run`` as before.
@@ -278,9 +313,35 @@ def role_profile_refusal(
         )
     except ValueError as exc:
         message = str(exc)
-        if ("is not read-only" in message and "auditor" in message) or "refusing unknown mcp_profile" in message:
+        if is_profile_refusal(message):
             return message
     return None
+
+
+def _owner_run_profile(owner: dict[str, Any]) -> str | None:
+    """The run-level ``mcp_profile`` an owner record carries, or None when unset.
+
+    easybutt0n-440 (PR 286 review, B3).  An old record without the key, and
+    a record with JSON null, both read as unset.  Any other value is returned
+    RAW -- the parser (``_normalise_role_configs``) decides what it is.
+    """
+    value = owner.get("mcp_profile")
+    if value is None:
+        return None
+    return value  # type: ignore[return-value]
+
+
+def is_profile_refusal(message: str) -> bool:
+    """True for every MCP-profile refusal text the parser / normaliser raise.
+
+    easybutt0n-440 (PR 286 review, B4): the launcher's pre-start check used to
+    recognise only the unknown-name wording, so a padded, blank or wrongly
+    typed profile refused by ``_normalise_role_configs`` was NOT recognised
+    as a profile refusal and the launcher fell through to ``create_run``.
+    Every profile refusal carries ``mcp_profile``; the auditor read-only rule
+    names the auditor.  Both spellings are profile refusals.
+    """
+    return "mcp_profile" in message or ("is not read-only" in message and "auditor" in message)
 
 
 def auditor_read_only_violation(
@@ -3721,6 +3782,12 @@ class RunSupervisor:
                     if isinstance(owner.get("role_configs"), dict)
                     else None
                 ),
+                # easybutt0n-440 (PR 286 review, B3): the run-level profile
+                # recorded on the owner record reaches the new run exactly as
+                # it reached the first one -- also when no per-role flag was
+                # given.  Parsed by ``_normalise_role_configs`` like any
+                # other value.
+                mcp_profile=_owner_run_profile(owner),
                 workspace=workspace,
                 max_rounds=_resume_round_budget(owner, extra_rounds),
                 prompt_language=(
@@ -3785,11 +3852,16 @@ class RunSupervisor:
             str(owner.get("reasoning_effort")) if isinstance(owner.get("reasoning_effort"), str) else None
         )
         reasoning_effort = normalise_reasoning_effort(reasoning_effort) or None
+        # easybutt0n-440 (PR 286 review, B3): the run-level profile from the
+        # owner record is re-applied here -- also when no per-role flag was
+        # given -- so the continued run's worker argv carries it again.
+        run_profile = _owner_run_profile(owner)
         resolved_role_configs = _normalise_role_configs(
             role_configs,
             agent=agent,
             model=model,
             reasoning_effort=reasoning_effort,
+            mcp_profile=run_profile,
         )
         max_rounds = _resume_round_budget(owner, extra_rounds)
         workspace_path = self._resolve_workspace(workspace)
@@ -3821,6 +3893,7 @@ class RunSupervisor:
                 str(owner.get("prompt_language")) if owner.get("prompt_language") in {"en", "zh"} else "en"
             ),
             reasoning_effort=reasoning_effort,
+            mcp_profile=run_profile,
             # Task 201: a resumed run keeps the mode the guard chose at its
             # original launch (carried in the owner record), so a later
             # reader can still tell whether the round-zero workspace was
