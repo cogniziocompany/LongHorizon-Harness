@@ -113,13 +113,29 @@ def _entry(trio: str = "kimi", workspace: str = "./w") -> QueueEntry:
 
 
 def _default_trio_variants() -> dict[str, dict[str, Any]]:
+    """The "not set" spellings that keep today's byte-identical specs.
+
+    easybutt0n-440 (PR 286 review, B2): the former ``profile_empty`` variant
+    (``mcp_profile = ""``) is no longer a "not set" spelling -- a blank is a
+    value somebody wrote and the ONE parser refuses it (see
+    ``test_blank_trio_profile_is_refused_not_a_default_trio``).  Only an
+    absent key and null are unset."""
     base = {"agent": "claude_code", "model": "kimi-k3"}
     return {
         "profile_None": {**base, "mcp_profile": None},
-        "profile_empty": {**base, "mcp_profile": ""},
         "profile_default": {**base, "mcp_profile": "default"},
         "profile_absent": dict(base),
     }
+
+
+def test_blank_trio_profile_is_refused_not_a_default_trio(tmp_path: Path) -> None:
+    """easybutt0n-440 (PR 286 review, B2): ``mcp_profile = ""`` on a trio is
+    REFUSED by the ONE parser with the reason -- it is not a default trio
+    (the old fall-through) and it never reaches the reservation or a worker
+    argv."""
+    with pytest.raises(ValueError, match="blank profile name is not 'not set'"):
+        _pipeline(tmp_path / "profile_empty", {"agent": "claude_code", "model": "kimi-k3", "mcp_profile": ""})
+    assert list(tmp_path.glob("harness-runs/*/control/owner.json")) == []
 
 
 def _pipeline(tmp: Path, trio: dict[str, Any], run_id: str = "r-golden") -> tuple[dict, dict, list[str]]:
@@ -252,10 +268,8 @@ def test_none_profile_generates_and_injects_no_mcp_config(tmp_path: Path, monkey
     [
         ("none", "audit", "audit", "none"),          # auditor_mcp_profile beats mcp_profile
         ("none", None, "none", "none"),              # auditor inherits the trio profile
-        ("none", "", "none", "none"),                # "" is "not set" (D1)
         ("none", "default", "none", "none"),         # "default" is "not set" (D1)
         (None, "audit", "audit", None),              # auditor-only profile; others default
-        ("", "audit", "audit", None),
         ("default", "audit", "audit", None),
         ("audit", None, "audit", "audit"),
     ],
@@ -266,6 +280,22 @@ def test_role_profile_precedence(mcp_profile: Any, auditor_mcp_profile: Any, exp
         want = expected_auditor if role == "auditor" else expected_other
         assert spec.get("mcp_profile") == want, (role, spec)
         assert set(spec) <= {"agent", "model", "mcp_profile"} and spec["agent"] == "claude_code" and spec["model"] == "kimi-k3"
+
+
+@pytest.mark.parametrize(
+    ("mcp_profile", "auditor_mcp_profile"),
+    [
+        ("none", ""),     # was ("none", "", "none", "none"): "" was "not set" (D1)
+        ("", "audit"),    # was ("",  "audit", "audit", None): "" was "not set" (D1)
+    ],
+)
+def test_role_profile_precedence_blank_is_refused_not_unset(mcp_profile: Any, auditor_mcp_profile: Any) -> None:
+    """easybutt0n-440 (PR 286 review, B2): the two former ``""`` rows of the
+    precedence table above.  A blank is a value somebody WROTE -- refused by
+    the ONE parser with the reason, never read as "not set" (that fall-through
+    is exactly what B2 closes); only a missing field or null is unset."""
+    with pytest.raises(ValueError, match="blank profile name is not 'not set'"):
+        _role_configs("claude_code", "kimi-k3", mcp_profile, auditor_mcp_profile)
 
 
 def test_per_role_override_reaches_only_its_role_on_the_worker_command(tmp_path: Path) -> None:
@@ -691,17 +721,24 @@ def test_worker_keeps_none_for_claude_code(tmp_path: Path, monkeypatch: pytest.M
 
 
 def test_unset_empty_and_default_profiles_keep_todays_behaviour() -> None:
-    """Items 1 and 2 never touch the 'not set' spellings: ``None``, ``""`` and
-    the literal ``default`` produce exactly today's specs -- no field, no
-    refusal -- for every role, and the supervisor accepts them."""
+    """Items 1 and 2 never touch the 'not set' spellings: ``None`` and the
+    literal ``default`` produce exactly today's specs -- no field, no
+    refusal -- for every role, and the supervisor accepts them.
+
+    easybutt0n-440 (PR 286 review, B2): ``""`` is no longer a "not set"
+    spelling -- a blank is a value somebody wrote and is REFUSED by the ONE
+    parser, never read as unset (that fall-through is exactly what B2
+    closes).  Only a missing field or null is unset."""
     from lh_harness.mcp_profiles import resolve_profile
 
-    for value in (None, "", "default"):
+    for value in (None, "default"):
         specs = _role_configs("claude_code", "kimi-k3", value, value)
         assert all("mcp_profile" not in s for s in specs.values()), value
         resolved = _normalise_role_configs(specs, agent="claude_code", model="kimi-k3", mcp_profile=None)
         assert resolved == specs, value
         assert auditor_read_only_violation(resolved, agent="claude_code", model="kimi-k3") is None, value
+    with pytest.raises(ValueError, match="blank profile name is not 'not set'"):
+        _role_configs("claude_code", "kimi-k3", "", "")
     # And the resolver's own default path is untouched.
     for role in _ROLES:
         assert resolve_profile(role, gateway_key="k").name in {"default", "audit"}

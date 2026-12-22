@@ -166,10 +166,13 @@ def test_resolve_unknown_profile_refuses_instead_of_falling_back(clear_mcp_gatew
             resolve_profile("manager", **kwargs)
         message = str(excinfo.value)
         assert "manager" in message and "Known profiles:" in message
-    # Unset / empty / default keep today's resolution.
+    # Unset / default keep today's resolution.
     assert resolve_profile("manager", run_profile=None).name == "default"
-    assert resolve_profile("manager", run_profile="").name == "default"
     assert resolve_profile("manager", run_profile="default").name == "default"
+    # easybutt0n-440 (PR 286 review, B2): a BLANK string is a value somebody
+    # wrote, not "not set" -- refused with the reason, never defaulted.
+    with pytest.raises(ValueError, match="blank profile name is not 'not set'"):
+        resolve_profile("manager", run_profile="")
 
 
 def test_auditor_read_only_refusal(clear_mcp_gateway_env, fake_key) -> None:
