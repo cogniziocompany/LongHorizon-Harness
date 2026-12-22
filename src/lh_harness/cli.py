@@ -132,6 +132,38 @@ class _CliArgumentParser(argparse.ArgumentParser):
         self._last_error_message = message  # type: ignore[attr-defined]
         super().error(message)
 
+    def parse_args(self, args=None, namespace=None):  # type: ignore[override]
+        # easybutt0n-440: remember which per-role ``--<role>-mcp-profile``
+        # flags were actually written on the command line.  Argparse leaves
+        # no trace of that afterwards: a flag whose value equals the
+        # project-config default fills the identical Namespace attribute as
+        # no flag at all, and the role rebuild must treat those two cases
+        # differently (the reservation carries ``mcp_profile`` only when the
+        # launcher passed it).  Only the presence is recorded, on every
+        # subparser, before argparse fills in defaults.
+        presence = self._role_profile_flag_presence(args or [])
+        parsed = super().parse_args(args, namespace)
+        setattr(parsed, "_role_mcp_profile_flags", presence)
+        return parsed
+
+    @staticmethod
+    def _role_profile_flag_presence(argv: list[str] | None) -> dict[str, bool]:
+        """Which per-role ``--<role>-mcp-profile`` flags are written on ``argv``.
+
+        ``--flag=v`` and ``--flag v`` both count; a longer option that merely
+        shares the prefix (``--flag-x``) does not.  Only the top-level
+        subcommand argv is scanned, so a flag that belongs to another
+        subparser is never mistaken for the ``run`` one.
+        """
+        presence: dict[str, bool] = {}
+        items = list(argv or [])
+        for role, _, _ in _ROLE_OPTIONS:
+            flag = _flag(role, "mcp-profile")
+            presence[f"{role}_mcp_profile"] = any(
+                item == flag or item.startswith(flag + "=") for item in items
+            )
+        return presence
+
 
 def _flag(prefix: str, suffix: str) -> str:
     return f"--{prefix.replace('_', '-')}-{suffix}"
@@ -691,7 +723,7 @@ def main(argv: list[str] | None = None) -> int:
         formatter_class=_HelpFormatter,
     )
     parser.add_argument("-V", "--version", action="version", version=f"lh-harness {__version__}")
-    sub = parser.add_subparsers(dest="command")
+    sub = parser.add_subparsers(dest="command", parser_class=_CliArgumentParser)
 
     def add_command(name: str, help_text: str) -> argparse.ArgumentParser:
         # Every subcommand repeats the homepage/issues epilog so the links show
@@ -1148,13 +1180,11 @@ def main(argv: list[str] | None = None) -> int:
         if config_error is not None:
             parser.error(str(config_error))
         _apply_repeatable_defaults(args, run_defaults)
-        # easybutt0n-440: remember the per-role profile values argparse filled
-        # from project config, so the role rebuild can tell a flag the
-        # launcher actually passed (``--<role>-mcp-profile=X``) from a value
-        # the worker inherited from its own environment. Only the former may
-        # enter the rebuilt role spec: the reservation carries the field
-        # solely when the launcher set it.
-        _record_role_profile_defaults(args, run_defaults)
+        # easybutt0n-440: the per-role ``--<role>-mcp-profile`` presence
+        # recorded by ``_CliArgumentParser.parse_args`` is the only carrier of
+        # "the launcher passed it"; the role rebuild reads that, never the
+        # resolved value (a config default fills the same attribute).
+        _record_role_profile_flags(args)
         # Boolean config fields need an explicit attribute because argparse
         # did not create a flag for them, but downstream agent construction
         # expects a value on `args`.
@@ -2650,20 +2680,18 @@ def _apply_repeatable_defaults(args: argparse.Namespace, run_defaults: dict[str,
         setattr(args, name, list(configured) if isinstance(configured, list) else [])
 
 
-def _record_role_profile_defaults(args: argparse.Namespace, run_defaults: dict[str, object]) -> None:
-    """Pin the per-role ``mcp_profile`` values argparse took from project config.
+def _record_role_profile_flags(args: argparse.Namespace) -> None:
+    """Guarantee ``args`` carries the per-role profile-flag presence map.
 
-    easybutt0n-440: ``--<role>-mcp-profile`` defaults to
-    ``[run.roles.<role>] mcp_profile`` when the flag is absent, so a worker
-    launched without the flag would otherwise look identical to one whose
-    launcher passed the profile explicitly. ``_public_role_configs_from_args``
-    compares against this snapshot to rebuild the role spec's ``mcp_profile``
-    field only for an explicitly passed flag.
+    easybutt0n-440: ``_CliArgumentParser.parse_args`` records which
+    ``--<role>-mcp-profile`` flags were written on the worker command line
+    under ``args._role_mcp_profile_flags``.  A namespace built any other way
+    has none, which ``_explicit_role_profiles`` reads as "no flag passed" for
+    every role, so only the parser's record can ever add ``mcp_profile`` to a
+    rebuilt role spec.
     """
-    defaults: dict[str, object] = {}
-    for role, _, _ in _ROLE_OPTIONS:
-        defaults[f"{role}_mcp_profile"] = run_defaults.get(f"{role}_mcp_profile")
-    setattr(args, "_role_mcp_profile_defaults", defaults)
+    if not hasattr(args, "_role_mcp_profile_flags"):
+        setattr(args, "_role_mcp_profile_flags", {})
 
 
 def _resolve_guard_exclude_paths(
@@ -2913,23 +2941,26 @@ def _public_role_configs_from_args(
 def _explicit_role_profiles(args: argparse.Namespace) -> dict[str, str]:
     """Per-role MCP profiles passed explicitly on the worker command line.
 
-    easybutt0n-440: a role's ``mcp_profile`` is explicit when its argparse
-    value is set and differs from the project-config default the parser would
-    have filled in without the flag (recorded by
-    ``_record_role_profile_defaults``). When that snapshot is absent (a
-    hand-built ``Namespace`` in tests, or a non-``run`` entry point) every
-    set per-role value counts as explicit, matching the historical reading
-    of the attribute.
+    easybutt0n-440: explicit means the ``--<role>-mcp-profile`` flag was
+    present on the worker command line -- including when its value equals
+    the project-config default argparse would have filled without it, since
+    the launcher emitted the flag exactly because the reservation carries
+    the field.  Presence is recorded by ``_CliArgumentParser.parse_args``
+    in ``args._role_mcp_profile_flags``; a namespace without that record
+    (a hand-built ``Namespace``, a non-``run`` entry point) rebuilds no
+    profile, which is the pre-round-trip behaviour.  The no-flag path is
+    byte-identical to before: no field is added.
     """
-    recorded = getattr(args, "_role_mcp_profile_defaults", None)
+    flags = getattr(args, "_role_mcp_profile_flags", None)
+    if not isinstance(flags, dict):
+        return {}
     explicit: dict[str, str] = {}
     for role in ("manager", "executor", "auditor"):
+        if not flags.get(f"{role}_mcp_profile"):
+            continue
         value = getattr(args, f"{role}_mcp_profile", None)
-        if not isinstance(value, str) or not value.strip():
-            continue
-        if isinstance(recorded, dict) and value == recorded.get(f"{role}_mcp_profile"):
-            continue
-        explicit[role] = value.strip()
+        if isinstance(value, str) and value.strip():
+            explicit[role] = value.strip()
     return explicit
 
 
