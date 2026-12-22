@@ -95,6 +95,16 @@ from .worktrees import (
     prune_worktrees,
     prune_worktrees_report,
 )
+from .closeout import (
+    CLOSEOUT_MARKER,
+    DEFAULT_RETENTION_DAYS,
+    SETTING_WORKSPACE_CLOSEOUT,
+    CloseoutConfig,
+    CloseoutResult,
+    closeout_config_from_runtime,
+    closeout_config_from_values,
+    closeout_workspace,
+)
 
 __all__ = [
     "DEFAULT_CONFIG",
@@ -138,4 +148,12 @@ __all__ = [
     "RunRetentionReport",
     "WorkTreeRetentionReport",
     "WorkspaceRetentionReport",
+    "CLOSEOUT_MARKER",
+    "DEFAULT_RETENTION_DAYS",
+    "SETTING_WORKSPACE_CLOSEOUT",
+    "CloseoutConfig",
+    "CloseoutResult",
+    "closeout_config_from_runtime",
+    "closeout_config_from_values",
+    "closeout_workspace",
 ]
