@@ -13,6 +13,13 @@ These tests pin the round-trip launcher -> reservation (``control/owner.json``)
 byte-identical default path, the old-reservation load, fail-closed ``none``,
 the record/snapshot projection, and an end-to-end queue launch with a stub
 worker.  Temp dirs only; no real worker is ever spawned.
+
+easybutt0n-440 (PR 286 review: CHANGES): the ``mcp_profile`` now FAILS CLOSED.
+An unknown, typo'd or wrong-case profile name is refused at the resolver, the
+launcher (before a run is reserved), the supervisor and the worker -- never
+renamed to ``default`` / ``audit``; ``none`` with any agent but claude_code is
+refused; a quota fallback never moves a ``none`` entry onto a tools-bearing
+trio.  See the fail-closed section below.
 """
 
 from __future__ import annotations
@@ -21,6 +28,7 @@ import argparse
 import asyncio
 import json
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -294,12 +302,6 @@ def test_literal_default_profile_is_reported_not_reinterpreted() -> None:
 def _parse(argv: list[str]) -> argparse.Namespace:
     """Parse a supervisor-built worker argv the way ``lh_harness run`` does,
     with NO project config so every argparse default is None."""
-    return _parse_with_config(argv, {})
-
-
-def _parse(argv: list[str]) -> argparse.Namespace:
-    """Parse a supervisor-built worker argv the way ``lh_harness run`` does,
-    with NO project config so every argparse default is None."""
     parser = cli._CliArgumentParser(prog="lh-harness")
     sub = parser.add_subparsers(dest="command", parser_class=cli._CliArgumentParser)
     run_parser = sub.add_parser("run")
@@ -460,19 +462,447 @@ def test_none_with_explicit_mcp_config_fails_before_any_config_is_written(tmp_pa
     assert list((run_dir / "harness" / "mcp").iterdir()) == []
 
 
-def test_unknown_profile_name_falls_back_to_builtin_not_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Document the one cannot-apply path the source has for ``none``: there is
-    none -- ``none`` is built-in (mcp_profiles._BUILTINS), so resolve_profile
-    can never fall away from it.  An UNKNOWN name falls back to the built-in
-    default (tools-bearing), which is why the launcher must never send one:
-    the pre-burn auditor guard below is the only launcher-side refusal."""
+# ---------------------------------------------------------------------------
+# easybutt0n-440 (PR 286 review, CHANGES): FAIL CLOSED.  A quiet fallback to
+# a tools-bearing profile is the worst failure for a trio that reads
+# confidential client documents.  Replaces the PR's earlier test that pinned
+# the unknown-name -> built-in ``default`` fallback as EXPECTED behaviour
+# (review Mutant B showed no test turned red when it was made).
+#
+# Items pinned below, at every layer that can refuse:
+#   1. UNKNOWN NAME REFUSES -- typo, wrong case, removed profile, for every
+#      role: the resolver never renames, the launcher refuses before a run is
+#      reserved, the supervisor refuses to reserve, the worker refuses to
+#      start.  No fallback to default or audit.  Wrong case = REFUSE.
+#   2. OTHER AGENTS REFUSE -- ``none`` with codex / opencode / deepseek /
+#      any future agent refuses to start; only claude_code can honour it.
+#      Enforced where the run starts (the worker's ``_build_agent``).
+#   3. FALLBACK TRIO -- a quota fallback never moves a ``none``-trio entry to
+#      a trio where any role is not ``none``.  No new state: the original
+#      stays ``failed`` (the quota failure), the successor ``pending`` in
+#      its provider backoff, both carrying WHY the hop was refused; it holds
+#      on every later tick.
+#   4. The refusal names the role, the requested profile and the known
+#      profiles, reaches the queue entry AND an event, and is permanent.
+# Unset / empty / ``default`` keep today's behaviour (pinned above and in
+# ``test_unset_empty_and_default_profiles_keep_todays_behaviour``).
+# ---------------------------------------------------------------------------
+
+_ROLES = ("manager", "executor", "auditor")
+# typo of ``none``, wrong case of ``none``, a name that never existed, and a
+# name that could have been removed from mcp_profiles.json.
+_UNKNOWN_NAMES = ("non", "NONE", "None", "NONEE", "no-such-profile", "removed-profile")
+_KNOWN_PROFILES = ("none", "audit", "default", "ops", "full", "graphify")
+_AGENTS_THAT_CANNOT_HONOUR_NONE = ("codex", "opencode", "deepseek_harness")
+
+
+def _known_profile_names() -> list[str]:
+    from lh_harness.mcp_profiles import list_available_profiles
+
+    return [p["name"] for p in list_available_profiles()]
+
+
+@pytest.mark.parametrize("role", _ROLES)
+@pytest.mark.parametrize("bad", _UNKNOWN_NAMES)
+def test_unknown_profile_name_is_never_resolved_to_another_profile(role: str, bad: str) -> None:
+    """Item 1 at the resolver: a requested name that is not a known profile is
+    NOT silently resolved to ``default`` / ``audit``.  ``resolve_profile`` is
+    the single place every layer defers to, so the refusal lives here."""
     from lh_harness.mcp_profiles import resolve_profile
 
-    unknown = resolve_profile("manager", role_profile="no-such-profile", gateway_key="test")
-    assert unknown.name != "none"
-    assert "unknown profile" in unknown.reason
-    none = resolve_profile("manager", role_profile="none", gateway_key=None)
-    assert none.name == "none"
+    with pytest.raises(ValueError) as excinfo:
+        resolve_profile(role, role_profile=bad, gateway_key="validation-only")
+    message = str(excinfo.value)
+    # Item 4: the reason names the role, the requested name and the known set.
+    assert role in message
+    assert bad in message
+    for known in _KNOWN_PROFILES:
+        assert known in message, (known, message)
+    assert "default" not in message.split("known")[0].lower() or "falling back" not in message.lower()
+
+
+@pytest.mark.parametrize("role", _ROLES)
+@pytest.mark.parametrize("bad", _UNKNOWN_NAMES)
+def test_supervisor_refuses_to_reserve_unknown_profile_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str, bad: str) -> None:
+    """Item 1 at the supervisor: ``create_run`` raises BEFORE a run is
+    reserved -- no run directory, no ``control/owner.json``, no spawn -- and
+    the reason is the fail-closed one, not the auditor read-only text."""
+    from lh_harness import worker_isolation
+
+    monkeypatch.setattr(worker_isolation, "probe_systemd_run", lambda: None)
+    monkeypatch.setattr(worker_isolation, "cgroup_subtree_writable", lambda *a, **k: False)
+    monkeypatch.setattr("lh_harness.supervisor.service.ensure_agent_available", lambda *a, **k: None, raising=False)
+
+    specs = {r: {"agent": "claude_code", "model": "kimi-k3"} for r in _ROLES}
+    specs[role]["mcp_profile"] = bad
+    sup = _StubWorkerSupervisor(tmp_path / "harness-runs", workspace_root=tmp_path)
+    with pytest.raises(ValueError) as excinfo:
+        sup.create_run(
+            task="t", agent="claude_code", model="kimi-k3", role_configs=specs,
+            workspace=str(tmp_path / "ws"), max_rounds=1, prompt_language="en", mcp_profile=None,
+        )
+    message = str(excinfo.value)
+    assert role in message and bad in message
+    assert "not read-only" not in message  # not the auditor-only guard
+    # Refused before a run was reserved.
+    assert list((tmp_path / "harness-runs").glob("*/control/owner.json")) == []
+    assert sup.launched == [] and sup._processes == {}
+
+
+@pytest.mark.parametrize("bad", _UNKNOWN_NAMES)
+def test_launcher_refuses_unknown_profile_before_reserving_a_run(tmp_path: Path, bad: str) -> None:
+    """Item 1 at the launcher: a trio whose profile is an unknown name is
+    refused pre-burn -- the entry never reaches ``create_run`` -- and the
+    refusal (item 4) names the role / requested / known profiles, lands on the
+    queue entry AND in a service event, and is permanent: no successor is
+    created, the attempt is not burned."""
+    root, store, supervisor = _launcher_fixture(tmp_path)
+    config = default_queue_config()
+    config["trios"]["kimi"] = {"agent": "claude_code", "model": "kimi-k3", "mcp_profile": bad}
+    launcher = Launcher(supervisor, store, queue_config=config)
+    entry = store.create(_launcher_entry(trio="kimi"))
+
+    asyncio.run(launcher.tick())
+
+    assert supervisor.created == []
+    updated = store.get(entry.queue_id)
+    assert updated is not None
+    # Permanent: the entry is failed (a successor would hit the identical
+    # refusal), not pending-and-retried forever.
+    assert updated.status == "failed", (updated.status, updated.skip_reasons)
+    assert updated.attempt == entry.attempt
+    reason = _refusal_text(updated)
+    assert role_named(reason) and bad in reason
+    for known in _KNOWN_PROFILES:
+        assert known in reason, (known, reason)
+    # Reaches an event with the same text.
+    assert any(ev["type"] == "queue.skipped" and reason in json.dumps(ev["payload"]) for ev in _service_events(root))
+    # No retry successor was created.
+    assert [e for e in store.list() if e.retry_of == entry.queue_id] == []
+
+
+def _launcher_fixture(tmp_path: Path) -> tuple[Path, QueueStore, "FakeSupervisor"]:
+    root = tmp_path / "runs"
+    root.mkdir(parents=True)
+    store = QueueStore(root)
+    return root, store, FakeSupervisor(root)
+
+
+def _launcher_entry(trio: str = "kimi") -> dict[str, Any]:
+    return {"name": "failclosed", "task": "t", "workspace": str(FakeSupervisor.WORKSPACE), "trio": trio, "priority": 0, "requested_by": "ci"}
+
+
+def _refusal_text(entry: QueueEntry) -> str:
+    return " | ".join([*(entry.skip_reasons or []), entry.reason or ""])
+
+
+def role_named(reason: str) -> bool:
+    return any(r in reason for r in _ROLES)
+
+
+def _service_events(root: Path) -> list[dict[str, Any]]:
+    path = root / "queue" / "service_events.jsonl"
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+class FakeSupervisor:
+    """Launcher stand-in (same shape as tests/webapi/test_launcher.py): records
+    ``create_run`` calls and launches; nothing is ever spawned."""
+
+    WORKSPACE = "./w"
+
+    def __init__(self, runs_root: Path) -> None:
+        self.runs_root = runs_root
+        self.created: list[dict[str, Any]] = []
+        self._statuses: dict[str, dict[str, Any]] = {}
+        self.fail_with: Exception | None = None
+
+    def list_run_items(self) -> list[dict[str, Any]]:
+        return []
+
+    def owner(self, run_id: str) -> dict[str, Any]:
+        return {}
+
+    def status(self, run_id: str) -> dict[str, Any]:
+        return self._statuses.get(run_id, {"status": "idle", "run_id": run_id})
+
+    def _run_logs_dir(self, run_id: str) -> Path:
+        return self.runs_root / run_id / "lh_harness"
+
+    def create_run(self, **kwargs: Any) -> dict[str, Any]:
+        if self.fail_with is not None:
+            raise self.fail_with
+        run_id = f"run-{uuid.uuid4().hex[:8]}"
+        self._statuses[run_id] = {"status": "running", "run_id": run_id}
+        result = {"id": run_id, "task": kwargs.get("task", ""), "status": "starting", "log_dir": str(self._run_logs_dir(run_id)), "owner": dict(kwargs)}
+        self.created.append(result)
+        return result
+
+
+@pytest.mark.parametrize("agent", _AGENTS_THAT_CANNOT_HONOUR_NONE)
+def test_worker_refuses_none_for_an_agent_that_cannot_honour_it(agent: str, tmp_path: Path) -> None:
+    """Item 2 at the worker: ``_build_agent`` is the one place the worker
+    builds each role's adapter.  ``none`` means NO MCP tools; codex, opencode
+    and deepseek silently drop the profile today and run WITH the gateway's
+    tools, so they must refuse to start, naming the agent and the role."""
+    for role in ("manager", "cli_executor", "cli_auditor"):
+        with pytest.raises(ValueError) as excinfo:
+            cli._build_agent(
+                agent, role=role, model=None, api_key=None, base_url=None,
+                workspace_path=str(tmp_path), prompt_dir=str(tmp_path), mcp_profile="none", task="t",
+                run_dir=str(tmp_path), run_id="r",
+            )
+        message = str(excinfo.value)
+        assert "none" in message and agent in message and role in message, message
+
+
+def test_worker_refuses_none_for_any_future_agent(tmp_path: Path) -> None:
+    """Item 2 is a deny-list by construction: an agent name that is not
+    claude_code is refused with ``none`` BEFORE the ``Unknown agent`` branch,
+    so a future adapter cannot inherit the silent drop."""
+    with pytest.raises(ValueError) as excinfo:
+        cli._build_agent(
+            "some_future_agent", role="manager", model=None, api_key=None, base_url=None,
+            workspace_path=str(tmp_path), prompt_dir=str(tmp_path), mcp_profile="none", task="t",
+        )
+    message = str(excinfo.value)
+    assert "none" in message and "some_future_agent" in message and "manager" in message, message
+    assert "Unknown agent" not in message
+
+
+def test_worker_keeps_none_for_claude_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The other side of item 2: claude_code CAN honour ``none`` and still
+    builds (it is the one adapter that renders no MCP config for ``none``)."""
+    monkeypatch.delenv("LH_HARNESS_CLAUDECODE_MCP_CONFIG", raising=False)
+    adapter = cli._build_agent(
+        "claude_code", role="cli_executor", model="m", api_key=None, base_url=None,
+        workspace_path=str(tmp_path), prompt_dir=str(tmp_path), mcp_profile="none", task="t",
+        run_dir=str(tmp_path), run_id="r",
+    )
+    assert isinstance(adapter, ClaudeCodeAdapter) and adapter.mcp_profile_name == "none"
+
+
+def test_unset_empty_and_default_profiles_keep_todays_behaviour() -> None:
+    """Items 1 and 2 never touch the 'not set' spellings: ``None``, ``""`` and
+    the literal ``default`` produce exactly today's specs -- no field, no
+    refusal -- for every role, and the supervisor accepts them."""
+    from lh_harness.mcp_profiles import resolve_profile
+
+    for value in (None, "", "default"):
+        specs = _role_configs("claude_code", "kimi-k3", value, value)
+        assert all("mcp_profile" not in s for s in specs.values()), value
+        resolved = _normalise_role_configs(specs, agent="claude_code", model="kimi-k3", mcp_profile=None)
+        assert resolved == specs, value
+        assert auditor_read_only_violation(resolved, agent="claude_code", model="kimi-k3") is None, value
+    # And the resolver's own default path is untouched.
+    for role in _ROLES:
+        assert resolve_profile(role, gateway_key="k").name in {"default", "audit"}
+
+
+# ---------------------------------------------------------------------------
+# Item 3: quota fallback never moves a ``none`` entry onto a tools-bearing trio
+# ---------------------------------------------------------------------------
+
+
+class _Clock:
+    def __init__(self, start: float) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _quota_config(dest: dict[str, Any]) -> dict[str, Any]:
+    none_trio = {"agent": "claude_code", "model": "m1", "mcp_profile": "none"}
+    return {
+        "trios": {"kimi": none_trio, "qwen": dest},
+        "capacity": {"kimi_max": 1, "qwen_max": 1, "poll_seconds": 1, "max_retries": 2, "quota_fallbacks": {"kimi": "qwen"}},
+    }
+
+
+def _quota_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dest: dict[str, Any], *, fail_with: Exception | None = None) -> tuple[Path, QueueStore, FakeSupervisor, Launcher]:
+    import lh_harness.launcher as launcher_module
+
+    monkeypatch.setattr(launcher_module, "_now", _Clock(1_790_000_000.0))
+    root, store, supervisor = _launcher_fixture(tmp_path)
+    if fail_with is not None:
+        supervisor.fail_with = fail_with
+    launcher = Launcher(supervisor, store, queue_config=_quota_config(dest), probe_open_pr=lambda *a, **k: None)
+    return root, store, supervisor, launcher
+
+
+@pytest.mark.parametrize(
+    "dest",
+    [
+        {"agent": "claude_code", "model": "m2", "mcp_profile": "default"},   # tools-bearing by name
+        {"agent": "claude_code", "model": "m2", "mcp_profile": "audit"},     # read-only but tools-bearing
+        {"agent": "claude_code", "model": "m2", "mcp_profile": "ops"},
+        {"agent": "claude_code", "model": "m2"},                              # unset -> worker default (tools)
+        {"agent": "claude_code", "model": "m2", "mcp_profile": "none", "auditor_mcp_profile": "audit"},  # one role not none
+        {"agent": "claude_code", "model": "m2", "mcp_profile": "audit", "auditor_mcp_profile": "none"},
+    ],
+    ids=["default", "audit", "ops", "unset", "auditor-not-none", "manager-executor-not-none"],
+)
+def test_quota_fallback_never_moves_a_none_entry_onto_a_tools_trio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dest: dict[str, Any]) -> None:
+    """Item 3: a provider-quota failure on a ``none`` trio whose configured
+    fallback trio has ANY role not ``none`` does not move the entry.  No new
+    state is invented -- the original stays ``failed`` with the quota failure
+    and its successor waits (``pending``, provider backoff) on the SAME
+    ``none`` trio -- and BOTH carry why the hop was refused, plus an event.
+
+    Base today: the hop is already not taken (``_quota_route`` compares the
+    profile fields), but silently: the successor waits with wait_reason
+    ``provider_rate_limit`` and NOTHING on the entry or in the events says
+    the configured fallback was refused for leaving ``none``."""
+    root, store, supervisor, launcher = _quota_env(tmp_path, monkeypatch, dest, fail_with=ConnectionError("provider 429 Too Many Requests"))
+    original = store.create(_launcher_entry(trio="kimi"))
+
+    asyncio.run(launcher.tick())
+
+    entries = store.list()
+    assert supervisor.created == []
+    # No move: nothing ever lands on the tools trio, nothing launched.
+    assert all(e.trio == "kimi" for e in entries), [(e.trio, e.status) for e in entries]
+    assert all(e.status != "launched" for e in entries)
+    failed = store.get(original.queue_id)
+    assert failed is not None and failed.status == "failed"
+    successors = [e for e in entries if e.retry_of == original.queue_id]
+    assert len(successors) == 1 and successors[0].status == "pending"
+    # The refused hop is visible on the waiting successor AND on the failed
+    # original: it names both trios and ``none``.
+    for e in (failed, successors[0]):
+        text = _refusal_text(e).lower()
+        assert "fallback" in text and "none" in text and "kimi" in text and "qwen" in text, (e.queue_id, e.reason, e.skip_reasons, e.wait_reason)
+    # And an event says so too.
+    assert any("fallback" in json.dumps(ev["payload"]).lower() and "none" in json.dumps(ev["payload"]) for ev in _service_events(root))
+
+
+def test_quota_fallback_still_moves_a_none_entry_to_a_none_trio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Item 3 does not over-refuse: a ``none`` -> ``none`` hop (same effective
+    profile on every role, different model) is still allowed, as before."""
+    dest = {"agent": "claude_code", "model": "m2", "mcp_profile": "none"}
+    root, store, supervisor, launcher = _quota_env(tmp_path, monkeypatch, dest, fail_with=ConnectionError("provider 429 Too Many Requests"))
+    store.create(_launcher_entry(trio="kimi"))
+
+    asyncio.run(launcher.tick())
+
+    successors = [e for e in store.list() if e.status == "pending"]
+    assert [e.trio for e in successors] == ["qwen"]
+    assert not any("fallback" in json.dumps(ev["payload"]).lower() and "refused" in json.dumps(ev["payload"]).lower() for ev in _service_events(root))
+
+
+def test_quota_fallback_refusal_holds_on_every_later_tick(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Item 4 for item 3: the refused hop holds on every later evaluation.
+    Across further ticks -- including a second quota failure of the
+    successor, which consults the route again -- nothing ever lands on the
+    tools trio, and the refusal stays readable on the waiting entry."""
+    dest = {"agent": "claude_code", "model": "m2", "mcp_profile": "default"}
+    root, store, supervisor, launcher = _quota_env(tmp_path, monkeypatch, dest, fail_with=ConnectionError("provider 429 Too Many Requests"))
+    store.create(_launcher_entry(trio="kimi"))
+
+    for _ in range(3):
+        asyncio.run(launcher.tick())
+    # Past the backoff window with the provider still failing: the successor
+    # is re-evaluated on its own ``none`` trio, fails the same way, and the
+    # route is consulted again for ITS successor.
+    monkeypatch.setattr(launcher_module_now(), "_now", _Clock(1_790_000_000.0 + 3 * 24 * 3600))
+    for _ in range(3):
+        asyncio.run(launcher.tick())
+
+    entries = store.list()
+    assert all(e.trio == "kimi" for e in entries), [(e.trio, e.status) for e in entries]
+    assert all(e.status != "launched" for e in entries)
+    assert supervisor.created == []
+    # Every re-evaluation of the hop left the same refusal, so the reason is
+    # still on the waiting entry (never silently replaced by a bare backoff
+    # label) -- permanent, no path onto the tools trio.
+    waiting = [e for e in entries if e.status == "pending"]
+    assert waiting, [(e.trio, e.status, e.attempt) for e in entries]
+    for e in waiting:
+        text = _refusal_text(e).lower()
+        assert "fallback" in text and "none" in text, (e.reason, e.skip_reasons, e.wait_reason)
+
+
+def launcher_module_now():
+    import lh_harness.launcher as launcher_module
+
+    return launcher_module
+
+
+# ---------------------------------------------------------------------------
+# Resume / retry keep ``none`` (the PR's (c)-5 and (c)-6, pinned so the fail
+# closed change never regresses them)
+# ---------------------------------------------------------------------------
+
+
+def test_retry_successor_keeps_the_none_trio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A plain (non-fallback) retry of a ``none``-trio entry relaunches on the
+    same ``none`` trio; the profile is re-read from the trio at launch."""
+    none_trio = {"agent": "claude_code", "model": "m1", "mcp_profile": "none"}
+    config = {"trios": {"kimi": none_trio, "qwen": dict(none_trio, model="m2")}, "capacity": {"kimi_max": 1, "qwen_max": 1, "poll_seconds": 1, "max_retries": 2}}
+    root, store, supervisor = _launcher_fixture(tmp_path)
+    # A transport-class (non-quota) failure: the successor is pending at once,
+    # so the next tick launches it.
+    supervisor.fail_with = ConnectionError("episode timed out")
+    launcher = Launcher(supervisor, store, queue_config=config, probe_open_pr=lambda *a, **k: None)
+    store.create(_launcher_entry(trio="kimi"))
+
+    asyncio.run(launcher.tick())
+
+    successors = [e for e in store.list() if e.status == "pending"]
+    assert [e.trio for e in successors] == ["kimi"]
+    assert successors[0].retry_of is not None and successors[0].attempt == 2
+    # And when it launches, the reservation carries ``none`` per role.
+    supervisor.fail_with = None
+    asyncio.run(launcher.tick())
+    owner = supervisor.created[-1]["owner"]
+    assert {r: s.get("mcp_profile") for r, s in owner["role_configs"].items()} == {"manager": "none", "executor": "none", "auditor": "none"}
+    assert owner["mcp_profile"] is None
+
+
+def test_resume_keeps_none_per_role(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A continue / resume re-normalises ``owner.role_configs`` and re-emits
+    the per-role profile flags: ``none`` survives the resume."""
+    from lh_harness import worker_isolation
+
+    monkeypatch.setattr(worker_isolation, "probe_systemd_run", lambda: None)
+    monkeypatch.setattr(worker_isolation, "cgroup_subtree_writable", lambda *a, **k: False)
+    monkeypatch.setattr("lh_harness.supervisor.service.ensure_agent_available", lambda *a, **k: None, raising=False)
+
+    none_trio = {"agent": "claude_code", "model": "kimi-k3", "mcp_profile": "none"}
+    _, resolved, _ = _pipeline(tmp_path / "p", none_trio, run_id="r-resume")
+    sup = _StubWorkerSupervisor(tmp_path / "harness-runs", workspace_root=tmp_path)
+    run_dir = sup.runs_root / "r-resume" / "control"
+    run_dir.mkdir(parents=True)
+    owner = {
+        "run_id": "r-resume", "state": "running", "supervisor_pid": 1, "started_at": 0.0, "task": "t",
+        "agent": "claude_code", "model": "kimi-k3", "role_configs": resolved, "max_rounds": 1,
+        "prompt_language": "en", "workspace": str(tmp_path / "ws"), "mcp_profile": None,
+        "status": "running", "pid": 0, "alive": False,
+    }
+    (run_dir / "owner.json").write_text(json.dumps(owner, indent=2), encoding="utf-8")
+    (run_dir / "status.json").write_text(json.dumps({"run_id": "r-resume", "status": "failed"}), encoding="utf-8")
+    argv = sup._worker_command(
+        run_id="r-resume", task="@t", agent="claude_code", model="kimi-k3", role_configs=resolved,
+        workspace=str(tmp_path / "ws"), max_rounds=1, prompt_language="en", mcp_profile=None, resume=True,
+    )
+    assert [a for a in argv if _PROFILE_FLAG_RE.match(a)] == ["--manager-mcp-profile=none", "--executor-mcp-profile=none", "--auditor-mcp-profile=none"]
+    assert "--resume" in argv
+    # ``_parse``'s mini-parser models ``lh_harness run`` without the resume
+    # protocol; the rebuild depends only on the per-role flags.
+    rebuilt = cli._public_role_configs_from_args(_parse([a for a in argv if a != "--resume"]))
+    assert {r: s["mcp_profile"] for r, s in rebuilt.items()} == {"manager": "none", "executor": "none", "auditor": "none"}
+
+
+def test_resume_refuses_a_removed_profile_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Item 1 on resume: a reservation whose profile name has since been
+    removed from the known profiles is refused on re-normalisation -- not
+    resumed onto the built-in default."""
+    resolved = {r: {"agent": "claude_code", "model": "kimi-k3", "mcp_profile": "removed-profile"} for r in _ROLES}
+    with pytest.raises(ValueError, match="removed-profile"):
+        _normalise_role_configs(resolved, agent="claude_code", model="kimi-k3")
 
 
 # ---------------------------------------------------------------------------
