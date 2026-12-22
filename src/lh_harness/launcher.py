@@ -2972,6 +2972,15 @@ class Launcher:
         nothing about the refused route.  This names it: the source and the
         target trio and ``none``.  Only a ``none``-trio source is protected;
         any other pair keeps today's silent decline.
+
+        easybutt0n-440 (PR 286 review 7969331585, N1 / d3): the configured
+        fallback may name a trio that is not defined at all.  ``_quota_route``
+        declines that hop too (``not dest``), equally silently, so the entry
+        stayed on its ``none`` trio -- correct -- while the operator was told
+        nothing about the missing destination.  For a ``none`` source that is
+        named here through the SAME record (reason text on the entry and its
+        successor, ``queue.fallback_refused`` event): the fallback, the
+        undefined destination and ``none``.  The route itself is unchanged.
         """
         if not _is_quota_cause(cause):
             return None
@@ -2982,8 +2991,16 @@ class Launcher:
             return None
         trios = self._config.get("trios", {})
         source, dest = trios.get(entry.trio), trios.get(target)
-        if not source or not dest:
+        if not source:
             return None
+        if not dest:
+            if not _trio_is_all_none(source):
+                return None
+            return (
+                f"quota fallback {entry.trio} -> {target} refused: the fallback trio is not defined "
+                f"(no such trio in the queue configuration) and the entry runs on mcp_profile none, "
+                f"which is never moved to an undefined trio; the entry stays on {entry.trio}"
+            )
         if not _trio_is_all_none(source) or _trio_is_all_none(dest):
             return None
         return (

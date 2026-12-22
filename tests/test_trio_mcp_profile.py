@@ -868,6 +868,104 @@ def test_quota_fallback_refusal_holds_on_every_later_tick(tmp_path: Path, monkey
         assert "fallback" in text and "none" in text, (e.reason, e.skip_reasons, e.wait_reason)
 
 
+# ---------------------------------------------------------------------------
+# N1 (PR 286 review 7969331585, non-blocking d3): a quota fallback that names
+# a trio which does not exist is declined correctly (the entry stays on its
+# ``none`` trio) but SILENTLY -- ``leaves_none_reason=None``, no
+# ``queue.fallback_refused`` event, nothing on the entry.  The operator is
+# not told the configured destination does not exist.  N1 names it with the
+# same reason-text + ``queue.fallback_refused`` mechanism the leaves-``none``
+# refusal above already uses.
+# ---------------------------------------------------------------------------
+
+
+def _missing_dest_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, trios: dict[str, Any] | None = None) -> tuple[Path, QueueStore, FakeSupervisor, Launcher]:
+    """``quota_fallbacks: kimi -> qwen`` with ``qwen`` absent from ``trios`` (or whatever ``trios`` says)."""
+    config = _quota_config({"agent": "claude_code", "model": "m2", "mcp_profile": "none"})
+    config["trios"] = trios if trios is not None else {"kimi": config["trios"]["kimi"]}
+    monkeypatch.setattr(launcher_module_now(), "_now", _Clock(1_790_000_000.0))
+    root, store, supervisor = _launcher_fixture(tmp_path)
+    supervisor.fail_with = ConnectionError("provider 429 Too Many Requests")
+    launcher = Launcher(supervisor, store, queue_config=config, probe_open_pr=lambda *a, **k: None)
+    return root, store, supervisor, launcher
+
+
+def _fallback_refused_events(root: Path) -> list[dict[str, Any]]:
+    return [ev for ev in _service_events(root) if ev["type"] == "queue.fallback_refused"]
+
+
+def test_quota_fallback_to_a_missing_trio_names_why_the_entry_stays(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """N1: the configured fallback names a trio that is not defined.  The entry
+    stays on its ``none`` trio (correct, as today) AND both the failed original
+    and its waiting successor carry WHY: the fallback, the missing destination
+    and ``none``."""
+    root, store, supervisor, launcher = _missing_dest_env(tmp_path, monkeypatch)
+    original = store.create(_launcher_entry(trio="kimi"))
+
+    asyncio.run(launcher.tick())
+
+    failed = store.get(original.queue_id)
+    assert failed is not None and failed.status == "failed"
+    successors = [e for e in store.list() if e.retry_of == original.queue_id]
+    assert len(successors) == 1 and successors[0].status == "pending", [(e.trio, e.status) for e in store.list()]
+    for e in (failed, successors[0]):
+        text = _refusal_text(e).lower()
+        assert "fallback" in text and "none" in text and "kimi" in text and "qwen" in text, (e.queue_id, e.reason, e.skip_reasons, e.wait_reason)
+        assert "not defined" in text or "does not exist" in text, (e.queue_id, e.reason, e.skip_reasons)
+
+
+def test_quota_fallback_to_a_missing_trio_emits_the_same_event_as_the_leaves_none_refusal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """N1: the record uses the SAME event the other fallback refusals use --
+    ``queue.fallback_refused`` with the same payload keys (queue_id, trio,
+    fallback_trio, successor, reason) -- not a parallel mechanism."""
+    root, store, supervisor, launcher = _missing_dest_env(tmp_path, monkeypatch)
+    original = store.create(_launcher_entry(trio="kimi"))
+
+    asyncio.run(launcher.tick())
+
+    events = _fallback_refused_events(root)
+    assert len(events) == 1, [ev["type"] for ev in _service_events(root)]
+    payload = events[0]["payload"]
+    assert set(payload) == {"queue_id", "trio", "fallback_trio", "successor", "reason"}, sorted(payload)
+    assert payload["queue_id"] == original.queue_id
+    assert payload["trio"] == "kimi" and payload["fallback_trio"] == "qwen"
+    assert payload["successor"] is not None
+    assert payload["successor"].startswith("q-") or isinstance(payload["successor"], str)
+    assert "fallback" in payload["reason"].lower() and "none" in payload["reason"].lower() and "qwen" in payload["reason"].lower()
+    # And the requeue event carries the refusal too, as the leaves-none refusal does.
+    requeued = [ev for ev in _service_events(root) if ev["type"] == "queue.requeued"]
+    assert requeued and requeued[-1]["payload"].get("fallback_refused") == payload["reason"], requeued
+
+
+def test_quota_fallback_to_a_missing_trio_still_never_moves_the_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """N1 adds the reason only: the route stays declined exactly as today, on
+    every later tick -- nothing launches, nothing lands on another trio, the
+    successor waits on the SAME ``none`` trio with the provider backoff, and
+    the retry cap still holds."""
+    root, store, supervisor, launcher = _missing_dest_env(tmp_path, monkeypatch)
+    store.create(_launcher_entry(trio="kimi"))
+
+    for _ in range(3):
+        asyncio.run(launcher.tick())
+    monkeypatch.setattr(launcher_module_now(), "_now", _Clock(1_790_000_000.0 + 3 * 24 * 3600))
+    for _ in range(3):
+        asyncio.run(launcher.tick())
+
+    entries = store.list()
+    assert all(e.trio == "kimi" for e in entries), [(e.trio, e.status) for e in entries]
+    assert all(e.status != "launched" for e in entries)
+    assert supervisor.created == []
+    # ``max_retries: 2`` -> at most three attempts of the lineage (1 + 2), as today.
+    assert max(e.attempt for e in entries) <= 3
+    # One refusal per evaluation of the hop, and the reason is still readable
+    # on the waiting entry.
+    assert len(_fallback_refused_events(root)) >= 1
+    waiting = [e for e in entries if e.status == "pending"]
+    assert waiting, [(e.trio, e.status, e.attempt) for e in entries]
+    for e in waiting:
+        assert "fallback" in _refusal_text(e).lower(), (e.reason, e.skip_reasons, e.wait_reason)
+
+
 def launcher_module_now():
     import lh_harness.launcher as launcher_module
 
