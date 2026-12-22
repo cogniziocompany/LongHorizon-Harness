@@ -51,7 +51,7 @@ capability.
 | Mid-round checkpoint kind, written while the round is still in flight | `src/lh_harness/manager.py:2704` `_CHECKPOINT_KIND_MID_ROUND`, written at `:2839` `_write_mid_round_checkpoint`, invoked at `:459` |
 | Checkpoint written at round completion (appends `rounds.jsonl`, writes the checkpoint, emits `managed_round_recorded` at `:2977`) | `src/lh_harness/manager.py:2954` `_record_round` |
 | Mid-round restore lookup: a mid-round checkpoint whose round has no ledger record | `src/lh_harness/manager.py:2900` `_resumable_mid_round`, wired at `:304-333` |
-| Fail-closed handling of an unusable mid-round checkpoint | `src/lh_harness/manager.py:315` call site of `_write_terminal_failure` with `abort_reason="mid_round_restore_failed"` at `:326`; rule mirrored from `supervisor/service.py:3585` |
+| Fail-closed handling of an unusable mid-round checkpoint | `src/lh_harness/manager.py:320` call site of `_write_terminal_failure` with `abort_reason="mid_round_restore_failed"` at `:326`; rule mirrored from `supervisor/service.py:3585` |
 | Restore used by `--resume` reads the ledger of completed rounds | `src/lh_harness/manager.py:2628` `_recorded_rounds`, invoked at `:300` |
 | Fail-closed fingerprint validation before an in-place continue | `src/lh_harness/supervisor/service.py:3585` `_validate_latest_round_checkpoint`, invoked at `:3415` |
 | Restart-interrupted queue entry → exactly one successor, lineage on both ends | `src/lh_harness/restart_recovery.py:89` (`INTERRUPTED_BY_RESTART`), `:92` (`-r1`), `:227` (`begin_service_epoch`), `:963-965` (the `find_restart_successor` idempotency fence that returns `None` when a successor exists) |
@@ -121,7 +121,7 @@ row added:
   extends unchanged: an invalid mid-round checkpoint must never be silently
   discarded or silently trusted — restore aborts with
   `abort_reason="mid_round_restore_failed"` (the `_write_terminal_failure`
-  call site at `manager.py:315`, the `abort_reason` argument at `:326`), the
+  call site at `manager.py:320`, the `abort_reason` argument at `:326`), the
   run ends
   failed, and the human-visible close-out names the round and the reason.
 
