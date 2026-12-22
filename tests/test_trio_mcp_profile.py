@@ -575,8 +575,14 @@ def test_launcher_refuses_unknown_profile_before_reserving_a_run(tmp_path: Path,
     assert role_named(reason) and bad in reason
     for known in _KNOWN_PROFILES:
         assert known in reason, (known, reason)
-    # Reaches an event with the same text.
-    assert any(ev["type"] == "queue.skipped" and reason in json.dumps(ev["payload"]) for ev in _service_events(root))
+    # The same text is in both ``reason`` and ``skip_reasons`` (the agent
+    # preflight refusal convention), and reaches an event verbatim.
+    assert updated.reason and bad in updated.reason
+    assert updated.reason in (updated.skip_reasons or [])
+    assert any(
+        ev["type"] == "queue.skipped" and ev["payload"].get("reason") == updated.reason
+        for ev in _service_events(root)
+    ), _service_events(root)
     # No retry successor was created.
     assert [e for e in store.list() if e.retry_of == entry.queue_id] == []
 

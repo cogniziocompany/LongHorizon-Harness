@@ -3211,6 +3211,32 @@ def _build_agent(
     queue_id: str | None = None,
     trio: str | None = None,
 ):
+    # easybutt0n-440 (PR 286 review, CHANGES), item 2: ``mcp_profile none``
+    # means NO MCP tools for this role.  Only the Claude Code adapter honours
+    # it (it renders no MCP config and runs --strict-mcp-config); codex,
+    # deepseek_harness and opencode drop the profile on the floor and run
+    # with the gateway's tools.  For a role that reads confidential client
+    # documents that silent drop is the worst failure, so the worker refuses
+    # to START the role -- before any adapter is built, before the
+    # ``Unknown agent`` branch, so a future adapter cannot inherit the drop.
+    # The refusal names the role, the agent and the fact that ``none`` is
+    # valid only with claude_code.
+    if mcp_profile is not None and str(mcp_profile).strip() == "none" and name != "claude_code":
+        raise ValueError(
+            f"refusing to start role {role} with mcp_profile none for agent {name!r}: "
+            "only claude_code can honour profile none (no MCP tools); "
+            f"agent {name!r} would silently ignore it and run with tools. "
+            "Bind the role to claude_code or give it a profile that agent supports."
+        )
+    # Item 1 at the worker: a profile name passed on the worker command line
+    # that is not a known profile refuses to start here too (the same
+    # shared check the resolver, supervisor and launcher apply), so a
+    # hand-built worker argv can never be renamed onto ``default``.
+    from .mcp_profiles import unknown_profile_refusal
+
+    unknown = unknown_profile_refusal(role, mcp_profile)
+    if unknown is not None:
+        raise ValueError(unknown)
     if name == "codex":
         from .adapters.codex import CodexAdapter
 

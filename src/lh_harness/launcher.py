@@ -52,7 +52,7 @@ from .restart_recovery import (
 )
 from .settings_store import SettingsStore, active_runtime, open_from_environment, trio_role_overrides
 from .supervisor.lifecycle import ACTIVE_STATUSES, TERMINAL_STATUSES, canonical_lifecycle_status
-from .supervisor.service import _ROLE_KEYS, auditor_read_only_violation
+from .supervisor.service import _ROLE_KEYS, auditor_read_only_violation, role_profile_refusal
 from .workspace_guard import (
     WorkspaceBaseError,
     prepare_workspace_base,
@@ -312,6 +312,11 @@ _NON_RETRYABLE_CAUSE_SIGNATURES = (
     # same refusal on the same node, so the entry stays failed instead of
     # burning attempts on a retry that cannot succeed.
     "launch_refused:",
+    # MCP-profile refusals (easybutt0n-440, fail closed): an unknown /
+    # typo'd / wrong-case profile name, or an auditor on a non-read-only
+    # profile.  Both are trio configuration a retry cannot fix, and the
+    # retry would re-request the same bad name -- permanent, no successor.
+    "refusing unknown mcp_profile",
 )
 
 # Failure cause recorded on a launched entry whose run the launcher stopped for
@@ -518,6 +523,25 @@ def _profile_set(value: object) -> str | None:
     if not name or name == "default":
         return None
     return name
+
+
+def _trio_is_all_none(trio: dict[str, Any]) -> bool:
+    """True when every role a launch of ``trio`` binds resolves to ``none``.
+
+    easybutt0n-440 item 3: the same per-role precedence the role specs use
+    (``_role_configs``) -- manager/executor take ``mcp_profile``, the
+    auditor takes ``auditor_mcp_profile`` when set, else ``mcp_profile``.
+    "Not set" on any role means the worker's default (a tools-bearing
+    profile), so such a trio is NOT all-none.
+    """
+    run_profile = _profile_set(trio.get("mcp_profile"))
+    auditor_profile = _profile_set(trio.get("auditor_mcp_profile")) or run_profile
+    return run_profile == "none" and auditor_profile == "none"
+
+
+def _is_quota_cause(cause: str) -> bool:
+    """True for the provider quota / rate-limit causes the fallback route serves."""
+    return _classify_failure_cause(cause) in _BACKOFF_CAUSES
 
 
 def _role_configs(
@@ -2148,6 +2172,23 @@ class Launcher:
             auditor_spec["mcp_profile"] = config_auditor_profile
         elif auditor_mcp_profile:
             auditor_spec["mcp_profile"] = str(auditor_mcp_profile).strip()
+        # easybutt0n-440 (PR 286 review, CHANGES): FAIL CLOSED on the MCP
+        # profile.  A profile name requested for ANY role -- manager,
+        # executor or auditor -- that is not a known profile (typo, wrong
+        # case, removed) is refused HERE, before a run is reserved, instead
+        # of being renamed to the built-in ``default`` / ``audit`` by the
+        # resolver.  A quiet fallback to a profile with tools is the worst
+        # failure for a trio that reads confidential client documents.
+        # The check runs over the same role specs ``create_run`` will
+        # normalise, so what is refused here is exactly what the supervisor
+        # would raise.  Terminal, like the agent preflight refusal below: a
+        # successor would re-request the identical name and hit the identical
+        # refusal, so the entry FAILS with the reason on the entry and in a
+        # service event, and no attempt is burned on a retry.
+        profile_refusal = role_profile_refusal(role_configs, agent=agent, model=model, mcp_profile=None)
+        if profile_refusal is not None and "refusing unknown mcp_profile" in profile_refusal:
+            self._fail_permanently(entry, profile_refusal)
+            return False
         refusal = auditor_read_only_violation(
             {"auditor": auditor_spec},
             agent=agent,
@@ -2414,6 +2455,36 @@ class Launcher:
             updated.last_checked_at = _now()
             self.queue_store.update(updated)
 
+    def _fail_permanently(self, entry: QueueEntry, reason: str) -> None:
+        """Fail ``entry`` for a configuration refusal a retry cannot fix.
+
+        easybutt0n-440: the pre-burn MCP-profile refusal (an unknown profile
+        name for any role).  Same shape as the pre-spawn agent refusal in
+        ``_launch``: the entry FAILS (no successor -- a retry would re-request
+        the identical name and hit the identical refusal), and the ONE reason
+        text lands in all three places an operator reads: the entry's
+        ``reason``, its ``skip_reasons``, and a ``queue.skipped`` service
+        event.  Nothing is spawned and no run is reserved.
+        """
+        reason = reason[:_MAX_REASON_LEN]
+        updated = self.queue_store.mark_failed(entry.queue_id, reason)
+        # ``record_skip`` re-reads the entry, so ITS return value is the
+        # freshest one -- it carries both the failure reason and the appended
+        # skip reason.  Writing back an older copy would drop the skip reason.
+        updated = self.queue_store.record_skip(entry.queue_id, reason)
+        self._emit_service_event(
+            "queue.skipped",
+            {
+                "queue_id": entry.queue_id,
+                "trio": entry.trio,
+                "workspace": entry.workspace,
+                "reason": reason,
+            },
+        )
+        if updated is not None:
+            updated.last_checked_at = _now()
+            self.queue_store.update(updated)
+
     # ------------------------------------------------------------------
     # Observe (shadow) mode — task 173 / migration §5 Step 2.
     #
@@ -2633,6 +2704,36 @@ class Launcher:
             return None
         return target
 
+    def _fallback_leaves_none_reason(self, entry: QueueEntry, cause: str) -> str | None:
+        """Why the configured quota fallback for ``entry`` is refused, or None.
+
+        easybutt0n-440 (PR 286 review, CHANGES), item 3: a quota fallback
+        must never move an entry from a trio whose every role is ``none`` to
+        a trio where ANY role is not ``none``.  ``_quota_route`` already
+        declines that hop (it compares the profile fields), but silently --
+        the operator saw a successor waiting on a bare provider backoff and
+        nothing about the refused route.  This names it: the source and the
+        target trio and ``none``.  Only a ``none``-trio source is protected;
+        any other pair keeps today's silent decline.
+        """
+        if not _is_quota_cause(cause):
+            return None
+        capacity = self._config.get("capacity", {}) if isinstance(self._config, dict) else {}
+        routes = capacity.get("quota_fallbacks")
+        target = routes.get(entry.trio) if isinstance(routes, dict) else None
+        if not isinstance(target, str) or not target or target == entry.trio:
+            return None
+        trios = self._config.get("trios", {})
+        source, dest = trios.get(entry.trio), trios.get(target)
+        if not source or not dest:
+            return None
+        if not _trio_is_all_none(source) or _trio_is_all_none(dest):
+            return None
+        return (
+            f"quota fallback {entry.trio} -> {target} refused: the entry runs on mcp_profile none "
+            f"and the fallback trio has a role that is not none; the entry stays on {entry.trio}"
+        )
+
     def _handle_retry(self, failed_entry: QueueEntry, cause: str) -> None:
         """Create a successor entry for a retryably-failed entry.
 
@@ -2644,6 +2745,15 @@ class Launcher:
         try:
             backoff = self._quota_backoff(failed_entry, cause)
             target = self._quota_route(failed_entry, backoff[1]) if backoff else None
+            # easybutt0n-440 item 3: the hop was configured but is refused
+            # because it would leave ``none``.  No new state: the retry
+            # proceeds exactly as today (same trio, provider backoff), but
+            # the refusal is NAMED on the failed entry, on the waiting
+            # successor and in the requeue event, so the operator sees WHY
+            # the entry is not on the fallback trio.  The route is consulted
+            # again on every later retry of this lineage and declines the
+            # same way each time -- nothing ever lands on the tools trio.
+            fallback_refusal = None if target else self._fallback_leaves_none_reason(failed_entry, backoff[1] if backoff else cause)
             if target:
                 backoff = None
                 successor = self.queue_store.requeue(
@@ -2661,6 +2771,20 @@ class Launcher:
                     not_before=backoff[0],
                     wait_reason=backoff[1],
                 )
+            if fallback_refusal:
+                self.queue_store.record_skip(failed_entry.queue_id, fallback_refusal)
+                if successor is not None:
+                    self.queue_store.record_skip(successor.queue_id, fallback_refusal)
+                self._emit_service_event(
+                    "queue.fallback_refused",
+                    {
+                        "queue_id": failed_entry.queue_id,
+                        "trio": failed_entry.trio,
+                        "fallback_trio": self._config.get("capacity", {}).get("quota_fallbacks", {}).get(failed_entry.trio),
+                        "successor": successor.queue_id if successor is not None else None,
+                        "reason": fallback_refusal,
+                    },
+                )
             if successor is not None:
                 # Emit queue.requeued event
                 payload: dict[str, Any] = {
@@ -2671,6 +2795,8 @@ class Launcher:
                 }
                 if target:
                     payload.update(from_trio=failed_entry.trio, to_trio=target)
+                if fallback_refusal:
+                    payload["fallback_refused"] = fallback_refusal
                 if backoff is not None:
                     payload["not_before"] = backoff[0]
                     payload["not_before_utc"] = _format_utc(backoff[0])

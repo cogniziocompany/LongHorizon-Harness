@@ -374,6 +374,70 @@ def _default_profile_for_role(role: str) -> str:
     return "default"
 
 
+def known_profile_names(
+    project_config_path: Path | str | None = None,
+) -> tuple[str, ...]:
+    """Every profile name this node knows: built-ins, then user, then project.
+
+    easybutt0n-440: the fail-closed check (``unknown_profile_refusal``) and
+    the refusal text both read this one list, so a refusal always names the
+    same set the resolver would have accepted.  Order is stable (built-ins
+    first, as declared), duplicates dropped.
+    """
+    names: list[str] = []
+    for source in (
+        _BUILTINS,
+        _load_user_profiles(),
+        _load_project_profiles(project_config_path),
+    ):
+        for name in source:
+            if name not in names:
+                names.append(name)
+    return tuple(names)
+
+
+def unknown_profile_refusal(
+    role: str,
+    requested: object,
+    *,
+    project_config_path: Path | str | None = None,
+) -> str | None:
+    """The fail-closed refusal for a requested profile name that is unknown, else None.
+
+    easybutt0n-440 (PR 286 review, CHANGES): a profile name requested for a
+    role that is not a known profile -- a typo, a wrong case, a profile
+    removed since the reservation -- must REFUSE, never be renamed to the
+    built-in ``default`` / ``audit``.  A quiet fallback to a profile with
+    tools is the worst failure for a trio that reads confidential client
+    documents.  Wrong case is a refusal, not a silent correction: nothing
+    here folds case.
+
+    "Not set" (``None`` / ``""``) and the literal ``default`` are NOT a
+    requested name and keep today's behaviour: they return ``None``.  The
+    text names the role, the requested name and every known profile, and is
+    the one wording the resolver, the supervisor, the launcher and the
+    worker all surface.
+    """
+    if requested is None:
+        return None
+    if not isinstance(requested, str):
+        return (
+            f"refusing mcp_profile {requested!r} for role {role}: a profile name must be a string; "
+            "known profiles: none (no MCP servers) or a named profile"
+        )
+    name = requested.strip()
+    if not name or name == "default":
+        return None
+    known = known_profile_names(project_config_path)
+    if name in known:
+        return None
+    return (
+        f"refusing unknown mcp_profile {name!r} for role {role}: "
+        f"it is not a known profile (typo, wrong case or removed); "
+        f"no fallback. Known profiles: {known}"
+    )
+
+
 def list_available_profiles(
     project_config_path: Path | str | None = None,
 ) -> list[dict[str, Any]]:
@@ -432,8 +496,19 @@ def resolve_profile(
 
     If LH_HARNESS_MCP_GATEWAY_KEY is missing, every non-none profile is
     coerced to "none" with reason "gateway key not configured".
+
+    easybutt0n-440 (fail closed): a profile name REQUESTED for this role
+    (``role_profile`` / ``run_profile``) that is not a known profile raises
+    ``ValueError`` instead of falling through to the next candidate -- the
+    built-in ``default`` / ``audit`` carry tools, and a quiet fallback to
+    them is the worst failure for a trio that reads confidential documents.
+    See ``unknown_profile_refusal``; "not set" and ``default`` are unchanged.
     """
     config = config or {}
+    for requested in (role_profile, run_profile):
+        refusal = unknown_profile_refusal(role, requested, project_config_path=project_config_path)
+        if refusal is not None:
+            raise ValueError(refusal)
     user_profiles = _load_user_profiles()
     project_profiles = _load_project_profiles(project_config_path)
     all_profiles: dict[str, McpProfile] = {}

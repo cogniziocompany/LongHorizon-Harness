@@ -164,7 +164,10 @@ def _normalise_role_configs(
     inherit a Codex model id (or vice versa).
 
     ``mcp_profile`` is accepted and resolved just enough to enforce the
-    auditor read-only invariant at the API boundary.  The worker command still
+    auditor read-only invariant at the API boundary, and -- easybutt0n-440,
+    fail closed -- to refuse a profile name that is not a known profile for
+    ANY role (``mcp_profiles.resolve_profile`` raises; no fallback to the
+    built-in default/audit).  The worker command still
     carries the explicit overrides so the CLI can perform the full precedence
     resolution against the deployment's gateway key and project config.
     """
@@ -239,6 +242,45 @@ def _normalise_role_configs(
                 "auditor roles require a read-only MCP profile"
             )
     return result
+
+
+def role_profile_refusal(
+    role_configs: object,
+    *,
+    agent: str,
+    model: str | None,
+    mcp_profile: str | None = None,
+) -> str | None:
+    """Return the fail-closed MCP-profile refusal the launch would raise, or None.
+
+    easybutt0n-440 (PR 286 review, CHANGES): one pre-burn check for the
+    launcher, re-running exactly what ``_normalise_role_configs`` (and so
+    ``create_run``) enforces, and returning the ``ValueError`` text that
+    call would raise.  Two refusals qualify, both about the MCP profile:
+
+    * an auditor bound to a non-read-only profile (the task-234 rule);
+    * a profile name requested for ANY role that is not a known profile
+      (``mcp_profiles.unknown_profile_refusal``): typo, wrong case, removed
+      -- never renamed to the built-in ``default`` / ``audit``.
+
+    Anything else ``_normalise_role_configs`` raises (a bad agent, a bad
+    model) is not a profile refusal and is left to ``create_run`` as before.
+    Callers that resolve an entry ahead of the supervisor (the queue
+    launcher) use this to refuse before a run is reserved.
+    """
+
+    try:
+        _normalise_role_configs(
+            role_configs,
+            agent=agent,
+            model=model,
+            mcp_profile=mcp_profile,
+        )
+    except ValueError as exc:
+        message = str(exc)
+        if ("is not read-only" in message and "auditor" in message) or "refusing unknown mcp_profile" in message:
+            return message
+    return None
 
 
 def auditor_read_only_violation(
