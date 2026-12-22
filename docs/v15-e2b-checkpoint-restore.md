@@ -19,7 +19,8 @@ the piece they still do not cover:
   E2b scenario **offline** with real production code. Assertions 1, 2 and 4
   (resume at the checkpointed round, one record per round, close-out records
   the interruption + the `role_harness_resumed` event with
-  `restored_rounds` / `resume_from_round`, `src/lh_harness/manager.py:346-352`)
+  `restored_rounds` / `resume_from_round`, `src/lh_harness/manager.py:358-367`
+  `_append_event` of `"role_harness_resumed"`)
   pass. The mid-round part of assertion 3 was pinned as a strict xfail on
   origin/main and now executes, its marker removed with the capability.
 * `tests/webapi/test_restart_run_recovery.py` (also task easybutt0n-17) pins
@@ -34,10 +35,10 @@ the piece they still do not cover:
 
 What this row adds on top of main — the two behaviours main lacks: a checkpoint
 written **while a round is still in flight**
-(`manager.py:2752` `_write_mid_round_checkpoint`, invoked at `:448`), and a
+(`manager.py:2839` `_write_mid_round_checkpoint`, invoked at `:459`), and a
 restore path that resumes the interrupted round on a second worker instead of
-replaying it (`manager.py:2813` `_resumable_mid_round`, wired at `:304-320`,
-`:2776` `_load_mid_round_checkpoint`). The merged xfail on main named exactly
+replaying it (`manager.py:2900` `_resumable_mid_round`, wired at `:304-333`,
+`:2863` `_load_mid_round_checkpoint`). The merged xfail on main named exactly
 this gap; that marker was removed in the same change that landed the
 capability.
 
@@ -45,13 +46,13 @@ capability.
 
 | Fact | Location |
 |---|---|
-| Per-round checkpoint path `role_dir/rounds/round_NNN/checkpoint.json` | `src/lh_harness/manager.py:2627` `_round_checkpoint_path` |
-| Checkpoint payload: canonical round record + `schema_version`, `checkpoint_kind` (`"managed_round"` at `:2632`, `"managed_round_mid_round"` at `:2637`), `recorded_at`, SHA-256 `fingerprint` | `src/lh_harness/manager.py:2640-2655` `_checkpoint_envelope` |
-| Mid-round checkpoint kind, written while the round is still in flight | `src/lh_harness/manager.py:2637` `_CHECKPOINT_KIND_MID_ROUND`, written at `:2752`, invoked at `:448` |
-| Checkpoint written at round completion (appends `rounds.jsonl`, writes the checkpoint, emits `managed_round_recorded`) | `src/lh_harness/manager.py:2867` `_record_round` |
-| Mid-round restore lookup: a mid-round checkpoint whose round has no ledger record | `src/lh_harness/manager.py:2813` `_resumable_mid_round`, wired at `:304-320` |
-| Fail-closed handling of an unusable mid-round checkpoint | `src/lh_harness/manager.py:315` `abort_reason="mid_round_restore_failed"`; rule mirrored from `supervisor/service.py:3585` |
-| Restore used by `--resume` reads the ledger of completed rounds | `src/lh_harness/manager.py:2561` `_recorded_rounds` |
+| Per-round checkpoint path `role_dir/rounds/round_NNN/checkpoint.json` | `src/lh_harness/manager.py:2694` `_round_checkpoint_path` |
+| Checkpoint payload: canonical round record + `schema_version`, `checkpoint_kind` (`"managed_round"` at `:2699` `_CHECKPOINT_KIND_COMPLETED`, `"managed_round_mid_round"` at `:2704` `_CHECKPOINT_KIND_MID_ROUND`), `recorded_at`, SHA-256 `fingerprint` | `src/lh_harness/manager.py:2707-2727` `_checkpoint_envelope` |
+| Mid-round checkpoint kind, written while the round is still in flight | `src/lh_harness/manager.py:2704` `_CHECKPOINT_KIND_MID_ROUND`, written at `:2839` `_write_mid_round_checkpoint`, invoked at `:459` |
+| Checkpoint written at round completion (appends `rounds.jsonl`, writes the checkpoint, emits `managed_round_recorded` at `:2977`) | `src/lh_harness/manager.py:2954` `_record_round` |
+| Mid-round restore lookup: a mid-round checkpoint whose round has no ledger record | `src/lh_harness/manager.py:2900` `_resumable_mid_round`, wired at `:304-333` |
+| Fail-closed handling of an unusable mid-round checkpoint | `src/lh_harness/manager.py:315` call site of `_write_terminal_failure` with `abort_reason="mid_round_restore_failed"` at `:326`; rule mirrored from `supervisor/service.py:3585` |
+| Restore used by `--resume` reads the ledger of completed rounds | `src/lh_harness/manager.py:2628` `_recorded_rounds`, invoked at `:300` |
 | Fail-closed fingerprint validation before an in-place continue | `src/lh_harness/supervisor/service.py:3585` `_validate_latest_round_checkpoint`, invoked at `:3415` |
 | Restart-interrupted queue entry → exactly one successor, lineage on both ends | `src/lh_harness/restart_recovery.py:89` (`INTERRUPTED_BY_RESTART`), `:92` (`-r1`), `:227` (`begin_service_epoch`), `:963-965` (the `find_restart_successor` idempotency fence that returns `None` when a successor exists) |
 | Queue entries are atomic JSON files `queue/<queue_id>.json` under the runs root (file store; `PgQueueStore` optional) so they survive restarts | `src/lh_harness/queue.py:4`, `:35`; `src/lh_harness/pg_queue.py:358` |
@@ -75,7 +76,7 @@ worker**, end to end:
    The durable state after the loss: ledger has `1..N-1`, completed-round
    checkpoints for `1..N-1`, **plus the mid-round checkpoint for N** — the
    capability this row delivers, written by `_write_mid_round_checkpoint`
-   (`manager.py:2752`) as the round's phases advance (`manager.py:448`).
+   (`manager.py:2839`) as the round's phases advance (`manager.py:459`).
 3. **A second worker starts and performs the restore.** "Second worker" means
    a fresh worker process with no shared in-memory state: offline, that is a
    separate `run(..., resume=True)` invocation against the same durable
@@ -87,7 +88,7 @@ worker**, end to end:
 4. **The restored run resumes round N from the mid-round checkpoint**
    (continues the round from the recorded phase) instead of replaying it from
    scratch, finishes round N, and completes. The lookup is `_resumable_mid_round`
-   (`manager.py:2813`), which accepts a mid-round checkpoint **only** for a
+   (`manager.py:2900`), which accepts a mid-round checkpoint **only** for a
    round that has no ledger record.
 5. **Queue and run state survive:** the queue entry chain remains exactly one
    entry continuing (or at most one `-r1` successor with `retry_of` +
@@ -102,7 +103,7 @@ Two triggers, layered — the completed-round one, and the mid-round one this
 row added:
 
 * **Completed rounds.** On `resume`/`continue`, the worker restores rounds
-  from the ledger (`manager.py:2561` `_recorded_rounds`) and, for in-place
+  from the ledger (`manager.py:2628` `_recorded_rounds`) and, for in-place
   continue, the supervisor validates the latest completed-round checkpoint
   fingerprint and **fails closed** if it is missing, malformed or tampered
   (`supervisor/service.py:3585` `_validate_latest_round_checkpoint`, called at
@@ -112,14 +113,16 @@ row added:
   checkpoint**: a checkpoint for round N (whose `checkpoint_kind` distinguishes
   the in-flight record) whose round **has no `rounds.jsonl` ledger record** —
   i.e. the round never completed. If the file exists and its fingerprint
-  validates, the second worker RESUMES round N from it (`manager.py:2813`
-  `_resumable_mid_round`, wired at `:304-320`). If the round has neither a
+  validates, the second worker RESUMES round N from it (`manager.py:2900`
+  `_resumable_mid_round`, wired at `:304-333`). If the round has neither a
   ledger record nor a mid-round checkpoint (pre-capability state, or a torn
   write), the existing behaviour stands: the round is replayed and the
   close-out records the replay. The fail-closed rule from `service.py:3585`
   extends unchanged: an invalid mid-round checkpoint must never be silently
   discarded or silently trusted — restore aborts with
-  `abort_reason="mid_round_restore_failed"` (`manager.py:315`), the run ends
+  `abort_reason="mid_round_restore_failed"` (the `_write_terminal_failure`
+  call site at `manager.py:315`, the `abort_reason` argument at `:326`), the
+  run ends
   failed, and the human-visible close-out names the round and the reason.
 
 For the queue side the trigger is the existing restart path: a `launched`
@@ -158,21 +161,25 @@ The restore on the second worker must preserve, durably, all of:
   rounds keep their fingerprints; the mid-round checkpoint either graduates
   into the round's completed record or is recorded as superseded — never
   silently deleted), `events.jsonl` (including `role_harness_resumed` with
-  `restored_rounds` / `resume_from_round`, `manager.py:349`), and the
+  `restored_rounds` at `manager.py:362` and `resume_from_round` at `:363` —
+  the `role_harness_resumed` event, `manager.py:358-367`), and the
   final `report.json` are all readable and consistent with the post-restore
   history. A torn or tampered file in any of these is a **failed restore**,
   never a best-effort skip (`service.py:3585`).
 * **Interruption is recorded.** The close-out of the lost worker names the
   interruption (`abort_reason: "worker_exception"`), and the second worker's
   close-out carries the `role_harness_resumed` event plus the
-  `restored_from_mid_round_checkpoint` round metadata (`manager.py:2730`,
-  `:2740`), so a later reader can tell a restored in-flight round from a
+  `restored_from_mid_round_checkpoint` round metadata (the `metadata` fields of
+  the restored manager/executor/auditor results at `manager.py:2803`,
+  `:2817`, `:2827`), so a later reader can tell a restored in-flight round from a
   clean round.
 
 ## 4. Pass criteria
 
 Mid-round checkpoint writing and restore **exist on this branch**
-(`manager.py:2752`, `:2776`, `:2813`, wired at `:304-320` and `:448`) and do
+(`manager.py:2839` `_write_mid_round_checkpoint`, `:2863`
+`_load_mid_round_checkpoint`, `:2900` `_resumable_mid_round`, wired at
+`:304-333` and `:459`) and do
 **not** exist on origin/main, where the merged suite pinned their absence with
 `xfail(strict=True)`. That marker was removed in the same change that landed
 the capability, so the mid-round case now **executes and passes**. What that
@@ -293,18 +300,23 @@ capture named in the Evidence column. **Unexecuted**: the row states its exact
 test id or artifact and the reason it did not run. **Waived**: the single
 precise `easybutt0n-48` gap (row 16).
 
-**Evidence binding (head-stable, by design).** The `tests` tree hash is
-`3eb53fa6c1b4496522b993058224c052ac1d5ddd` and the `src` tree hash is
-`03da2f997b2e7292f5eea4db89ec91f544b9d539` for every commit on this branch
-from `5ee5ca9` onward (`git rev-parse <head>:tests`, `<head>:src`, verified
-at each of the twelve heads from `5ee5ca9` through `efb8397`). That is
-structural, not incidental: every commit after `5ee5ca9` touches only this
-document, so no later head on this branch can change either tree — including
-the head this document's own final commit produces — and this sentence cannot
-go stale.
+**Evidence binding (run-scoped).** The `tests` tree hash
+`3eb53fa6c1b4496522b993058224c052ac1d5ddd` and the `src` tree hash
+`03da2f997b2e7292f5eea4db89ec91f544b9d539` are the tree hashes of the
+recorded run — the matrix round that ran at head `efb8397` (named in
+PR #190's body). Both hashes are `efb8397`'s `tests`/`src` trees, and they
+also held at each of the other eleven heads from `5ee5ca9` through
+`efb8397` (verified with `git rev-parse <head>:tests` / `<head>:src` at each
+of the twelve heads). Those hashes describe **that run only**: they say what
+the recorded captures exercised, not what any later commit executes. At a
+later commit, compare with `git rev-parse HEAD:src` and
+`git rev-parse HEAD:tests`; if either differs from the recorded pair, the
+recorded captures do not describe that commit's trees and the evidence must
+be re-derived there.
 
-Because those two trees — and therefore the entire executed behaviour — are
-fixed, per-row evidence is bound to a **stable reference**, not to a head:
+Because those two trees — and therefore the entire executed behaviour of the
+recorded run — are fixed for that run, per-row evidence is bound to a
+**stable reference**, not to a head:
 
 * the **exact pytest node id** for the row (the `Exact test id` column), and
 * the **capture command** that produces the PASSED line (the table below),
@@ -389,12 +401,15 @@ Provenance is established by three head-stable facts, not by a filename:
 1. **Fixed evidence command.** Each capture is the verbatim stdout+stderr of
    one of the commands in the section-4b table, run in this workspace with
    `python3 -m pytest`.
-2. **Invariant trees.** The `tests` tree is
-   `3eb53fa6c1b4496522b993058224c052ac1d5ddd` and the `src` tree is
-   `03da2f997b2e7292f5eea4db89ec91f544b9d539` at every branch head from
-   `5ee5ca9` onward. Since no commit after `5ee5ca9` touches either tree, a
-   capture taken at any such head exercises byte-identical code. Captures
-   record the tree hashes in their own header so this is checkable per file.
+2. **Recorded-run trees.** The `tests` tree
+   `3eb53fa6c1b4496522b993058224c052ac1d5ddd` and the `src` tree
+   `03da2f997b2e7292f5eea4db89ec91f544b9d539` are the trees of the recorded
+   run at head `efb8397`; no commit after `5ee5ca9` touched either tree
+   through that head, so a capture taken at any of those twelve heads
+   (`5ee5ca9` through `efb8397`) exercised byte-identical code **for that
+   run**. The hashes describe that run only: at a later commit compare with
+   `git rev-parse HEAD:src` and `git rev-parse HEAD:tests`. Captures record
+   the tree hashes in their own header so this is checkable per file.
 3. **PR-body head record.** The concrete head SHA each capture was taken at,
    and the resulting head-keyed filename, are recorded in PR #190's body. They
    are kept out of this document so that this document's own commit cannot
@@ -454,11 +469,38 @@ landed `_write_mid_round_checkpoint` and `_resumable_mid_round` in
 `src/lh_harness/manager.py` removed it at head `1408d92` (carried through the
 rebase as `e127520` on this branch), and the two remaining
 occurrences of the string `xfail` in that test file are docstring prose, not
-markers. `grep -rn 'mark.xfail' --include=*.py .` at this head returns one
-match, `tests/test_auditor_verification_budget.py:435` — a string literal in
-an unrelated test's fixture data, not a marker. The line-numbered reference is
-retired here rather than left as a live pointer to a line that now reads
-`) -> None:`; the waiver's scope is unaffected by the retirement.
+markers. `git grep -n 'mark.xfail' tests` at this head returns nine real
+markers, all strict, plus one string literal that is not a marker:
+
+* `tests/test_checkpoint_manifest.py:181` — retention gap (POS-28/EDGE-19):
+  `TrustedHandoff` drops `config_in_force`; no manifest rule reads it
+* `tests/test_checkpoint_manifest_pin.py:610` — no rule reads
+  `state.predecessor_digest`; the native link rule is unreachable
+* `tests/test_checkpoint_manifest_pin.py:767` — no rule requires
+  `state.config` or checks it against the trusted config in force
+* `tests/test_checkpoint_manifest_pin.py:809` — no rule checks the cursor
+  slot's shape or epoch
+* `tests/test_checkpoint_manifest_pin.py:1411` — no rule reads
+  `state.predecessor_digest`; the head/delta distinction is erased by the
+  boundary
+* `tests/test_checkpoint_manifest_pin.py:1467` — a broken predecessor link
+  rides inside state with no rule refusing it
+* `tests/test_checkpoint_manifest_pin.py:1582` — no rule scans state values
+  for secret material
+* `tests/test_checkpoint_manifest_pin.py:1609` — no rule scans state values
+  for latency or timing values
+* `tests/test_checkpoint_manifest_pin.py:1633` — no rule scans state values
+  for threshold or SLO values
+* `tests/test_auditor_verification_budget.py:435` — a string literal in an
+  unrelated test's fixture data, not a marker
+
+Those nine markers are checkpoint-manifest gaps, outside this row: each names
+a missing `manifest.py` rule in the checkpoint-manifest suite
+(`tests/test_checkpoint_manifest.py`, `tests/test_checkpoint_manifest_pin.py`),
+not the E2b capability, and none is counted on or waived by this matrix. The
+line-numbered reference is retired here rather than left as a live pointer to
+a line that now reads `) -> None:`; the waiver's scope is unaffected by the
+retirement.
 
 The enforced behaviour is now the executed capability itself: rows 2, 3 and 9
 run the write-then-restore path green, and row 9 pins the effect count `== 2`,

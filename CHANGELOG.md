@@ -16,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   non-executor episode, on stop/abort and at run end. Needs `CAP_SETUID` and
   `CAP_SETGID` (Linux). See "Role isolation" in the README.
 
+- **Documentation (`easybutt0n-137`).** `docs/v15-e2b-checkpoint-restore.md`
+  now cites `src/lh_harness/manager.py` at the current `grep -n` line numbers
+  with the symbol names beside them, labels the section-4b tree hashes as the
+  trees of the recorded run at head `efb8397` (at a later commit compare with
+  `git rev-parse HEAD:src` / `HEAD:tests`), and replaces the "one xfail left"
+  claim with the full `git grep -n 'mark.xfail' tests` inventory: nine strict
+  checkpoint-manifest gaps plus one fixture string literal that is not a
+  marker. Rows 17-19 stay Unexecuted (easybutt0n-138).
+
 ### V1.5 release qualification
 
 - **Waived mid-round restore gap: `easybutt0n-48`.** V1.5 waives only the
