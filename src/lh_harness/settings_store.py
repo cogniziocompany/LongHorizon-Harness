@@ -651,7 +651,19 @@ class SettingsStore:
                     if not agent:
                         continue
                     model = str(spec.get("model") or "").strip() or None
-                    profile = str(spec.get("mcp_profile") or "").strip() or None
+                    # easybutt0n-440 (PR 286 review, B1/B2): the seeded profile is
+                    # a written value -- through the ONE parser, never trimmed.
+                    # A padded / blank / unknown name refuses the seed row
+                    # (skipped, like a row without an agent) instead of being
+                    # renamed on its way into the database.
+                    from .mcp_profiles import _UNSET, parse_profile_value
+
+                    try:
+                        profile = parse_profile_value(
+                            "trio", spec.get("mcp_profile", _UNSET), source=f"settings seed trio {name!r} mcp_profile"
+                        )
+                    except ValueError:
+                        continue
                     roles = trio_role_overrides(spec)
                     db.execute(
                         """INSERT INTO queue_trio(name, agent, model, mcp_profile, enabled, updated_by, updated_at, role_models)

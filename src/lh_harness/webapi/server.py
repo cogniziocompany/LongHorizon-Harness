@@ -3897,9 +3897,16 @@ def create_app(
             # RAW (never stripped here) and a blank is NOT turned into unset:
             # the ONE parser in ``create_run`` decides -- a padded name, a
             # blank, or a non-string is refused with the reason.  Only a
-            # missing field or JSON null is unset.
-            mcp_profile = _body_text(body.get("mcp_profile"), field="mcp_profile", max_chars=64, strip=False)
-            mcp_profile = None if mcp_profile == "" and "mcp_profile" not in body else mcp_profile
+            # missing field or JSON null is unset -- and that distinction is
+            # made HERE, on the body itself, before ``_body_text`` (which
+            # spells both as ``""``) can collapse it: ``{"mcp_profile": null}``
+            # and an absent key are unset exactly as before (``or None`` on
+            # base), ``{"mcp_profile": ""}`` is a written blank the parser
+            # refuses.
+            if "mcp_profile" not in body or body.get("mcp_profile") is None:
+                mcp_profile = None
+            else:
+                mcp_profile = _body_text(body.get("mcp_profile"), field="mcp_profile", max_chars=64, strip=False)
             youtrack_issue_id = _body_text(body.get("youtrack_issue_id"), field="youtrack_issue_id", max_chars=64) or None
             # Workspace branch guard: identical semantics to the queue
             # Launcher's launch path (task 195 / task 200).  A non-default

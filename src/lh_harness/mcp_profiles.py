@@ -274,11 +274,8 @@ def _load_user_profiles() -> dict[str, McpProfile]:
         return {}
     profiles: dict[str, McpProfile] = {}
     for name, spec in data.items():
-        if isinstance(name, str) and (name != name.strip() or not name):
-            # easybutt0n-440 (B1/B2): a profile defined under a padded or blank
-            # name can never be addressed; refuse the file rather than silently
-            # keeping a name the parser would refuse by value.
-            raise ValueError(f"refusing user mcp profile name {name!r}: a profile name must not carry leading, trailing or embedded whitespace, and must not be blank")
+        if isinstance(name, str):
+            _refuse_bad_profile_definition("user", name)
         if not isinstance(spec, dict) or not isinstance(name, str):
             continue
         servers = spec.get("servers")
@@ -298,6 +295,66 @@ def _load_user_profiles() -> dict[str, McpProfile]:
             source="user",
         )
     return profiles
+
+
+def _refuse_bad_profile_definition(where: str, name: str) -> None:
+    """Refuse a profile DEFINITION whose name could never be addressed as
+    written, or would be addressed as something else (easybutt0n-440, B1/B2).
+
+    A padded or blank name can never be requested -- the parser refuses the
+    padded value, so the definition would be unreachable (B1/B2).  A name that
+    differs from a built-in only by case (``NONE``, ``Default``, ``Audit``) is
+    a wrong-case trap: the parser is case-sensitive, so ``none`` would resolve
+    to the built-in while ``NONE`` silently names a different profile; the
+    definition is refused rather than allowed to shadow by case.  Nothing is
+    trimmed or re-cased -- the file is refused with the reason.
+    """
+    if name != name.strip(" \t\r\n\f\v") or any(ch.isspace() for ch in name) or not name:
+        raise ValueError(
+            f"refusing {where} mcp profile name {name!r}: a profile name must not carry leading, "
+            "trailing or embedded whitespace, and must not be blank"
+        )
+    folded = name.lower()
+    mimics = sorted(b for b in _BUILTINS if b.lower() == folded and b != name)
+    if mimics:
+        raise ValueError(
+            f"refusing {where} mcp profile name {name!r}: it differs from the built-in profile "
+            f"{mimics[0]!r} only by case; profile names are case-sensitive, so a request for "
+            f"{mimics[0]!r} would resolve to the built-in and this definition would never be the one used"
+        )
+    # A definition one edit away from a built-in (``nonne``, ``auit``) is the
+    # typo the fail-closed request refusal exists for: once it is defined, a
+    # request that misspells ``none`` silently succeeds on a DIFFERENT profile
+    # instead of being refused.  The definition is refused, naming the built-in.
+    near = sorted(b for b in _BUILTINS if _one_edit_apart(name, b))
+    if near:
+        raise ValueError(
+            f"refusing {where} mcp profile name {name!r}: it is one character away from the built-in "
+            f"profile {near[0]!r}; a request misspelling {near[0]!r} would then resolve to this "
+            f"definition instead of being refused as a typo. Choose a name that is not a near-miss"
+        )
+
+
+def _one_edit_apart(a: str, b: str) -> bool:
+    """True when ``a`` becomes ``b`` with one insertion, deletion or substitution."""
+    if a == b or abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b)) == 1
+    if len(a) > len(b):
+        a, b = b, a
+    i = j = 0
+    skipped = False
+    while i < len(a) and j < len(b):
+        if a[i] == b[j]:
+            i += 1
+            j += 1
+        elif skipped:
+            return False
+        else:
+            skipped = True
+            j += 1
+    return True
 
 
 def _load_project_profiles(path: Path | str | None) -> dict[str, McpProfile]:
@@ -330,11 +387,8 @@ def _load_project_profiles(path: Path | str | None) -> dict[str, McpProfile]:
         return {}
     profiles: dict[str, McpProfile] = {}
     for name, spec in raw_profiles.items():
-        if isinstance(name, str) and (name != name.strip() or not name):
-            # easybutt0n-440 (B1/B2): a profile defined under a padded or blank
-            # name can never be addressed; refuse the file rather than silently
-            # keeping a name the parser would refuse by value.
-            raise ValueError(f"refusing project mcp profile name {name!r}: a profile name must not carry leading, trailing or embedded whitespace, and must not be blank")
+        if isinstance(name, str):
+            _refuse_bad_profile_definition("project", name)
         if not isinstance(spec, dict) or not isinstance(name, str):
             continue
         servers = spec.get("servers")

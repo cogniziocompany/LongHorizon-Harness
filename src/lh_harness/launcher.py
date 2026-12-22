@@ -322,6 +322,12 @@ _NON_RETRYABLE_CAUSE_SIGNATURES = (
     # profile.  Both are trio configuration a retry cannot fix, and the
     # retry would re-request the same bad name -- permanent, no successor.
     "refusing unknown mcp_profile",
+    # easybutt0n-440 (PR 286 review, B1/B2): the ONE parser's other
+    # refusals -- a padded name, a blank, a non-string -- are the same kind
+    # of configuration a retry cannot fix.
+    "refusing mcp_profile",
+    "refusing project mcp profile name",
+    "refusing user mcp profile name",
 )
 
 # Failure cause recorded on a launched entry whose run the launcher stopped for
@@ -514,7 +520,7 @@ def _trio_role_overrides(trio: dict[str, Any]) -> dict[str, dict[str, str]]:
     return overrides
 
 
-def _profile_set(value: object, *, source: str = "queue trio mcp_profile") -> str | None:
+def _profile_set(value: object, *, source: str = "queue trio mcp_profile", roles: str = "trio") -> str | None:
     """Parse a trio/profile value through the ONE parser, or None when unset.
 
     easybutt0n-440 (PR 286 review, B1/B2): the value goes through
@@ -531,7 +537,7 @@ def _profile_set(value: object, *, source: str = "queue trio mcp_profile") -> st
 
     if value is None:
         value = _UNSET
-    name = parse_profile_value("trio", value, source=source)
+    name = parse_profile_value(roles, value, source=source)
     if name is None or name == "default":
         return None
     return name
@@ -600,8 +606,12 @@ def _role_configs(
     byte-identical to before the profile round-trip existed.
     """
     overrides = role_overrides or {}
-    run_profile = _profile_set(mcp_profile)
-    auditor_profile = _profile_set(auditor_mcp_profile) or run_profile
+    # easybutt0n-440 (PR 286 review, B1/B2): the refusal names the ROLE(S) the
+    # value would have reached -- the trio profile lands on manager and
+    # executor, the auditor profile on the auditor -- so the operator reads on
+    # the entry which role was misconfigured, exactly as a per-role refusal does.
+    run_profile = _profile_set(mcp_profile, roles="manager, executor, auditor")
+    auditor_profile = _profile_set(auditor_mcp_profile, source="queue trio auditor_mcp_profile", roles="auditor") or run_profile
     configs: dict[str, dict[str, str]] = {}
     for role in _launch_role_keys():
         role_override = overrides.get(role, {})
@@ -1033,10 +1043,24 @@ class Launcher:
             if not agent:
                 continue
             base_spec = trios.get(name) or {}
+            # easybutt0n-440 (PR 286 review, B1/B2): a settings-DB trio row's
+            # profile is a WRITTEN value: through the ONE parser, never trimmed
+            # here.  A refusal is logged and the bootstrap config is kept for
+            # this pass (the row is not silently renamed onto another profile);
+            # the admin surface that wrote it refuses the same value on write.
+            try:
+                from .mcp_profiles import _UNSET, parse_profile_value
+
+                row_profile = parse_profile_value(
+                    "trio", row.get("mcp_profile", _UNSET), source=f"settings queue trio {name!r} mcp_profile"
+                )
+            except ValueError as exc:
+                logger.warning("settings queue trio %s refused; keeping bootstrap config: %s", name, exc)
+                continue
             trios[name] = {
                 "agent": agent,
                 "model": str(row.get("model") or "").strip() or None,
-                "mcp_profile": str(row.get("mcp_profile") or "").strip() or None,
+                "mcp_profile": row_profile,
                 # queue_trio has no auditor column; keep the file binding.
                 "auditor_mcp_profile": base_spec.get("auditor_mcp_profile"),
             }
@@ -1074,13 +1098,14 @@ class Launcher:
         binding so a deployment can fix the auditor's profile in config
         without touching the trio profiles.
 
-        The value is returned RAW (B1: never trimmed here); the parser in
-        the caller's check refuses a padded or blank one.  Missing or null
-        reads as unset.  A profile the config DOES name is read through the
-        ONE parser (``config._profile_name``): a padded, blank or unknown name
-        raises ``ProjectConfigError`` naming the key, and that refusal
-        propagates -- it is never turned into "unset" here (B4).  Only a
-        config that cannot be read at all reads as unset.
+        The value read here is the name ``config._profile_name`` already
+        passed through the ONE parser (``load_run_defaults`` refuses a padded,
+        blank, wrongly typed or unknown ``[run.roles.<role>] mcp_profile``
+        with a ``ProjectConfigError`` naming the key).  That refusal
+        propagates -- it is never turned into "unset" here (B4); ``_launch``
+        catches it and fails the entry permanently before anything starts.
+        A missing key reads as unset.  Only a config that cannot be read at
+        all reads as unset.
         """
 
         from .config import ProjectConfigError, resolve_run_config_path
@@ -2191,10 +2216,24 @@ class Launcher:
         # exactly the model/roles it started with.
         model = _entry_model_override(entry) or trio.get("model")
         mcp_profile = trio.get("mcp_profile")
-        role_configs = _launch_role_configs(
-            entry, agent, model, mcp_profile, trio.get("auditor_mcp_profile"),
-            role_overrides=_trio_role_overrides(trio),
-        )
+        # easybutt0n-440 (PR 286 review, B1/B2/B4): the trio's own profile
+        # values and the project-config auditor profile go through the ONE
+        # parser (``_profile_set`` / ``config._profile_name``), and a refusal
+        # there -- a padded, blank, wrongly typed or unknown name -- is a
+        # profile refusal like the unknown-name one below: it FAILS the entry
+        # permanently with the reason, before anything is reserved or started.
+        # Caught HERE, inside ``_launch``'s handled path, so the terminal
+        # status is exactly the one the unknown-name refusal has always
+        # produced (``failed``), never an exception escaping the pass and
+        # leaving the entry ``pending`` forever.
+        try:
+            role_configs = _launch_role_configs(
+                entry, agent, model, mcp_profile, trio.get("auditor_mcp_profile"),
+                role_overrides=_trio_role_overrides(trio),
+            )
+        except ValueError as exc:
+            self._fail_permanently(entry, str(exc))
+            return False
         run_id: str | None = None
         # Eligibility guard, pre-burn (task 234): a role/profile combination
         # the supervisor would reject (auditor with a non-read-only MCP
@@ -2213,8 +2252,26 @@ class Launcher:
         # appends the clear refusal to skip_reasons; ``mark_failed`` is never
         # reached.
         auditor_spec: dict[str, str] = dict(role_configs["auditor"])
+        # The trio's own auditor profile for the read-only check below -- the
+        # same value the specs were built from.  By now it has passed the ONE
+        # parser (a padded, blank, wrongly typed or unknown one already FAILED
+        # the entry permanently above), so what reaches ``auditor_spec`` is a
+        # known name; the literal ``default`` is kept as written so the
+        # read-only rule sees exactly what it saw before (``default`` carries
+        # tools -> the auditor check refuses it, as on base).
         auditor_mcp_profile = trio.get("auditor_mcp_profile") or mcp_profile
-        config_auditor_profile = self._project_role_mcp_profile("auditor")
+        # easybutt0n-440 (PR 286 review, B4): the PROJECT-CONFIG auditor profile
+        # is read and checked HERE, before anything starts, like every other
+        # role.  A padded, blank, wrongly typed or unknown name in
+        # ``[run.roles.auditor] mcp_profile`` is the parser's refusal raised
+        # by ``config._profile_name`` (a ``ProjectConfigError``): it FAILS the
+        # entry permanently with the reason instead of reading as unset and
+        # launching (the round-3 gap), and instead of escaping the pass.
+        try:
+            config_auditor_profile = self._project_role_mcp_profile("auditor")
+        except ValueError as exc:
+            self._fail_permanently(entry, str(exc))
+            return False
         if config_auditor_profile:
             auditor_spec["mcp_profile"] = config_auditor_profile
         elif auditor_mcp_profile:
@@ -2463,18 +2520,36 @@ class Launcher:
             if lifecycle not in ACTIVE_STATUSES and lifecycle != "starting":
                 # Roll back to pending so a later tick can retry after the
                 # failure reason is surfaced.
-                self.queue_store.record_skip(
-                    entry.queue_id,
-                    f"worker exited before launch confirmed: {status.get('status') or 'unknown'}",
-                )
-                # record_skip only appends a reason while status is pending.
-                # If the mark_launched already changed status, force it back.
+                # easybutt0n-440 (PR 286 review, h.2): when the worker itself
+                # refused -- the profile refusal it raised at start is the
+                # run's ``failure_reason`` -- THAT reason is what the queue
+                # entry shows, not only the bare exit line: the operator
+                # reads on the entry why the worker would not start.
+                failure_reason = str(status.get("failure_reason") or "").strip()
+                if failure_reason:
+                    skip_reason = (
+                        f"worker exited before launch confirmed: {status.get('status') or 'unknown'}; "
+                        f"worker refused: {failure_reason[:_MAX_REASON_LEN]}"
+                    )
+                else:
+                    skip_reason = f"worker exited before launch confirmed: {status.get('status') or 'unknown'}"
+                # Roll back to pending FIRST, then record the reason.
+                # ``record_skip`` only appends while the entry is pending or
+                # failed; after ``mark_launched`` the entry is ``launched``, so
+                # recording before the rollback dropped the reason on the
+                # floor and the entry came back pending with nothing said
+                # (easybutt0n-440, PR 286 review h.2).  The rollback itself
+                # is exactly the one that ran before.
                 reverted = self.queue_store.get(entry.queue_id)
                 if reverted is not None and reverted.status != "pending":
                     reverted.status = "pending"
                     reverted.run_id = None
                     reverted.launched_at = None
                     self.queue_store.update(reverted)
+                updated = self.queue_store.record_skip(entry.queue_id, skip_reason)
+                if updated is not None:
+                    updated.last_checked_at = _now()
+                    self.queue_store.update(updated)
                 return False
         self._emit_run_event(
             run_id,
