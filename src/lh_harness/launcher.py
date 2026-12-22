@@ -32,10 +32,12 @@ from .config import DEFAULT_NODE_MAX_RUNS, PROJECT_CONFIG_PATH, load_run_default
 from .contention import ContentionGroup, detect_contention, groups_to_json
 from .queue import (
     DEFAULT_QUOTA_BACKOFF_MINUTES,
+    PERMANENT_SKIP_REVIEW_SECONDS,
     QueueEntry,
     QueueStore,
     acquire_lease,
     default_queue_config,
+    is_permanent_skip_reason,
     normalize_quota_backoff_minutes,
     queue_config_from_config,
     read_lease,
@@ -1488,6 +1490,10 @@ class Launcher:
                 "attempt": successor.attempt,
                 "run_id": str(entry.run_id or ""),
                 "name": successor.name,
+                # easybutt0n-17: the same workspace fields ``_handle_retry``
+                # records, so every ``queue.requeued`` event carries them.
+                "workspace": successor.workspace,
+                "original_workspace": failed_entry.workspace,
             },
         )
         return successor
@@ -2146,6 +2152,9 @@ class Launcher:
             if updated is not None:
                 updated.last_checked_at = _now()
                 self.queue_store.update(updated)
+            # No silent wait (easybutt0n-17): a launch refusal that cannot
+            # clear by retrying and has aged past the window is flagged, once.
+            self._flag_permanent_skip(entry.queue_id, f"launch refused: {reason}")
             return
         # Workspace branch guard: never launch onto another task's branch
         # (measured defect, 2026-09-16: runs 7784478f under PR #108 and
@@ -2192,6 +2201,9 @@ class Launcher:
             if updated is not None:
                 updated.last_checked_at = _now()
                 self.queue_store.update(updated)
+            # No silent wait (easybutt0n-17): a guard refusal that cannot
+            # clear by retrying and has aged past the window is flagged, once.
+            self._flag_permanent_skip(entry.queue_id, f"workspace base refused: {reason}")
             return False
         workspace = str(workspace)
         # Workspace preflight (easybutt0n-238, operator item 2): the resolved
@@ -2236,6 +2248,9 @@ class Launcher:
                 updated.reason = reason
                 updated.last_checked_at = _now()
                 self.queue_store.update(updated)
+            # No silent wait (easybutt0n-17): a ``workspace_not_a_repo`` skip
+            # that has aged past the window is flagged for review, once.
+            self._flag_permanent_skip(entry.queue_id, reason)
             return False
         try:
             created = self.supervisor.create_run(
@@ -2390,6 +2405,76 @@ class Launcher:
         if updated is not None:
             updated.last_checked_at = _now()
             self.queue_store.update(updated)
+        self._flag_permanent_skip(entry.queue_id, reason)
+
+    # ------------------------------------------------------------------
+    # No silent wait (easybutt0n-17).
+    #
+    # Measured defect (ct110, 2026-12-21/22): a retry successor inherited a
+    # workspace that was a non-empty non-repository; the guard answered
+    # ``workspace_not_a_repo`` on every pass and the entry stayed pending for
+    # ever -- no error on the entry, no event.  A skip reason that cannot
+    # clear by re-attempting (``PERMANENT_SKIP_PREFIXES``) and has been on the
+    # entry for longer than ``PERMANENT_SKIP_REVIEW_SECONDS`` gets, exactly
+    # once: the ``needs_review`` flag, a clear ``reason`` on the entry (which
+    # the queue list renders), and one ``queue.needs_review`` service event.
+    # The entry is NOT auto-failed: it stays pending and re-attemptable, and a
+    # human decides.  Transient reasons (capacity, provider window, disk full,
+    # drain, reservations, occupancy) are untouched by this method.
+    # ------------------------------------------------------------------
+
+    def _flag_permanent_skip(self, queue_id: str, reason: str, now: float | None = None) -> bool:
+        """Flag an entry whose PERMANENT skip reason has aged past the window.
+
+        Returns True when the entry was flagged on THIS call (the one time
+        the event fires).  The flag and the event timestamp are persisted on
+        the entry, so later passes and service restarts never fire it again.
+        """
+
+        if not is_permanent_skip_reason(reason):
+            return False
+        try:
+            current = self.queue_store.get(queue_id)
+        except Exception:  # noqa: BLE001 - visibility is best-effort, never fatal
+            return False
+        if current is None or current.status != "pending":
+            return False
+        if current.needs_review_event_at is not None:
+            return False  # already visible: exactly once
+        skipped_at = current.last_skip_at
+        if not isinstance(skipped_at, (int, float)) or isinstance(skipped_at, bool):
+            return False
+        current_time = _now() if now is None else now
+        if current_time - float(skipped_at) <= PERMANENT_SKIP_REVIEW_SECONDS:
+            return False
+        current.needs_review = True
+        current.needs_review_event_at = current_time
+        current.reason = (
+            f"needs_review: skipped for more than "
+            f"{int(PERMANENT_SKIP_REVIEW_SECONDS // 60)} minutes with a reason that "
+            f"cannot clear by retrying: {str(reason)[:_MAX_REASON_LEN]}"
+        )[:_MAX_REASON_LEN]
+        try:
+            self.queue_store.update(current)
+        except Exception:  # noqa: BLE001 - the flag is best-effort, never fatal
+            return False
+        self._emit_service_event(
+            "queue.needs_review",
+            {
+                "queue_id": current.queue_id,
+                "trio": current.trio,
+                "workspace": current.workspace,
+                "reason": str(reason)[:_MAX_REASON_LEN],
+                "skipped_at": float(skipped_at),
+                "skipped_for_seconds": int(current_time - float(skipped_at)),
+                "message": (
+                    "queue entry skipped for more than "
+                    f"{int(PERMANENT_SKIP_REVIEW_SECONDS // 60)} minutes with a "
+                    "permanent reason and needs review; it is not auto-failed"
+                ),
+            },
+        )
+        return True
 
     # ------------------------------------------------------------------
     # Observe (shadow) mode — task 173 / migration §5 Step 2.
@@ -2617,17 +2702,28 @@ class Launcher:
         attempt+1, with dedup_key cleared (a retry must not collide with the
         original's dedup id).  A refused requeue (cap reached) is logged as a
         service event, never raised into the launcher tick.
+
+        Workspace (easybutt0n-17): the store decides the successor's
+        workspace from the original's state and the configured root.  When the
+        original is a non-empty non-repository (the failed run cloned into a
+        subfolder) the successor gets a fresh sibling and the original path is
+        recorded both on the successor (``original_workspace``) and in the
+        ``queue.requeued`` event.  The failed workspace is never touched.
         """
         try:
+            workspace_root = getattr(self.supervisor, "workspace_root", None)
             backoff = self._quota_backoff(failed_entry, cause)
             target = self._quota_route(failed_entry, backoff[1]) if backoff else None
             if target:
                 backoff = None
                 successor = self.queue_store.requeue(
                     failed_entry.queue_id, cause, fallback_trio=target,
+                    workspace_root=workspace_root,
                 )
             elif backoff is None:
-                successor = self.queue_store.requeue(failed_entry.queue_id, cause)
+                successor = self.queue_store.requeue(
+                    failed_entry.queue_id, cause, workspace_root=workspace_root
+                )
             else:
                 # Provider quota / rate limit: the successor waits out the
                 # window (``not_before``) instead of burning its attempt in
@@ -2637,6 +2733,7 @@ class Launcher:
                     cause,
                     not_before=backoff[0],
                     wait_reason=backoff[1],
+                    workspace_root=workspace_root,
                 )
             if successor is not None:
                 # Emit queue.requeued event
@@ -2645,7 +2742,16 @@ class Launcher:
                     "successor": successor.queue_id,
                     "cause": cause,
                     "attempt": successor.attempt,
+                    "workspace": successor.workspace,
                 }
+                # easybutt0n-17: name the failed run's workspace the successor
+                # was moved off of, so the event alone tells an operator where
+                # the unpushed work may still sit.  ``original_workspace`` is
+                # always the failed entry's path; ``workspace_relocated`` is
+                # present only when the successor did NOT inherit it.
+                payload["original_workspace"] = failed_entry.workspace
+                if getattr(successor, "original_workspace", None):
+                    payload["workspace_relocated"] = True
                 if target:
                     payload.update(from_trio=failed_entry.trio, to_trio=target)
                 if backoff is not None:

@@ -20,6 +20,7 @@ import socket
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -85,6 +86,17 @@ _COLUMN_NEEDS_REVIEW = "needs_review"
 # shape; a row written before the column reads back NULL, exactly how the
 # file store loads an entry written before the field existed.
 _COLUMN_WORK_ORIGIN = "work_origin"
+# No silent wait + fresh retry workspace (task easybutt0n-17, migration 011):
+# ``last_skip_at`` / ``last_skip_reason`` stamp the launcher's last skip so a
+# PERMANENT reason can be aged; ``needs_review_event_at`` remembers when the
+# one visible event fired; ``original_workspace`` names the failed run's
+# workspace a successor was moved off of.  A row written before the column
+# reads back NULL, exactly how the file store loads an entry written before
+# the field existed.
+_COLUMN_LAST_SKIP_AT = "last_skip_at"
+_COLUMN_LAST_SKIP_REASON = "last_skip_reason"
+_COLUMN_NEEDS_REVIEW_EVENT_AT = "needs_review_event_at"
+_COLUMN_ORIGINAL_WORKSPACE = "original_workspace"
 # ``requester`` (task 300) still has no column; see ``create``.
 _QUEUE_COLUMNS = (
     _COLUMN_QUEUE_ID,
@@ -120,6 +132,10 @@ _QUEUE_COLUMNS = (
     _COLUMN_SUCCESSOR,
     _COLUMN_NEEDS_REVIEW,
     _COLUMN_WORK_ORIGIN,
+    _COLUMN_LAST_SKIP_AT,
+    _COLUMN_LAST_SKIP_REASON,
+    _COLUMN_NEEDS_REVIEW_EVENT_AT,
+    _COLUMN_ORIGINAL_WORKSPACE,
 )
 
 # LHH-QUEUE-HOTRELOAD R9: the two per-task override columns, applied in-code
@@ -171,6 +187,25 @@ _MIGRATION_WORK_ORIGIN_SQL = """\
 -- persistence of QueueEntry.work_origin (queue.py).
 ALTER TABLE harness.queue
     ADD COLUMN IF NOT EXISTS work_origin JSONB;
+"""
+
+# easybutt0n-17 (migration 011): no silent wait + fresh retry workspace on the
+# Postgres queue backend, mirroring the file store's persistence of
+# QueueEntry.last_skip_at / last_skip_reason / needs_review_event_at /
+# original_workspace (queue.py).  A no-op once the columns exist; a row
+# written before them reads back NULL, exactly how the file store loads an
+# entry written before the fields existed.
+_MIGRATION_NO_SILENT_WAIT_SQL = """\
+-- easybutt0n-17 (migration 011): skip timestamps for the no-silent-wait
+-- window and the original workspace of a retry successor, on the Postgres
+-- queue backend, mirroring the file store's persistence of
+-- QueueEntry.last_skip_at / last_skip_reason / needs_review_event_at /
+-- original_workspace (queue.py).
+ALTER TABLE harness.queue
+    ADD COLUMN IF NOT EXISTS last_skip_at DOUBLE PRECISION,
+    ADD COLUMN IF NOT EXISTS last_skip_reason TEXT,
+    ADD COLUMN IF NOT EXISTS needs_review_event_at DOUBLE PRECISION,
+    ADD COLUMN IF NOT EXISTS original_workspace TEXT;
 """
 
 # Same bound the file store applies in ``QueueStore.requeue``.
@@ -231,6 +266,18 @@ def _entry_values(entry: QueueEntry) -> list[Any]:
     # this only guards a hand-built entry).
     work_origin = getattr(entry, "work_origin", None)
     work_origin_json = json.dumps(work_origin) if isinstance(work_origin, dict) else None
+    # easybutt0n-17: skip timestamps and the successor's original workspace.
+    # The timestamps are written only when numeric (a hand-built entry's junk
+    # never reaches the column); the two strings only when non-empty.
+    def _ts(value: Any) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return float(value)
+
+    def _text(value: Any, limit: int) -> str | None:
+        text = str(value).strip() if value is not None else ""
+        return text[:limit] if text else None
+
     return [
         entry.queue_id,
         entry.name,
@@ -265,6 +312,10 @@ def _entry_values(entry: QueueEntry) -> list[Any]:
         getattr(entry, "successor", None),
         bool(getattr(entry, "needs_review", False)),
         work_origin_json,
+        _ts(getattr(entry, "last_skip_at", None)),
+        _text(getattr(entry, "last_skip_reason", None), 4_000),
+        _ts(getattr(entry, "needs_review_event_at", None)),
+        _text(getattr(entry, "original_workspace", None), 4_096),
     ]
 
 
@@ -399,6 +450,9 @@ class PgQueueStore:
                 # easybutt0n-17: the record-only work-origin column, in the
                 # same single committed unit as the migrations above.
                 txn.execute(_MIGRATION_WORK_ORIGIN_SQL)
+                # easybutt0n-17 (011): skip timestamps and the retry
+                # successor's original workspace, same committed unit.
+                txn.execute(_MIGRATION_NO_SILENT_WAIT_SQL)
                 txn.commit()
         except Exception as exc:
             raise OperationalError(f"migration failed: {exc}") from exc
@@ -685,6 +739,15 @@ class PgQueueStore:
             return parsed if isinstance(parsed, list) else []
         if column in {"max_rounds", "priority", "created_at", "updated_at", "launched_at", "last_checked_at"}:
             return value if value is not None else 0.0
+        # easybutt0n-17: the two optional skip/event timestamps read back as
+        # ``None`` for NULL (they are optional on the entry, unlike the four
+        # required timestamps above); junk reads back as ``None`` too.
+        if column in {"last_skip_at", "needs_review_event_at"}:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            return float(value)
+        if column in {"last_skip_reason", "original_workspace"}:
+            return value if isinstance(value, str) and value else None
         if column == "attempt":
             return value if isinstance(value, int) and not isinstance(value, bool) and value >= 1 else 1
         return value
@@ -769,6 +832,11 @@ class PgQueueStore:
         if entry.status != "pending":
             return None
         entry.skip_reasons.append(str(reason)[:_MAX_QUEUE_REASON_CHARS])
+        # No silent wait (easybutt0n-17): stamp WHEN and WHY this entry was
+        # last skipped so the launcher can age a PERMANENT reason.
+        from .queue import _now, _stamp_skip  # lazy: see TYPE_CHECKING note
+
+        _stamp_skip(entry, reason, _now())
         return self.update(entry)
 
     def record_block(self, queue_id: str) -> QueueEntry | None:
@@ -822,6 +890,7 @@ class PgQueueStore:
         name_suffix: str = "",
         interrupted_run: str | None = None,
         continue_branch: bool | None = None,
+        workspace_root: str | Path | None = None,
     ) -> QueueEntry | None:
         """Create a successor pending entry for a failed entry.
 
@@ -844,6 +913,13 @@ class PgQueueStore:
                 leave it carrying the original's) -- the restart second
                 chance sets it when the interrupted run left a pushed branch
                 or an open PR behind (task easybutt0n-17)
+            workspace_root: The configured workspace root.  Decides the
+                successor's workspace (easybutt0n-17, ``queue.successor_workspace``):
+                kept exactly as the original's when that is absent, empty or a
+                valid git repository root; otherwise a fresh, non-existing
+                sibling ``<name>-r<attempt>`` inside this root (persisted in
+                the ``original_workspace`` column, migration 011).  The failed
+                workspace is never deleted, moved or cleaned.
 
         Returns:
             The new successor QueueEntry, or None if the original entry not found
@@ -877,13 +953,21 @@ class PgQueueStore:
             raise ValueError("can only requeue failed entries")
 
         # Create successor entry
-        from .queue import QueueEntry  # lazy: see TYPE_CHECKING note
+        from .queue import QueueEntry, successor_workspace  # lazy: see TYPE_CHECKING note
+
+        # Retry successor workspace (easybutt0n-17): keep the original when
+        # it is absent, empty or a valid repository root; otherwise hand the
+        # successor a fresh sibling inside the configured root and remember
+        # where it came from.  The failed workspace is never touched.
+        fresh_workspace = successor_workspace(
+            entry, workspace_root=workspace_root, next_attempt=entry.attempt + 1
+        )
 
         successor = QueueEntry(
             queue_id=f"q-{uuid.uuid4().hex[:16]}",
             name=f"{entry.name}{name_suffix}" if name_suffix else entry.name,
             task=entry.task,
-            workspace=entry.workspace,
+            workspace=fresh_workspace or entry.workspace,
             max_rounds=entry.max_rounds,
             trio=fallback_trio or entry.trio,
             priority=entry.priority,
@@ -919,6 +1003,9 @@ class PgQueueStore:
                 if (not_before is not None and wait_reason)
                 else None
             ),
+            # easybutt0n-17: the failed run's workspace, when the successor
+            # was moved off it onto a fresh sibling; ``None`` when kept.
+            original_workspace=entry.workspace if fresh_workspace else None,
         )
 
         # Insert the successor entry and an audit event
