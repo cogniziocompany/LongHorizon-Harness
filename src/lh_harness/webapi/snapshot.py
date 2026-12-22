@@ -173,6 +173,12 @@ def _safe_role_configs(value: object) -> dict[str, dict[str, str]]:
         effort = raw.get("reasoning_effort")
         if isinstance(effort, str) and _REASONING_EFFORT_RE.match(effort.strip()):
             result[role]["reasoning_effort"] = effort.strip()
+        # easybutt0n-440: the resolved per-role profile the run was locked to
+        # at launch, so the snapshot shows e.g. a ``none`` trio as ``none``.
+        # Same bound as the run-level ``mcp_profile`` provenance field.
+        profile = raw.get("mcp_profile")
+        if isinstance(profile, str) and profile.strip() and len(profile.strip()) <= 256 and "\x00" not in profile:
+            result[role]["mcp_profile"] = profile.strip()
     return result if len(result) == 3 else {}
 
 

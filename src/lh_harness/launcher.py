@@ -504,6 +504,22 @@ def _trio_role_overrides(trio: dict[str, Any]) -> dict[str, dict[str, str]]:
     return overrides
 
 
+def _profile_set(value: object) -> str | None:
+    """Normalise a trio/profile value to a name, or None when "not set".
+
+    easybutt0n-440: ``None``, an empty/blank string and the literal ``default``
+    all mean "no trio-level choice", so such a trio keeps producing exactly
+    the role specs, reservation and worker command it produced before the
+    profile round-trip existed.
+    """
+    if not isinstance(value, str):
+        return None
+    name = value.strip()
+    if not name or name == "default":
+        return None
+    return name
+
+
 def _role_configs(
     agent: str,
     model: str | None,
@@ -515,16 +531,22 @@ def _role_configs(
 
     A None model must be omitted, not stringified: the worker command would
     render ``--<role>-model=None`` and the run dies on its reservation check
-    (cutover 168, 2026-09-23). MCP profiles are deliberately NOT put in role
-    specs: the worker rebuilds its roles from agent/model/reasoning_effort
-    only (cli._public_role_configs_from_args), so a spec carrying
-    mcp_profile can never equal its reservation and every run dies at
-    start. Runs therefore take the service's per-role default profiles, as
-    POST /api/runs launches always have. The profile arguments are accepted
-    and ignored until the worker round-trips them.
+    (cutover 168, 2026-09-23).
+
+    easybutt0n-440: the trio's ``mcp_profile`` is carried per role. The
+    supervisor writes it into the reservation (``control/owner.json``) and
+    emits ``--<role>-mcp-profile=<name>`` on the worker command, and the worker
+    rebuilds the same field from that flag
+    (``cli._public_role_configs_from_args``), so the reservation check passes
+    and the profile is applied. Precedence per role: manager/executor use
+    ``mcp_profile``; the auditor uses ``auditor_mcp_profile`` when set, else
+    ``mcp_profile`` when the trio sets one, else today's default (no field).
+    An unset profile adds no field anywhere, so a default trio stays
+    byte-identical to before the profile round-trip existed.
     """
-    del mcp_profile, auditor_mcp_profile
     overrides = role_overrides or {}
+    run_profile = _profile_set(mcp_profile)
+    auditor_profile = _profile_set(auditor_mcp_profile) or run_profile
     configs: dict[str, dict[str, str]] = {}
     for role in _launch_role_keys():
         role_override = overrides.get(role, {})
@@ -532,6 +554,9 @@ def _role_configs(
         role_model = role_override.get("model") or model
         if role_model:
             spec["model"] = role_model
+        profile = auditor_profile if role == "auditor" else run_profile
+        if profile:
+            spec["mcp_profile"] = profile
         configs[role] = spec
     return configs
 
@@ -574,14 +599,12 @@ def _launch_role_configs(
     ``create_run`` writes into the reservation ``control/owner.json`` -- the
     run record -- which nothing rewrites after launch, so the launch is also
     the lock: a running run keeps exactly the model/roles it started with.
-    ``mcp_profile`` pins are dropped for the same reason ``_role_configs``
-    never emits the trio's profile: the worker rebuilds its roles from
-    agent/model/reasoning_effort only
-    (``cli._public_role_configs_from_args``), so a spec carrying mcp_profile
-    can never equal its reservation and the run would die at start.  The
-    auditor read-only rule on the pins was already enforced at enqueue/edit
-    through the same normalizer, and queue runs take the service's per-role
-    default profiles exactly like the legacy trio path.
+    ``mcp_profile`` pins are dropped from the overlay (only agent/model/
+    reasoning_effort are pinned), so the trio-level profile that
+    ``_role_configs`` put on the base spec flows through unchanged;
+    easybutt0n-440 round-trips that field through the reservation and the
+    worker's ``--<role>-mcp-profile`` flag.  The auditor read-only rule on the
+    pins was already enforced at enqueue/edit through the same normalizer.
     """
 
     configs = _role_configs(agent, model, mcp_profile, auditor_mcp_profile, role_overrides=role_overrides)

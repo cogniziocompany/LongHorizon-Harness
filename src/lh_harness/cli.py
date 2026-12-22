@@ -1148,6 +1148,13 @@ def main(argv: list[str] | None = None) -> int:
         if config_error is not None:
             parser.error(str(config_error))
         _apply_repeatable_defaults(args, run_defaults)
+        # easybutt0n-440: remember the per-role profile values argparse filled
+        # from project config, so the role rebuild can tell a flag the
+        # launcher actually passed (``--<role>-mcp-profile=X``) from a value
+        # the worker inherited from its own environment. Only the former may
+        # enter the rebuilt role spec: the reservation carries the field
+        # solely when the launcher set it.
+        _record_role_profile_defaults(args, run_defaults)
         # Boolean config fields need an explicit attribute because argparse
         # did not create a flag for them, but downstream agent construction
         # expects a value on `args`.
@@ -2643,6 +2650,22 @@ def _apply_repeatable_defaults(args: argparse.Namespace, run_defaults: dict[str,
         setattr(args, name, list(configured) if isinstance(configured, list) else [])
 
 
+def _record_role_profile_defaults(args: argparse.Namespace, run_defaults: dict[str, object]) -> None:
+    """Pin the per-role ``mcp_profile`` values argparse took from project config.
+
+    easybutt0n-440: ``--<role>-mcp-profile`` defaults to
+    ``[run.roles.<role>] mcp_profile`` when the flag is absent, so a worker
+    launched without the flag would otherwise look identical to one whose
+    launcher passed the profile explicitly. ``_public_role_configs_from_args``
+    compares against this snapshot to rebuild the role spec's ``mcp_profile``
+    field only for an explicitly passed flag.
+    """
+    defaults: dict[str, object] = {}
+    for role, _, _ in _ROLE_OPTIONS:
+        defaults[f"{role}_mcp_profile"] = run_defaults.get(f"{role}_mcp_profile")
+    setattr(args, "_role_mcp_profile_defaults", defaults)
+
+
 def _resolve_guard_exclude_paths(
     raw: list[str],
     *,
@@ -2859,7 +2882,7 @@ def _public_role_configs_from_args(
         getattr(args, f"{role}_{field}", None)
         for role in public_roles
         for field in ("agent", "model", "reasoning_effort")
-    ):
+    ) and not _explicit_role_profiles(args):
         return None
     defaults = {
         "codex": DEFAULT_CODEX_MODEL,
@@ -2867,6 +2890,7 @@ def _public_role_configs_from_args(
         "deepseek_harness": DEFAULT_DEEPSEEK_HARNESS_MODEL,
         "opencode": DEFAULT_OPENCODE_MODEL,
     }
+    profiles = _explicit_role_profiles(args)
     result: dict[str, dict[str, str | None]] = {}
     for role in public_roles:
         role_agent = _resolve_role_option(args, role, "agent")
@@ -2876,8 +2900,37 @@ def _public_role_configs_from_args(
             "model": _resolve_role_model(args, role) or defaults[role_agent],
             # Only recorded when set: absence means "follow the provider".
             **({"reasoning_effort": effort} if effort else {}),
+            # easybutt0n-440: only a profile the launcher passed on the
+            # command line (``--<role>-mcp-profile``) is rebuilt here, so the
+            # spec equals the reservation, which carries the field in exactly
+            # that case. Absent otherwise: the worker then follows the
+            # deployment's per-role default, as before.
+            **({"mcp_profile": profiles[role]} if role in profiles else {}),
         }
     return result
+
+
+def _explicit_role_profiles(args: argparse.Namespace) -> dict[str, str]:
+    """Per-role MCP profiles passed explicitly on the worker command line.
+
+    easybutt0n-440: a role's ``mcp_profile`` is explicit when its argparse
+    value is set and differs from the project-config default the parser would
+    have filled in without the flag (recorded by
+    ``_record_role_profile_defaults``). When that snapshot is absent (a
+    hand-built ``Namespace`` in tests, or a non-``run`` entry point) every
+    set per-role value counts as explicit, matching the historical reading
+    of the attribute.
+    """
+    recorded = getattr(args, "_role_mcp_profile_defaults", None)
+    explicit: dict[str, str] = {}
+    for role in ("manager", "executor", "auditor"):
+        value = getattr(args, f"{role}_mcp_profile", None)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        if isinstance(recorded, dict) and value == recorded.get(f"{role}_mcp_profile"):
+            continue
+        explicit[role] = value.strip()
+    return explicit
 
 
 def _write_bootstrap_failure(log_dir: str, task: str, exc: BaseException, *, max_rounds: int) -> None:

@@ -91,6 +91,16 @@ class ClaudeCodeAdapter(CommandAgentAdapter):
         self.mcp_profile_name = mcp_profile
         self.run_dir = run_dir
         mcp_config = mcp_config or os.getenv("LH_HARNESS_CLAUDECODE_MCP_CONFIG")
+        # easybutt0n-440: "none" means NO tools for this role. Fail closed when
+        # an explicit MCP config (plugin, --*-mcp-config or the env override)
+        # would otherwise be injected alongside it -- never silently run a
+        # role that asked for no tools with a tools-bearing config.
+        if mcp_profile == "none" and mcp_config:
+            raise ValueError(
+                f"MCP profile 'none' for role {role!r} cannot be applied: an explicit "
+                f"MCP config ({mcp_config}) would still be injected; refusing to run "
+                "with tools. Remove the explicit mcp_config or unset the profile."
+            )
         if mcp_config:
             candidate = Path(mcp_config).expanduser()
             if candidate.is_file():

@@ -371,9 +371,11 @@ def test_launch_role_configs_omit_unset_and_keep_auditor_read_only(tmp_path: Pat
     # Cutover 168 (2026-09-23): an unset model/profile was passed as the string
     # "None" and every worker died on its reservation check; a trio-wide
     # profile also landed on the auditor, which must stay read-only.  Task 234:
-    # a read-only trio profile ("audit") launches, and the launched specs stay
-    # stripped of mcp_profile either way — a non-read-only trio profile is now
-    # refused pre-burn (see the skip test above), never sent to the worker.
+    # a non-read-only trio profile is refused pre-burn (see the skip test
+    # above), never sent to the worker.  easybutt0n-440: a read-only trio
+    # profile ("audit") now reaches every role spec, including the auditor, so
+    # the reservation carries it and the worker round-trips it through
+    # ``--<role>-mcp-profile`` instead of silently running the default.
     _root, store, supervisor = _fixture(tmp_path)
     config = default_queue_config()
     config["trios"]["kimi"] = {"agent": "claude_code", "model": "kimi-k3", "mcp_profile": "audit"}
@@ -386,10 +388,14 @@ def test_launch_role_configs_omit_unset_and_keep_auditor_read_only(tmp_path: Pat
     assert updated is not None and updated.status == "launched"
     owner = supervisor.created[-1]["owner"]
     roles = owner["role_configs"]
-    # No mcp_profile in any role spec: the worker cannot round-trip it and
-    # would reject its own reservation (2026-09-23, runs 7164fbff/70ed3e28).
-    assert all(spec == {"agent": "claude_code", "model": "kimi-k3"} for spec in roles.values())
+    # The trio profile is carried per role; the run-wide slot stays None so a
+    # run-level profile can never override the auditor's own precedence.
+    assert all(
+        spec == {"agent": "claude_code", "model": "kimi-k3", "mcp_profile": "audit"}
+        for spec in roles.values()
+    )
     assert owner["mcp_profile"] is None
+    # An unset value is still never stringified (2026-09-23, runs 7164fbff/70ed3e28).
     assert "None" not in json.dumps(roles)
 
 
@@ -443,8 +449,11 @@ def test_auditor_read_only_violation_accepts_read_only_and_unset_profiles() -> N
 def test_launcher_skips_unknown_profile_with_read_only_requirement(tmp_path: Path) -> None:
     # An explicit auditor profile that is not read-only is refused on the
     # pre-burn path even when it arrives through a trio-level override; the
-    # run-wide ``mcp_profile`` is NOT sent to create_run (cutover 168), so the
-    # launched specs stay stripped and the reservation check still passes.
+    # run-wide ``mcp_profile`` is NOT sent to create_run (cutover 168), so a
+    # run-level profile can never override the auditor's own precedence.
+    # easybutt0n-440: a read-only trio profile ("none" is read-only and means
+    # NO tools) now reaches every role spec -- run 20261222T061456Z_c3306571
+    # launched a ``none`` trio with stripped specs and ran on the defaults.
     _root, store, supervisor = _fixture(tmp_path)
     config = default_queue_config()
     config["trios"]["kimi"] = {"agent": "claude_code", "model": "kimi-k3", "mcp_profile": "none"}
@@ -457,7 +466,11 @@ def test_launcher_skips_unknown_profile_with_read_only_requirement(tmp_path: Pat
     assert updated is not None
     assert updated.status == "launched"
     owner = supervisor.created[-1]["owner"]
-    assert all(spec == {"agent": "claude_code", "model": "kimi-k3"} for spec in owner["role_configs"].values())
+    assert all(
+        spec == {"agent": "claude_code", "model": "kimi-k3", "mcp_profile": "none"}
+        for spec in owner["role_configs"].values()
+    )
+    assert owner["mcp_profile"] is None
 
 
 def test_launcher_stale_suspend_manifest_never_revives_runs(tmp_path: Path) -> None:
