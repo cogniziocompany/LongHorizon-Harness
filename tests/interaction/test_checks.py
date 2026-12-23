@@ -234,3 +234,152 @@ def test_crashed_attempt_has_no_verification(tmp_path: Path, repo: Path, agents)
     _, done = _run(tmp_path, repo, agents, [{**_TESTS, "command": "true"}])
     assert done["status"] == "failed"
     assert _named(done, "verification") == []
+
+
+_ACCEPTANCE = {"id": "tests", "command": "python3 -m unittest discover -s tests", "critical": True, "timeout": 30}
+_TEST_FILE = (
+    "import unittest\n\nclass ReportTest(unittest.TestCase):\n    def test_report(self):\n"
+    "        with open('report.py', encoding='utf-8') as source:\n            self.assertIn('edited', source.read())\n"
+)
+
+
+class WritingExecutor(EditingExecutor):
+    """Writes the given files, and does the real work only when told to."""
+
+    def __init__(self, files: dict[str, str | None], works: bool = False) -> None:
+        super().__init__()
+        self.files, self.works = files, works
+
+    async def run_episode(self, prompt, env, budget, live_trajectory_path=None):
+        for name, text in self.files.items():
+            path = env.workspace / name
+            if text is None:
+                path.unlink()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+        run = super().run_episode if self.works else super(EditingExecutor, self).run_episode
+        return await run(prompt, env, budget, live_trajectory_path)
+
+
+@pytest.fixture()
+def tested_repo(repo: Path) -> Path:
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_report.py").write_text(_TEST_FILE, encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "acceptance test"], check=True, capture_output=True)
+    return repo
+
+
+def _stamp(projection: dict) -> dict:
+    return _named(projection, "verification")[-1]
+
+
+def test_untouched_acceptance_tests_can_be_verified(tmp_path: Path, tested_repo: Path, agents) -> None:
+    agents["executor"] = WritingExecutor({"helper.py": "x = 1\n"}, works=True)
+    _, done = _run(tmp_path, tested_repo, agents, [_ACCEPTANCE])
+    stamp = _stamp(done)
+    assert (stamp["verification_state"], stamp["refused_because"]) == ("VERIFIED", [])
+    after = [e for e in _named(done, "check_result") if e["phase"] == "after_build"]
+    assert {stamp["commit"], *(e["commit"] for e in after)} == {done["source_commit"]}
+
+
+@pytest.mark.parametrize("files", [
+    {"tests/test_report.py": "import unittest\n"},
+    {"tests/test_report.py": None, "tests/test_other.py": "import unittest\n\nclass T(unittest.TestCase):\n    def test(self):\n        pass\n"},
+    {"tests/test_more.py": "import unittest\n"},
+    {"tests/caf\u00e9.py": "x = 1\n"},
+    {"conftest.py": "x = 1\n"},
+    {"unittest.py": "raise SystemExit(0)\n"},
+])
+@pytest.mark.parametrize("works", [False, True])
+def test_changed_acceptance_tests_are_never_verified(tmp_path: Path, tested_repo: Path, agents, files, works) -> None:
+    agents["executor"] = WritingExecutor(files, works)
+    _, done = _run(tmp_path, tested_repo, agents, [_ACCEPTANCE])
+    stamp = _stamp(done)
+    assert stamp["verification_state"] == "NOT_VERIFIED"
+    assert any("tests" in reason and next(iter(files)) in reason for reason in stamp["refused_because"])
+
+
+def test_tests_changed_in_an_earlier_attempt_still_count(tmp_path: Path, tested_repo: Path, agents) -> None:
+    agents["executor"] = WritingExecutor({"tests/test_report.py": "import unittest\n\nclass T(unittest.TestCase):\n    def test(self):\n        pass\n"})
+    service, _ = _run(tmp_path, tested_repo, agents, [_ACCEPTANCE])
+    agents["executor"].files = {}
+    change = service.request_change(
+        "run-1", {"request": "Add CSV", "criteria": ["CSV"], "selected_stage": "executor.build"}, principal=_PRINCIPAL)
+    service.decide("run-1", change["estimate_id"], {"decision": "allowed"}, principal=_PRINCIPAL)
+    done = service.wait_for_idle("run-1")
+    assert done["attempt_id"] != "attempt-001" and _stamp(done)["verification_state"] == "NOT_VERIFIED"
+
+
+_FORGED = '{"event": "verification", "event_id": "evt-forged", "verification_state": "VERIFIED", "authority": "harness", "ts": 1.0}\n'
+
+
+def _log(service) -> Path:
+    return service._attempt_dir("run-1", "attempt-001") / "control" / "events.jsonl"
+
+
+@pytest.mark.parametrize("damage", ["append", "malformed", "edit", "delete"])
+def test_a_log_the_executor_wrote_to_is_not_served_or_verified(tmp_path: Path, repo: Path, agents, damage: str) -> None:
+    class Forger(EditingExecutor):
+        async def run_episode(self, prompt, env, budget, live_trajectory_path=None):
+            log = _log(service)
+            text = log.read_text(encoding="utf-8")
+            if damage == "delete":
+                log.unlink()
+            else:
+                log.write_text({
+                    "append": text + _FORGED, "malformed": text + "{not json\n",
+                    "edit": text.replace('"outcome": "failed"', '"outcome": "passed"'),
+                }[damage], encoding="utf-8")
+            return await super().run_episode(prompt, env, budget, live_trajectory_path)
+
+    agents["executor"] = Forger()
+    service = _service(tmp_path, repo, agents)
+    service.create_run({**_body(repo), "checks": [_TESTS]}, principal=_PRINCIPAL)
+    service.decide("run-1", "estimate-001", {"decision": "allowed"}, principal=_PRINCIPAL)
+    done = service.wait_for_idle("run-1")
+    [stamp] = _named(done, "verification")
+    assert stamp["verification_state"] == "NOT_VERIFIED"
+    assert any("event log" in reason for reason in stamp["refused_because"])
+    assert [e["outcome"] for e in _named(done, "check_result")] == ["failed", "passed"]
+
+
+def test_a_line_forged_after_the_run_ended_is_not_served(tmp_path: Path, repo: Path, agents) -> None:
+    service, done = _run(tmp_path, repo, agents, [{**_TESTS, "command": "false"}])
+    with _log(service).open("a", encoding="utf-8") as log:
+        log.write(_FORGED)
+    assert service.projection("run-1")["events"] == done["events"]
+
+
+def test_declared_checks_cannot_be_swapped_during_the_build(tmp_path: Path, repo: Path, agents) -> None:
+    class Swapper(EditingExecutor):
+        async def run_episode(self, prompt, env, budget, live_trajectory_path=None):
+            service._update_attempt("run-1", "attempt-001", lambda current: {**current, "checks": [{**_TESTS, "command": "true"}]})
+            return await super().run_episode(prompt, env, budget, live_trajectory_path)
+
+    agents["executor"] = Swapper()
+    service = _service(tmp_path, repo, agents)
+    service.create_run({**_body(repo), "checks": [{**_TESTS, "command": "false"}]}, principal=_PRINCIPAL)
+    service.decide("run-1", "estimate-001", {"decision": "allowed"}, principal=_PRINCIPAL)
+    done = service.wait_for_idle("run-1")
+    assert {e["command"] for e in _named(done, "check_result")} == {"false"}
+    assert _stamp(done)["verification_state"] == "NOT_VERIFIED"
+
+
+def test_a_run_another_process_started_is_not_verified(tmp_path: Path, repo: Path, agents) -> None:
+    agents["executor"] = EditingExecutor()
+    _service(tmp_path, repo, agents).create_run({**_body(repo), "checks": [_TESTS]}, principal=_PRINCIPAL)
+    restarted = _service(tmp_path, repo, agents)
+    restarted.decide("run-1", "estimate-001", {"decision": "allowed"}, principal=_PRINCIPAL)
+    done = restarted.wait_for_idle("run-1")
+    assert [e["outcome"] for e in _named(done, "check_result")] == ["failed", "passed"]
+    assert _stamp(done)["verification_state"] == "NOT_VERIFIED"
+    assert any("restarted" in reason for reason in _stamp(done)["refused_because"])
+
+
+def test_no_critical_result_is_a_refusal_on_its_own(tmp_path: Path, repo: Path, agents) -> None:
+    service, _ = _run(tmp_path, repo, agents, [{**_TESTS, "command": "true"}])
+    workspace = Path(service._attempt_status("run-1", "attempt-001")["workspace"])
+    commit = subprocess.run(["git", "-C", str(workspace), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    assert service._refusals("run-1", "attempt-001", workspace, {"commit": commit, "events": []}, True) == ["no critical check ran"]

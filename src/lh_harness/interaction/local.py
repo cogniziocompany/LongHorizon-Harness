@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -126,6 +127,22 @@ def _validated_checks(value: Any) -> list[dict[str, Any]]:
     return sorted(checks, key=lambda item: item["critical"])
 
 
+_TEST_CONFIG = {"conftest.py", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml"}
+
+
+def _can_change_checks(path: str) -> bool:
+    """A test, test configuration, or a top-level module hiding a standard one (``unittest.py``)."""
+    parts = path.lower().split("/")
+    stem = parts[-1].rsplit(".", 1)[0]
+    return (
+        bool({"test", "tests"} & set(parts[:-1]))
+        or stem.startswith("test_")
+        or stem.endswith("_test")
+        or parts[-1] in _TEST_CONFIG
+        or parts[0].split(".", 1)[0] in sys.stdlib_module_names
+    )
+
+
 class _WorkspaceEnvironment(LocalEnvironment):
     def __init__(self, workspace: Path, tmp_dir: Path) -> None:
         super().__init__(str(tmp_dir))
@@ -156,6 +173,12 @@ class LocalInteractiveService:
         self.poll_interval = max(0.01, poll_interval)
         self._lock = threading.RLock()
         self._threads: dict[str, threading.Thread] = {}
+        # The Executor runs as the same user and can write every file below
+        # ``root``. What decides a verdict is therefore also kept here, in
+        # memory; a run this process did not create can never be VERIFIED.
+        self._log_lock = threading.Lock()
+        self._declared: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+        self._written: dict[Path, list[str]] = {}
 
     @staticmethod
     def manifest() -> dict[str, Any]:
@@ -231,8 +254,32 @@ class LocalInteractiveService:
             "ts": time.time(),
             **payload,
         }
-        _append_jsonl(self._attempt_dir(run_id, attempt_id) / "control" / "events.jsonl", record)
+        path = self._attempt_dir(run_id, attempt_id) / "control" / "events.jsonl"
+        with self._log_lock:
+            if path not in self._written and not os.path.lexists(path):
+                self._written[path] = []
+            _append_jsonl(path, record)
+            if path in self._written:
+                self._written[path].append(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
         return record
+
+    def _events(self, run_id: str, attempt_id: str) -> list[dict[str, Any]]:
+        """The events this process wrote, or the file for a run it did not write."""
+        path = self._attempt_dir(run_id, attempt_id) / "control" / "events.jsonl"
+        with self._log_lock:
+            lines = list(self._written[path]) if path in self._written else None
+        return _records(path) if lines is None else [json.loads(line) for line in lines]
+
+    def _log_refusal(self, run_id: str, attempt_id: str) -> str | None:
+        path = self._attempt_dir(run_id, attempt_id) / "control" / "events.jsonl"
+        with self._log_lock:
+            if path not in self._written:
+                return "the harness restarted, so the event log cannot be vouched for"
+            try:
+                intact = path.read_bytes() == "".join(self._written[path]).encode("utf-8")
+            except OSError:
+                intact = False
+        return None if intact else "the event log on disk is not what the harness wrote"
 
     def _source_repo(self, source_repo: str | Path) -> Path:
         candidate = Path(source_repo).expanduser().resolve()
@@ -386,6 +433,7 @@ class LocalInteractiveService:
                 "idempotency_key": idempotency_key,
                 "request_digest": fingerprint,
             })
+            self._declared[run_id] = (source_commit, checks)
             self._event(run_id, attempt_id, "attempt_created", selected_stage="manager.plan", source_commit=source_commit)
             return self.projection(run_id)
 
@@ -856,7 +904,7 @@ class LocalInteractiveService:
         for attempt in lineage:
             attempt_id = str(attempt["attempt_id"])
             control = self._attempt_dir(run_id, attempt_id) / "control"
-            events.extend(_records(control / "events.jsonl"))
+            events.extend(self._events(run_id, attempt_id))
             estimates.extend(_records(control / "estimates.jsonl"))
             decisions.extend(_records(control / "decisions.jsonl"))
             directives.extend(_records(control / "directives.jsonl"))
@@ -1069,7 +1117,7 @@ class LocalInteractiveService:
         workspace, and ties the results to one exact commit.
         """
         status = self._attempt_status(run_id, attempt_id)
-        checks = status.get("checks") or []
+        checks = self._declared[run_id][1] if run_id in self._declared else status.get("checks") or []
         if not checks:
             return {"commit": None, "events": []}
         workspace = Path(str(status["workspace"]))
@@ -1101,6 +1149,7 @@ class LocalInteractiveService:
                     attempt_id,
                     "check_result",
                     check_id=check["id"],
+                    commit=commit,
                     command=check["command"],
                     exit_code=exit_code,
                     outcome=outcome,
@@ -1122,16 +1171,37 @@ class LocalInteractiveService:
         except InteractionError:
             shutil.rmtree(checkout, ignore_errors=True)
 
-    def _verified(self, workspace: Path, checked: dict[str, Any], audit_complete: bool) -> bool:
+    def _changed_tests(self, run_id: str, workspace: Path, commit: str) -> list[str]:
+        """Files that decide a check and differ from the commit the run was created on."""
+        base = self._declared[run_id][0]
+        changed = _git(workspace, "--no-replace-objects", "diff-tree", "-r", "-z", "--no-renames", "--name-only", base, commit)
+        return [path for path in changed.split("\0") if path and _can_change_checks(path)]
+
+    def _refusals(self, run_id: str, attempt_id: str, workspace: Path, checked: dict[str, Any], audit_complete: bool) -> list[str]:
+        """Every reason not to verify; VERIFIED needs an empty list."""
+        reasons = []
+        if not audit_complete:
+            reasons.append("the audit is not complete, clean and aligned")
         critical = [item for item in checked["events"] if item["critical"]]
-        return (
-            audit_complete
-            and bool(critical)
-            and all(item["outcome"] == "passed" for item in critical)
-            # The verdict covers the commit that was checked, nothing written after it.
-            and _git(workspace, "rev-parse", "HEAD") == checked["commit"]
-            and not _git(workspace, "status", "--porcelain")
-        )
+        if not critical:
+            reasons.append("no critical check ran")
+        failed = [item["check_id"] for item in critical if item["outcome"] != "passed"]
+        if failed:
+            reasons.append("critical checks did not pass: " + ", ".join(failed))
+        # The verdict covers the commit that was checked, nothing written after it.
+        if _git(workspace, "rev-parse", "HEAD") != checked["commit"] or _git(workspace, "status", "--porcelain"):
+            reasons.append("the work changed after it was checked")
+        log = self._log_refusal(run_id, attempt_id)
+        if log:
+            reasons.append(log)
+        if run_id not in self._declared:
+            reasons.append("the harness restarted, so the original tests and checks are not known")
+        elif checked["commit"]:
+            changed = self._changed_tests(run_id, workspace, checked["commit"])
+            if changed:
+                more = f" and {len(changed) - 20} more" if len(changed) > 20 else ""
+                reasons.append("the acceptance tests or their configuration changed: " + ", ".join(changed[:20]) + more)
+        return reasons
 
     async def _execute(self, run_id: str, attempt_id: str, selected_stage: str) -> None:
         checked: dict[str, Any] | None = None
@@ -1159,15 +1229,17 @@ class LocalInteractiveService:
         audit = parse_audit_report(audit_text, 1, language="en")
         complete = audit.status == "complete" and audit.integrity_status == "clean" and audit.contract_audit_status == "aligned"
         assert checked is not None  # every path to here passes a stage after the build
-        verified = self._verified(Path(str(status["workspace"])), checked, complete)
+        refusals = self._refusals(run_id, attempt_id, Path(str(status["workspace"])), checked, complete)
         final_status = "completed" if complete else "incomplete"
         self._update_attempt(run_id, attempt_id, lambda current: {**current, "status": final_status, "current_stage": None, "effective_stage": None, "completion_satisfied": complete})
         self._event(
             run_id,
             attempt_id,
             "verification",
-            verification_state="VERIFIED" if verified else "NOT_VERIFIED",
+            verification_state="NOT_VERIFIED" if refusals else "VERIFIED",
             authority="harness",
+            commit=checked["commit"],
+            refused_because=refusals,
             basis=[item["event_id"] for item in checked["events"]],
             round=status.get("round") or 1,
         )
