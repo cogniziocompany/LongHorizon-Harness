@@ -440,8 +440,29 @@ class QueueEntry:
     # Set on an entry whose restart recovery could not decide safely (the
     # interrupted run's effects could not be determined).  A ``needs_review``
     # entry gets NO successor: a human looks at it.  This is a field, not a
-    # status, so the queue's status machine is untouched.
+    # status, so the queue's status machine is untouched.  Also set when a
+    # PERMANENT skip reason (``workspace_not_a_repo`` and friends) has kept
+    # the entry pending for more than the no-silent-wait window: the entry is
+    # flagged for a human, never auto-failed (easybutt0n-17).
     needs_review: bool = False
+    # No silent wait (easybutt0n-17): when the launcher LAST skipped this
+    # entry, and with what reason.  ``record_skip`` stamps both; a skip whose
+    # reason is PERMANENT ages against ``_PERMANENT_SKIP_REVIEW_SECONDS`` and
+    # an aged one is flagged ``needs_review`` with ONE visible event.  A
+    # transient skip (capacity, provider window, disk full) re-stamps them, so
+    # the permanent clock restarts and never counts transient waits.
+    last_skip_at: float | None = None
+    last_skip_reason: str | None = None
+    # When the one ``queue.needs_review`` event for an aged permanent skip was
+    # emitted (epoch seconds); ``None`` until it fires.  Persisted so the event
+    # fires exactly once across passes and service restarts.
+    needs_review_event_at: float | None = None
+    # The failed run's workspace a retry successor was moved OFF of
+    # (easybutt0n-17): set when the successor got a fresh sibling path because
+    # the original was a non-empty non-repository (the failed run cloned into
+    # a subfolder).  ``None`` whenever the successor kept the original
+    # workspace.  The failed workspace itself is never touched.
+    original_workspace: str | None = None
     # Provider-quota backoff: a retry of a quota / rate-limit failure is not
     # launchable before ``not_before`` (epoch seconds); ``wait_reason`` names
     # why (``provider_quota`` / ``provider_rate_limit``).  Both optional, both
@@ -519,6 +540,10 @@ class QueueEntry:
             "interrupted_run",
             "successor",
             "needs_review",
+            "last_skip_at",
+            "last_skip_reason",
+            "needs_review_event_at",
+            "original_workspace",
             "not_before",
             "wait_reason",
             "time_limit_minutes",
@@ -539,6 +564,208 @@ class QueueEntry:
 
 def _now() -> float:
     return time.time()
+
+
+# ---------------------------------------------------------------------------
+# No silent wait (easybutt0n-17).
+#
+# A launcher skip reason is PERMANENT when re-attempting the same pass cannot
+# clear it: the workspace is not a git checkout, the workspace-base guard
+# refused it, or the launch itself was refused.  An entry skipped for such a
+# reason stays pending for ever with no error on the entry and no event --
+# the "silent wait" this closes.  Transient reasons (capacity, provider
+# window, disk full, drain, reservations, occupancy) clear on their own and
+# are deliberately NOT listed here: they keep today's behaviour untouched.
+# ---------------------------------------------------------------------------
+PERMANENT_SKIP_PREFIXES: tuple[str, ...] = (
+    "workspace_not_a_repo",
+    "workspace base refused",
+    "launch refused",
+)
+# How long an entry may carry a PERMANENT skip reason before it is flagged
+# ``needs_review`` and gets its one visible event (the request's 10 minutes).
+PERMANENT_SKIP_REVIEW_SECONDS = 10 * 60
+# How many taken sibling names a fresh retry workspace may skip past before
+# the decision gives up and keeps the original (bounded, never a spin).
+_MAX_SUCCESSOR_COLLISIONS = 64
+
+
+def is_permanent_skip_reason(reason: str | None) -> bool:
+    """True when a skip reason cannot clear by re-attempting the same pass."""
+
+    if not reason:
+        return False
+    text = str(reason)
+    return any(text.startswith(prefix) for prefix in PERMANENT_SKIP_PREFIXES)
+
+
+def _stamp_skip(entry: QueueEntry, reason: str, now: float) -> None:
+    """Stamp ``last_skip_at`` / ``last_skip_reason`` on ``entry`` for ``reason``.
+
+    The permanent-skip clock starts when a PERMANENT reason FIRST appears on
+    the entry: repeated passes with the same permanent text keep the original
+    ``last_skip_at`` so the reason can age past the review window (otherwise
+    every pass would re-stamp it to "now" and it would never age).  Any
+    other skip -- a transient reason, or a different permanent text -- starts
+    the clock over at ``now``.
+    """
+
+    text = str(reason)[:_MAX_QUEUE_REASON_CHARS]
+    same_permanent = (
+        is_permanent_skip_reason(text)
+        and entry.last_skip_reason == text
+        and isinstance(entry.last_skip_at, (int, float))
+        and not isinstance(entry.last_skip_at, bool)
+    )
+    if not same_permanent:
+        entry.last_skip_at = now
+    entry.last_skip_reason = text
+
+
+# ---------------------------------------------------------------------------
+# Retry successor workspace (easybutt0n-17).
+#
+# Measured defect (ct110, 2026-12-21/22, six or more times): the launcher's
+# ``_handle_retry`` requeues a failed run and the successor inherited the
+# failed run's workspace.  The failed run had cloned into a SUBFOLDER, so the
+# workspace root was a non-empty directory that is not a repository; the
+# workspace guard answered ``workspace_not_a_repo`` on every pass and the
+# retry stayed pending for ever, with no error on the entry and no event.
+#
+# The decision below is shared by both queue backends so the file store and
+# the Postgres store hand the launcher the same answer:
+#
+# (a) the original workspace is absent, empty, or ITSELF a git repository
+#     root the guard accepts: the successor keeps it exactly as before.  The
+#     RFP connector passes a prepared repository with ``continue_branch`` and
+#     depends on the retry continuing in it.
+# (b) otherwise the successor gets a FRESH SIBLING path -- the original
+#     directory name plus ``-r<attempt>`` -- inside the same configured root,
+#     not existing yet.  The failed workspace is NEVER deleted, moved or
+#     cleaned: it can hold unpushed work.
+# ---------------------------------------------------------------------------
+
+
+def workspace_is_acceptable_repo(workspace: str | Path) -> bool:
+    """True when ``workspace`` is itself a git repository root the guard accepts.
+
+    Mirrors ``workspace_guard.prepare_workspace_base``'s own classification
+    (a ``.git`` entry plus a usable work tree): the guard's ``not-a-repo``
+    mode is exactly ``not (repo / ".git").exists()``.
+    """
+
+    try:
+        repo = Path(workspace)
+        if not (repo / ".git").exists():
+            return False
+        return repo.is_dir()
+    except (OSError, ValueError):
+        return False
+
+
+def successor_workspace(
+    entry: QueueEntry,
+    *,
+    workspace_root: str | Path | None,
+    next_attempt: int,
+) -> str | None:
+    """The workspace a retry successor should use, or ``None`` to keep the original.
+
+    Returns ``None`` (keep ``entry.workspace`` exactly as today) when the
+    original is absent, empty, or itself a valid git repository root, and
+    when ``continue_branch``/``branch`` is set: a continuation task owns the
+    workspace it names and the retry must continue in it.
+
+    Otherwise returns a fresh sibling path -- ``<original name>-r<next_attempt>``
+    -- inside ``workspace_root`` (or, when no root is known, inside the
+    original's own parent), resolved so that it cannot escape that root
+    through ``..`` or a symlink, and never pointing at an existing path.  On a
+    name collision the attempt number is bumped (``-r3``, ``-r4``, ...) until
+    the candidate does not exist; the existing sibling is never reused.
+
+    When the original workspace cannot be located inside the root at all (its
+    resolved parent is outside), the original is kept rather than inventing a
+    path somewhere else.
+    """
+
+    if getattr(entry, "continue_branch", False) or getattr(entry, "branch", ""):
+        return None
+    original = str(entry.workspace or "").strip()
+    if not original:
+        return None
+    original_path = Path(original)
+    try:
+        if not original_path.exists():
+            return None  # (a) absent: the worker creates it, as today
+        if original_path.is_file():
+            pass  # not a directory at all: fresh sibling below
+        elif workspace_is_acceptable_repo(original_path):
+            return None  # (a) a valid repository root the guard accepts
+        elif not any(original_path.iterdir()):
+            return None  # (a) empty: the worker clones into it, as today
+    except OSError:
+        return None  # unreadable: leave today's behaviour alone
+
+    # (b) the original is a non-empty non-repository: fresh sibling.
+    root = Path(workspace_root) if workspace_root else original_path.parent
+    try:
+        root = Path(os.path.realpath(str(root)))
+    except (OSError, ValueError):
+        return None
+    if not root.is_dir():
+        # The configured root does not exist yet: nothing can be verified
+        # against it, so keep the original rather than guessing a location.
+        return None
+    # The original itself must resolve INSIDE the root: a workspace that
+    # names ``..`` or is a symlink pointing out of the root is not something
+    # a sibling of ours may be built from.  Its real parent must also sit
+    # inside the root (a symlinked parent component is followed first).
+    try:
+        resolved_original = Path(os.path.realpath(str(original_path)))
+        resolved_parent = Path(os.path.realpath(str(original_path.parent)))
+    except (OSError, ValueError):
+        return None
+    for resolved in (resolved_original, resolved_parent):
+        try:
+            resolved.relative_to(root)
+        except ValueError:
+            return None
+    name = original_path.name.rstrip()
+    if not name or name in (".", ".."):
+        return None
+    attempt = max(1, int(next_attempt or 1))
+    while True:
+        # The candidate is a sibling of the original AS NAMED (same parent
+        # directory, same root), never of its resolved target: a symlinked
+        # original must not get its sibling created next to the target.
+        candidate = original_path.parent / f"{name}-r{attempt}"
+        # ``realpath`` on a non-existing path resolves the existing prefix, so
+        # a symlinked parent -- or a pre-placed symlink at the candidate name
+        # itself -- is followed BEFORE the result is checked against the root.
+        try:
+            resolved_candidate = Path(os.path.realpath(str(candidate)))
+        except (OSError, ValueError):
+            return None
+        try:
+            resolved_candidate.relative_to(root)
+        except ValueError:
+            # The candidate escapes the root (a symlink sits at that name):
+            # never use it, try the next attempt number.
+            attempt += 1
+            if attempt > max(1, int(next_attempt or 1)) + _MAX_SUCCESSOR_COLLISIONS:
+                return None
+            continue
+        if resolved_candidate == resolved_original:
+            attempt += 1
+            continue
+        if not candidate.exists() and not candidate.is_symlink():
+            # Lexically normalised (``a/../task-r2`` -> ``task-r2``) so the
+            # entry never carries a ``..`` component; symlinks are NOT
+            # resolved here, the containment check above already did that.
+            return os.path.normpath(str(candidate))
+        attempt += 1  # collision: never reuse an existing sibling
+        if attempt > max(1, int(next_attempt or 1)) + _MAX_SUCCESSOR_COLLISIONS:
+            return None
 
 
 def _validate_task(value: Any) -> str:
@@ -1831,6 +2058,9 @@ class QueueStore:
         if entry.status not in ("pending", "failed"):
             return None
         entry.skip_reasons.append(str(reason)[:_MAX_QUEUE_REASON_CHARS])
+        # No silent wait (easybutt0n-17): stamp WHEN and WHY this entry was
+        # last skipped so the launcher can age a PERMANENT reason.
+        _stamp_skip(entry, reason, _now())
         return self.update(entry)
 
     def record_block(self, queue_id: str) -> QueueEntry | None:
@@ -1880,6 +2110,7 @@ class QueueStore:
         name_suffix: str = "",
         interrupted_run: str | None = None,
         continue_branch: bool | None = None,
+        workspace_root: str | Path | None = None,
     ) -> QueueEntry | None:
         """Create a successor pending entry for a failed entry.
 
@@ -1900,6 +2131,13 @@ class QueueStore:
                 sets it when the interrupted run left a pushed branch or an
                 open PR behind: the successor must CONTINUE that work rather
                 than start a fresh branch (task easybutt0n-17).
+            workspace_root: The configured workspace root (the supervisor's
+                ``workspace_root``).  Decides the successor's workspace
+                (easybutt0n-17, :func:`successor_workspace`): kept exactly as
+                the original's when that is absent, empty or a valid git
+                repository root; otherwise a fresh, non-existing sibling
+                ``<name>-r<attempt>`` inside this root.  The failed workspace
+                is never deleted, moved or cleaned.
 
         Returns:
             The new successor QueueEntry, or None if the original entry not found
@@ -1932,6 +2170,14 @@ class QueueStore:
         if entry.status != "failed":
             raise ValueError("can only requeue failed entries")
 
+        # Retry successor workspace (easybutt0n-17): keep the original when
+        # it is absent, empty or a valid repository root; otherwise hand the
+        # successor a fresh sibling inside the configured root and remember
+        # where it came from.  The failed workspace is never touched.
+        fresh_workspace = successor_workspace(
+            entry, workspace_root=workspace_root, next_attempt=entry.attempt + 1
+        )
+
         # Create successor entry. The continuation opt-ins (branch /
         # continue_branch) carry over (task 233): a retried continuation
         # task stays a continuation task, not a fresh one.  The R6 per-task
@@ -1941,7 +2187,7 @@ class QueueStore:
             queue_id=f"q-{uuid.uuid4().hex[:16]}",
             name=f"{entry.name}{name_suffix}" if name_suffix else entry.name,
             task=entry.task,
-            workspace=entry.workspace,
+            workspace=fresh_workspace or entry.workspace,
             max_rounds=entry.max_rounds,
             trio=fallback_trio or entry.trio,
             priority=entry.priority,
@@ -1974,6 +2220,9 @@ class QueueStore:
             work_origin=copy.deepcopy(entry.work_origin),
             not_before=float(not_before) if not_before is not None else None,
             wait_reason=str(wait_reason)[:64] if (not_before is not None and wait_reason) else None,
+            # easybutt0n-17: the failed run's workspace, when the successor
+            # was moved off it onto a fresh sibling; ``None`` when kept.
+            original_workspace=entry.workspace if fresh_workspace else None,
         )
 
         self._write(successor)
