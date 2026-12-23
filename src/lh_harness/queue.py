@@ -1801,6 +1801,31 @@ class QueueStore:
         path = self._path(queue_id)
         return self._read_path(path)
 
+    def get_for_resume(self, queue_id: str) -> QueueEntry | None:
+        """Read for a pre-PR resume without hiding an entry's read failure.
+
+        Ordinary queue lookups retain their historical soft-failure behaviour;
+        resuming a run whose profile depends on this entry must instead refuse
+        when a persisted entry cannot be decoded (easybutt0n-440, B-2).
+        """
+        path = self._path(queue_id)
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as exc:
+            raise OSError(f"unreadable queue entry {queue_id!r}") from exc
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("queue entry must be a JSON object")
+            entry = QueueEntry.from_dict(data)
+            if entry.status not in _VALID_STATUS:
+                raise ValueError("unknown queue entry status")
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            raise ValueError(f"unreadable queue entry {queue_id!r}") from exc
+        return entry
+
     def _read_path(self, path: Path) -> QueueEntry | None:
         try:
             raw = path.read_text(encoding="utf-8")

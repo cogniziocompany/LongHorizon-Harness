@@ -1553,14 +1553,14 @@ def _queue_entry_profile_resolver(
     API owns and returns the per-role profile pins a launch of that entry
     would carry NOW -- ``launcher.queue_entry_role_profiles`` over the merged
     trios the launcher holds this pass (settings-DB rows over the bootstrap
-    config).  None when there is no store, no launcher, no ``queue_id``, no
-    such entry, or the entry's trio names no profile: "the entry names none".
+    config).  None when there is no store, no launcher, no ``queue_id``, or
+    the entry's trio names no profile: "the entry names none".
 
+    A linked pre-PR record's missing or unreadable entry refuses the resume
+    before a worker starts; uncertainty never widens access to the default.
     A profile the entry names that the ONE parser refuses (unknown, padded,
     blank, wrongly typed) propagates as the parser's ``ValueError`` -- the
     supervisor wraps it into the resume refusal; nothing here defaults it.
-    A store failure reads as "no entry" (the resume keeps today's path for
-    an unlinked record) rather than failing the resume.
     """
     if queue_store is None or launcher is None:
         return None
@@ -1571,11 +1571,17 @@ def _queue_entry_profile_resolver(
         if not queue_id:
             return None
         try:
-            entry = queue_store.get(queue_id)
-        except Exception:
-            return None
+            entry = queue_store.get_for_resume(queue_id)
+        except Exception as exc:
+            raise ValueError(
+                f"queue entry {queue_id!r} is unreadable; refusing to resume "
+                "a record with no mcp_profile -- never the default"
+            ) from exc
         if entry is None:
-            return None
+            raise ValueError(
+                f"queue entry {queue_id!r} is missing; refusing to resume "
+                "a record with no mcp_profile -- never the default"
+            )
         trios = getattr(launcher, "_config", {}).get("trios", {})
         return queue_entry_role_profiles(entry, trios if isinstance(trios, dict) else {})
 

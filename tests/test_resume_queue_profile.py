@@ -24,6 +24,7 @@ and ``owner["mcp_profile"]`` are the reservation.
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -551,6 +552,103 @@ def _maintenance_app(monkeypatch, tmp_path: Path, trios: dict[str, Any]) -> tupl
     app = create_app(runs_root=root, supervisor=sup, auth_token="secret", bind_host="testserver", probe_open_pr=None)
     # Plain TestClient: the lifespan never starts the launcher loop, so no tick races.
     return TestClient(app), app, sup, entry, root
+
+
+# --- B-2 final blocker: an absent / unreadable linked entry is not "no profile" ---
+# Persist a real entry before removing or making it unreadable.  The HTTP boundary
+# must refuse without entering the worker-spawn boundary; the queue store itself
+# currently turns a read error into None, below the web resolver's try/except.
+
+
+@pytest.mark.parametrize("problem", ["missing", "unreadable"])
+@pytest.mark.parametrize("mode", ["retry", "continue"])
+def test_b2_missing_or_unreadable_linked_entry_refuses_without_starting_a_worker(
+    monkeypatch, tmp_path: Path, problem: str, mode: str
+) -> None:
+    client, _app, sup, entry, _root = _maintenance_app(
+        monkeypatch, tmp_path, {"kimi": {"agent": "claude_code", "model": "kimi-k3", "mcp_profile": "none"}}
+    )
+    spawns: list[tuple[Any, ...]] = []
+
+    def _no_worker(self: RunSupervisor, **kwargs: Any) -> dict[str, Any]:
+        spawns.append((kwargs["run_id"], kwargs["command"]))
+        raise AssertionError("a refused resume reached the worker-launch boundary")
+
+    monkeypatch.setattr(RunSupervisor, "_launch_worker", _no_worker)
+    run_id = f"20990101T000000Z_b2_{problem}_{mode}"
+    _terminal_pre_pr_run(sup, run_id, queue_id=entry.queue_id)
+    before = (sup._run_dir(run_id) / "control" / "owner.json").read_bytes()
+    entry_path = sup.runs_root / "queue" / f"{entry.queue_id}.json"
+    assert entry_path.is_file()  # a real persisted entry, not a synthetic store response
+    if problem == "missing":
+        entry_path.unlink()
+    else:
+        entry_path.chmod(0)
+        if os.geteuid() == 0:
+            pytest.skip("mode-0 permission refusal requires a non-root user")
+
+    try:
+        response = client.post(
+            f"/api/runs/{run_id}/resume",
+            json={"mode": mode, "cancelReasonAck": "reviewed cancellation"},
+            headers=_MAINTENANCE_AUTH,
+        )
+
+        assert response.status_code == 409, response.text
+        reason = response.json()["detail"]
+        assert entry.queue_id in reason
+        assert problem in reason
+        assert "no mcp_profile" in reason
+        assert "never the default" in reason
+        assert spawns == []
+        assert (sup._run_dir(run_id) / "control" / "owner.json").read_bytes() == before
+        assert not any(p.name.startswith(f"{run_id}-resume-") for p in sup.runs_root.iterdir())
+    finally:
+        if problem == "unreadable":
+            entry_path.chmod(0o600)
+
+
+def test_b2_unreadable_linked_entry_is_distinct_from_a_missing_one(tmp_path: Path) -> None:
+    """Exercise the file-store error-to-None caller independently of the HTTP tests."""
+    from lh_harness.queue import QueueStore
+
+    store = QueueStore(tmp_path)
+    entry = store.create({"name": "unreadable", "task": "t", "workspace": str(tmp_path), "trio": "kimi", "requested_by": "ci"})
+    path = tmp_path / "queue" / f"{entry.queue_id}.json"
+    path.chmod(0)
+    if os.geteuid() == 0:
+        pytest.skip("mode-0 permission refusal requires a non-root user")
+    try:
+        assert path.exists()
+        with pytest.raises(OSError, match="unreadable queue entry") as excinfo:
+            store.get_for_resume(entry.queue_id)
+        assert entry.queue_id in str(excinfo.value)
+    finally:
+        path.chmod(0o600)
+
+
+@pytest.mark.parametrize("mode", ["retry", "continue"])
+def test_b2_entry_belonging_to_another_run_keeps_its_none_pin(monkeypatch, tmp_path: Path, mode: str) -> None:
+    client, _app, sup, entry, _root = _maintenance_app(
+        monkeypatch, tmp_path, {"kimi": {"agent": "claude_code", "model": "kimi-k3", "mcp_profile": "none"}}
+    )
+    from lh_harness.queue import QueueStore
+
+    store = QueueStore(sup.runs_root)
+    store.mark_launched(entry.queue_id, "20990101T000000Z_another_run")
+    run_id = f"20990101T000000Z_b2_other_run_{mode}"
+    _terminal_pre_pr_run(sup, run_id, queue_id=entry.queue_id)
+
+    response = client.post(
+        f"/api/runs/{run_id}/resume",
+        json={"mode": mode, "cancelReasonAck": "reviewed cancellation"},
+        headers=_MAINTENANCE_AUTH,
+    )
+
+    assert response.status_code == 200, response.text
+    owner = sup.owner(response.json()["run"]["id"])
+    assert _argv_profile_flags(owner) == ["--auditor-mcp-profile=none", "--executor-mcp-profile=none", "--manager-mcp-profile=none"]
+    assert _reserved_role_profiles(owner) == {"manager": "none", "executor": "none", "auditor": "none"}
 
 
 def _park_in_manifest(root: Path, suspend_id: str, run_id: str, queue_id: str | None) -> None:
