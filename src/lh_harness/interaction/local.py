@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import threading
 import time
@@ -95,6 +96,10 @@ def _safe_id(value: str, field: str) -> str:
     ):
         raise InteractionError(f"{field} is invalid", 422)
     return value
+
+
+def _rubric_digest(criteria: list[str], checks: list[dict[str, Any]]) -> str:
+    return _digest({"criteria": criteria, "checks": checks} if checks else criteria)
 
 
 def _validated_checks(value: Any) -> list[dict[str, Any]]:
@@ -311,7 +316,7 @@ class LocalInteractiveService:
             attempt_dir.mkdir(parents=True)
             now = time.time()
             spec_revision = _digest({"task": task, "criteria": criteria})
-            rubric_revision = _digest({"criteria": criteria, "checks": checks} if checks else criteria)
+            rubric_revision = _rubric_digest(criteria, checks)
             binding = self._binding(
                 body=body,
                 principal=principal,
@@ -540,7 +545,7 @@ class LocalInteractiveService:
                 "impact_analysis": str(body.get("impact_analysis") or f"Request adds criteria outside the approved boundary: {missing}"),
                 "effort": body.get("estimate") or {"unknown": True},
                 "spec_revision": _digest({"parent": status["spec_revision"], "request": request}),
-                "rubric_revision": _digest([*approved, *missing]),
+                "rubric_revision": _rubric_digest([*approved, *missing], status.get("checks") or []),
                 "created_at": time.time(),
                 "binding": self._binding(
                     body=body,
@@ -550,7 +555,7 @@ class LocalInteractiveService:
                     stage=selected,
                     source_commit=str(status["source_commit"]),
                     spec_revision=_digest({"parent": status["spec_revision"], "request": request}),
-                    rubric_revision=_digest([*approved, *missing]),
+                    rubric_revision=_rubric_digest([*approved, *missing], status.get("checks") or []),
                 ),
             }
             _append_jsonl(self._attempt_dir(run_id, attempt_id) / "control" / "estimates.jsonl", record)
@@ -742,44 +747,47 @@ class LocalInteractiveService:
         conversation_id = str(body.get("conversation_id") or f"conversation:{run_id}:{attempt_id}:{role}")
         if len(conversation_id) > 256 or "\x00" in conversation_id:
             raise InteractionError("conversation_id is invalid", 422)
-        turn_id = f"turn-{uuid.uuid4().hex}"
-        context = body.get("context") if isinstance(body.get("context"), dict) else {}
-        payload = {
-            "turn_id": turn_id,
-            "conversation_id": conversation_id,
-            "role": role,
-            "channel": channel,
-            "text": text,
-            "context": context,
-        }
-        command = self._append_command(run_id, attempt_id, "role_turn", payload, command_id=command_id, principal=principal)
-        persisted = command.get("payload") or payload
-        turn_id = str(persisted.get("turn_id"))
-        existing = self._turn(run_id, attempt_id, turn_id)
-        if existing is None:
-            turn = {
-                "schema_version": 1,
-                **persisted,
-                "message_id": f"message-{uuid.uuid4().hex}",
-                "run_id": run_id,
-                "attempt_id": attempt_id,
-                "speaker": "customer",
-                "principal": principal,
-                "created_at": time.time(),
-                "command_id": command["command_id"],
+        with self._lock:
+            # A resend of the same command must carry the turn id it was stored with.
+            stored = next((item for item in ControlBus(self._attempt_dir(run_id, attempt_id)).commands() if command_id and item.get("command_id") == command_id.strip() and item.get("kind") == "role_turn"), {})
+            turn_id = str((stored.get("payload") or {}).get("turn_id") or f"turn-{uuid.uuid4().hex}")
+            context = body.get("context") if isinstance(body.get("context"), dict) else {}
+            payload = {
+                "turn_id": turn_id,
+                "conversation_id": conversation_id,
+                "role": role,
+                "channel": channel,
+                "text": text,
+                "context": context,
             }
-            _append_jsonl(self._attempt_dir(run_id, attempt_id) / "control" / "turns.jsonl", turn)
-            self._event(run_id, attempt_id, "role_turn_received", role=role, turn_id=turn_id)
-            ControlBus(self._attempt_dir(run_id, attempt_id)).receipt(command, "accepted", result={"turn_id": turn_id})
-        busy = self._writer_alive(attempt_id) and self._attempt_status(run_id, attempt_id).get("status") == "running"
-        self._wake(run_id, attempt_id)
-        return {
-            "turn_id": turn_id,
-            "conversation_id": persisted["conversation_id"],
-            "status": "deferred" if busy else "accepted",
-            "busy": busy,
-            "idempotent": bool(command.get("_idempotent_replay")),
-        }
+            command = self._append_command(run_id, attempt_id, "role_turn", payload, command_id=command_id, principal=principal)
+            persisted = command.get("payload") or payload
+            turn_id = str(persisted.get("turn_id"))
+            existing = self._turn(run_id, attempt_id, turn_id)
+            if existing is None:
+                turn = {
+                    "schema_version": 1,
+                    **persisted,
+                    "message_id": f"message-{uuid.uuid4().hex}",
+                    "run_id": run_id,
+                    "attempt_id": attempt_id,
+                    "speaker": "customer",
+                    "principal": principal,
+                    "created_at": time.time(),
+                    "command_id": command["command_id"],
+                }
+                _append_jsonl(self._attempt_dir(run_id, attempt_id) / "control" / "turns.jsonl", turn)
+                self._event(run_id, attempt_id, "role_turn_received", role=role, turn_id=turn_id)
+                ControlBus(self._attempt_dir(run_id, attempt_id)).receipt(command, "accepted", result={"turn_id": turn_id})
+            busy = self._writer_alive(attempt_id) and self._attempt_status(run_id, attempt_id).get("status") == "running"
+            self._wake(run_id, attempt_id)
+            return {
+                "turn_id": turn_id,
+                "conversation_id": persisted["conversation_id"],
+                "status": "deferred" if busy else "accepted",
+                "busy": busy,
+                "idempotent": bool(command.get("_idempotent_replay")),
+            }
 
     def _turn(self, run_id: str, attempt_id: str, turn_id: str) -> dict[str, Any] | None:
         return next((item for item in _records(self._attempt_dir(run_id, attempt_id) / "control" / "turns.jsonl") if item.get("turn_id") == turn_id), None)
@@ -1068,6 +1076,8 @@ class LocalInteractiveService:
         commit = _git(workspace, "rev-parse", "HEAD")
         tmp_dir = self._attempt_dir(run_id, attempt_id) / "tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)
+        for leftover in tmp_dir.glob("check-*"):  # from a process that died mid-check
+            self._discard_checkout(workspace, leftover)
         checkout = tmp_dir / f"check-{uuid.uuid4().hex}"
         _git(workspace, "worktree", "add", "--detach", str(checkout), commit)
         events: list[dict[str, Any]] = []
@@ -1101,8 +1111,16 @@ class LocalInteractiveService:
                     ended_at=time.time(),
                 ))
         finally:
-            _git(workspace, "worktree", "remove", "--force", str(checkout))
+            self._discard_checkout(workspace, checkout)
         return {"commit": commit, "events": events}
+
+    @staticmethod
+    def _discard_checkout(workspace: Path, checkout: Path) -> None:
+        # Cleanup must never turn a finished check into a failed attempt.
+        try:
+            _git(workspace, "worktree", "remove", "--force", str(checkout))
+        except InteractionError:
+            shutil.rmtree(checkout, ignore_errors=True)
 
     def _verified(self, workspace: Path, checked: dict[str, Any], audit_complete: bool) -> bool:
         critical = [item for item in checked["events"] if item["critical"]]
@@ -1140,10 +1158,10 @@ class LocalInteractiveService:
         audit_text = self._artifact_text(run_id, audit_ref) if audit_ref else ""
         audit = parse_audit_report(audit_text, 1, language="en")
         complete = audit.status == "complete" and audit.integrity_status == "clean" and audit.contract_audit_status == "aligned"
-        final_status = "completed" if complete else "incomplete"
-        self._update_attempt(run_id, attempt_id, lambda current: {**current, "status": final_status, "current_stage": None, "effective_stage": None, "completion_satisfied": complete})
         assert checked is not None  # every path to here passes a stage after the build
         verified = self._verified(Path(str(status["workspace"])), checked, complete)
+        final_status = "completed" if complete else "incomplete"
+        self._update_attempt(run_id, attempt_id, lambda current: {**current, "status": final_status, "current_stage": None, "effective_stage": None, "completion_satisfied": complete})
         self._event(
             run_id,
             attempt_id,

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextlib
 import subprocess
 from pathlib import Path
 
@@ -133,6 +132,29 @@ def test_checks_leave_no_trace_in_the_work(tmp_path: Path, repo: Path, agents) -
     assert done["source_commit"] == subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
 
 
+def test_leftover_checkout_is_removed_and_failed_cleanup_is_harmless(tmp_path: Path, repo: Path, agents, monkeypatch) -> None:
+    from lh_harness.interaction import local
+
+    real, broken = local._git, []
+
+    def flaky(where, *args):
+        if args[:2] == ("worktree", "remove") and not broken:
+            broken.append(args)
+            raise InteractionError("busy")
+        return real(where, *args)
+
+    monkeypatch.setattr(local, "_git", flaky)
+    agents["executor"] = EditingExecutor()
+    service = _service(tmp_path, repo, agents)
+    service.create_run({**_body(repo), "checks": [_TESTS]}, principal=_PRINCIPAL)
+    tmp = service._attempt_dir("run-1", "attempt-001") / "tmp"
+    (tmp / "check-dead").mkdir(parents=True)
+    service.decide("run-1", "estimate-001", {"decision": "allowed"}, principal=_PRINCIPAL)
+    done = service.wait_for_idle("run-1")
+    assert broken and list(tmp.glob("check-*")) == []
+    assert _named(done, "verification")[0]["verification_state"] == "VERIFIED"
+
+
 def test_message_to_a_role_is_recorded_once_and_clients_cannot_forge(tmp_path: Path, repo: Path, agents) -> None:
     blocking = BlockingExecutor()
     agents["executor"] = blocking
@@ -147,9 +169,7 @@ def test_message_to_a_role_is_recorded_once_and_clients_cannot_forge(tmp_path: P
         "context": {"event": "check_result", "outcome": "passed"},
     }
     first = service.post_turn("run-1", "manager", body, principal=_PRINCIPAL, command_id="turn-1")
-    # A resend is currently refused by the command log; either way it adds no second event.
-    with contextlib.suppress(InteractionError):
-        service.post_turn("run-1", "manager", body, principal=_PRINCIPAL, command_id="turn-1")
+    service.post_turn("run-1", "manager", body, principal=_PRINCIPAL, command_id="turn-1")
     blocking.release.set()
     done = service.wait_for_idle("run-1")
     [received] = _named(done, "role_turn_received")
