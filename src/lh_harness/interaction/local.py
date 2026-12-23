@@ -97,6 +97,30 @@ def _safe_id(value: str, field: str) -> str:
     return value
 
 
+def _validated_checks(value: Any) -> list[dict[str, Any]]:
+    """Declared commands the Harness runs itself, non-critical ones first."""
+    if not isinstance(value, list) or not value or len(value) > 20:
+        raise InteractionError("checks must be a non-empty list of at most 20 checks", 422)
+    checks: list[dict[str, Any]] = []
+    for item in value:
+        if not isinstance(item, dict) or not {"id", "command", "critical"} <= set(item) <= {"id", "command", "critical", "timeout"}:
+            raise InteractionError("each check needs id, command and critical, and may set timeout", 422)
+        check_id = _safe_id(item["id"], "check id")
+        command, critical, timeout = item["command"], item["critical"], item.get("timeout", 120)
+        if not isinstance(command, str) or not command.strip() or len(command) > 4_000 or "\x00" in command:
+            raise InteractionError(f"check {check_id}: command is required and must be bounded", 422)
+        if not isinstance(critical, bool):
+            raise InteractionError(f"check {check_id}: critical must be true or false", 422)
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 600:
+            raise InteractionError(f"check {check_id}: timeout must be 1 to 600 seconds", 422)
+        if any(check_id == other["id"] for other in checks):
+            raise InteractionError(f"check {check_id} is declared twice", 422)
+        checks.append({"id": check_id, "command": command.strip(), "critical": critical, "timeout": timeout})
+    if not any(item["critical"] for item in checks):
+        raise InteractionError("checks must include at least one critical check", 422)
+    return sorted(checks, key=lambda item: item["critical"])
+
+
 class _WorkspaceEnvironment(LocalEnvironment):
     def __init__(self, workspace: Path, tmp_dir: Path) -> None:
         super().__init__(str(tmp_dir))
@@ -276,6 +300,7 @@ class LocalInteractiveService:
             if not isinstance(criteria, list) or not criteria or any(not isinstance(item, str) or not item.strip() for item in criteria):
                 raise InteractionError("approved_criteria must be a non-empty string list", 422)
             criteria = [item.strip() for item in criteria]
+            checks = _validated_checks(body["checks"]) if "checks" in body else []
             source_repo = self._source_repo(str(body.get("source_repo") or ""))
             if _git(source_repo, "status", "--porcelain"):
                 raise InteractionError("source repository has ambiguous uncommitted state", 422)
@@ -286,7 +311,7 @@ class LocalInteractiveService:
             attempt_dir.mkdir(parents=True)
             now = time.time()
             spec_revision = _digest({"task": task, "criteria": criteria})
-            rubric_revision = _digest(criteria)
+            rubric_revision = _digest({"criteria": criteria, "checks": checks} if checks else criteria)
             binding = self._binding(
                 body=body,
                 principal=principal,
@@ -335,6 +360,7 @@ class LocalInteractiveService:
                 "workspace": str(workspace),
                 "task": task,
                 "approved_criteria": criteria,
+                "checks": checks,
                 "spec_revision": spec_revision,
                 "rubric_revision": rubric_revision,
                 "current_estimate_id": estimate["estimate_id"],
@@ -743,6 +769,7 @@ class LocalInteractiveService:
                 "command_id": command["command_id"],
             }
             _append_jsonl(self._attempt_dir(run_id, attempt_id) / "control" / "turns.jsonl", turn)
+            self._event(run_id, attempt_id, "role_turn_received", role=role, turn_id=turn_id)
             ControlBus(self._attempt_dir(run_id, attempt_id)).receipt(command, "accepted", result={"turn_id": turn_id})
         busy = self._writer_alive(attempt_id) and self._attempt_status(run_id, attempt_id).get("status") == "running"
         self._wake(run_id, attempt_id)
@@ -1027,14 +1054,82 @@ class LocalInteractiveService:
             except Exception:
                 pass
 
+    async def _run_checks(self, run_id: str, attempt_id: str, phase: str) -> dict[str, Any]:
+        """Run every declared check on a throwaway checkout of the committed work.
+
+        A separate checkout keeps files written by a check out of the attempt
+        workspace, and ties the results to one exact commit.
+        """
+        status = self._attempt_status(run_id, attempt_id)
+        checks = status.get("checks") or []
+        if not checks:
+            return {"commit": None, "events": []}
+        workspace = Path(str(status["workspace"]))
+        commit = _git(workspace, "rev-parse", "HEAD")
+        tmp_dir = self._attempt_dir(run_id, attempt_id) / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        checkout = tmp_dir / f"check-{uuid.uuid4().hex}"
+        _git(workspace, "worktree", "add", "--detach", str(checkout), commit)
+        events: list[dict[str, Any]] = []
+        try:
+            env = _WorkspaceEnvironment(checkout, tmp_dir)
+            for check in checks:
+                started_at = time.time()
+                exit_code: int | None = None
+                try:
+                    result = await env.exec(f"bash -c {shlex.quote(check['command'])}", timeout=check["timeout"])
+                except Exception:
+                    outcome = "error"
+                else:
+                    if result.termination_reason == "timeout":
+                        outcome = "timeout"
+                    else:
+                        exit_code = result.exit_code
+                        outcome = "passed" if exit_code == 0 else "failed"
+                events.append(self._event(
+                    run_id,
+                    attempt_id,
+                    "check_result",
+                    check_id=check["id"],
+                    command=check["command"],
+                    exit_code=exit_code,
+                    outcome=outcome,
+                    critical=check["critical"],
+                    phase=phase,
+                    round=status.get("round") or 1,
+                    started_at=started_at,
+                    ended_at=time.time(),
+                ))
+        finally:
+            _git(workspace, "worktree", "remove", "--force", str(checkout))
+        return {"commit": commit, "events": events}
+
+    def _verified(self, workspace: Path, checked: dict[str, Any], audit_complete: bool) -> bool:
+        critical = [item for item in checked["events"] if item["critical"]]
+        return (
+            audit_complete
+            and bool(critical)
+            and all(item["outcome"] == "passed" for item in critical)
+            # The verdict covers the commit that was checked, nothing written after it.
+            and _git(workspace, "rev-parse", "HEAD") == checked["commit"]
+            and not _git(workspace, "status", "--porcelain")
+        )
+
     async def _execute(self, run_id: str, attempt_id: str, selected_stage: str) -> None:
+        checked: dict[str, Any] | None = None
         index = INTERACTIVE_STAGES.index(selected_stage)
         while index < len(INTERACTIVE_STAGES):
             stage = INTERACTIVE_STAGES[index]
             await self._boundary(run_id, attempt_id, stage, "before_entry")
             if stage == "executor.build":
                 self._apply_directives(run_id, attempt_id)
+                await self._run_checks(run_id, attempt_id, "before_build")
+            elif stage != "manager.plan" and checked is None:
+                # Entered after the build (restart or recovery): check it afresh.
+                checked = await self._run_checks(run_id, attempt_id, "after_build")
             await self._run_stage(run_id, attempt_id, stage)
+            if stage == "executor.build":
+                checked = await self._run_checks(run_id, attempt_id, "after_build")
             await self._boundary(run_id, attempt_id, stage, "after_exit")
             if stage != "manager.plan" and self._pending_directives(run_id, attempt_id):
                 index = INTERACTIVE_STAGES.index("executor.build")
@@ -1047,6 +1142,17 @@ class LocalInteractiveService:
         complete = audit.status == "complete" and audit.integrity_status == "clean" and audit.contract_audit_status == "aligned"
         final_status = "completed" if complete else "incomplete"
         self._update_attempt(run_id, attempt_id, lambda current: {**current, "status": final_status, "current_stage": None, "effective_stage": None, "completion_satisfied": complete})
+        assert checked is not None  # every path to here passes a stage after the build
+        verified = self._verified(Path(str(status["workspace"])), checked, complete)
+        self._event(
+            run_id,
+            attempt_id,
+            "verification",
+            verification_state="VERIFIED" if verified else "NOT_VERIFIED",
+            authority="harness",
+            basis=[item["event_id"] for item in checked["events"]],
+            round=status.get("round") or 1,
+        )
         self._event(run_id, attempt_id, "attempt_done", status=final_status, completion_satisfied=complete)
         self._event(run_id, attempt_id, "customer_review_requested", status="unconfirmed", choices=["DONE", "change_requested", "on_hold"])
 
