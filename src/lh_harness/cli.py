@@ -364,6 +364,40 @@ FINISH_POLICY_READ_ATTEMPTS = 3
 #: long, but long enough for a store that is reconnecting to come back.
 FINISH_POLICY_RETRY_PAUSE_SECONDS = 0.2
 
+#: easybutt0n-440, fix C: THE DECISION for a queue entry that could not be
+#: read.
+#:
+#: There are two cases, and they are NOT the same thing:
+#:
+#: * the entry was READ and it is KNOWN to carry no ``on_finish``.  Nothing
+#:   was lost -- the entry answered.  The run has no policy, so it asks,
+#:   byte for byte as before a1784e0e.  This is the ordinary run.
+#: * the entry could NOT be read: it is damaged, or it is gone.  The file
+#:   store answers ``None`` for both (``queue.py::QueueStore._read_path``),
+#:   so the store cannot tell them apart -- and neither can we.  The entry
+#:   may well have carried ``on_finish="end"``; we simply cannot prove it.
+#:
+#: The DECISION for the second case is to STOP BEFORE ROUND ONE, and this
+#: constant is where that decision is STATED, so it is read as a decision
+#: and not as a side effect of the order of the fallbacks.
+#:
+#: Why not ask, as before a1784e0e: asking is only safe when the run really
+#: has no policy.  A run that WAS told to close itself and cannot prove it
+#: would open the approval and wait for a person forever -- the exact
+#: silent downgrade a1784e0e was written to remove.  The cost of asking when
+#: we do not know is a run that hangs; the cost of stopping when we do not
+#: know is a run that ends without having spent anything.
+#:
+#: Why it is never FAILED after paid rounds: the run ends AT WORKER START,
+#: so ``rounds_run`` is 0.  Nothing was paid, and the reason is the FIXED
+#: WORD ``policy_unreadable``, so the classifier never reads the detail
+#: behind the colon and never requeues the run as a second paid attempt.
+FINISH_POLICY_UNREADABLE_DECISION = "stop_before_first_round"
+
+#: The decision for the case the entry was read and it is KNOWN to carry no
+#: ``on_finish``: the run asks, byte for byte as before a1784e0e.
+FINISH_POLICY_KNOWN_ABSENT_DECISION = "ask"
+
 
 def _read_owner_finish_policy(run_dir: Any) -> Any:
     """Read the finish policy off the run's OWN owner record.
@@ -443,6 +477,22 @@ def _resolve_finish_policy_at_worker_start(
 
     A run with NO queue id is untouched: it has no policy, it asks, byte
     for byte as before.
+
+    easybutt0n-440, fix C: the DECISION for the ordinary run, and it is
+    STATED here so it is read as a decision and not as a side effect of the
+    order of the fallbacks:
+
+    * An entry that was READ and is KNOWN to carry no ``on_finish`` keeps
+      ASKING, byte for byte as before a1784e0e.  Nothing was lost -- the
+      entry answered -- so the run really has no policy to end on.
+    * An entry that could NOT be read (damaged, or gone) STOPS BEFORE ROUND
+      ONE with the fixed reason ``policy_unreadable``.  The file store
+      answers ``None`` for both a damaged and a missing file, so the two are
+      the same case; and the entry may well have carried ``on_finish="end"``,
+      so asking could hang a self-closing run forever.
+
+    See ``FINISH_POLICY_UNREADABLE_DECISION`` and
+    ``FINISH_POLICY_KNOWN_ABSENT_DECISION``.
     """
     from .on_finish import (
         FinishPolicy,
@@ -466,8 +516,21 @@ def _resolve_finish_policy_at_worker_start(
             last_error = f"{type(exc).__name__}: {exc}"
         else:
             if not policy.read_error:
-                # The entry was read and it carries no error: the policy is
-                # known.  This is the same policy the pre-fix worker used.
+                # easybutt0n-440, fix C: the entry WAS READ.  There is
+                # nothing that was lost and nothing that has to be guessed.
+                #
+                # It may carry a policy ("end") or it may be KNOWN to carry
+                # none (the ordinary run).  Both are policies the run can
+                # act on, so both are taken as they are:
+                #
+                # * KNOWN to carry no ``on_finish`` -> the run ASKS, byte for
+                #   byte as before a1784e0e
+                #   (``FINISH_POLICY_KNOWN_ABSENT_DECISION``).  The entry
+                #   answered, so the run really has no policy to end on.
+                # * it carries ``on_finish="end"`` -> the run ends itself.
+                #
+                # The read is NOT retried here: the entry answered, so there
+                # is nothing to retry.
                 if not policy.is_end:
                     return FinishPolicy(
                         mode=policy.mode,
@@ -478,6 +541,9 @@ def _resolve_finish_policy_at_worker_start(
                     result_files=policy.result_files,
                     workspace=str(workspace or ""),
                 )
+            # The entry could NOT be read: it is damaged, or it is gone.
+            # This is the UNREADABLE case, and it is NOT the ordinary run:
+            # we cannot prove the entry carried no ``on_finish``.
             last_error = policy.read_error
         if attempt < FINISH_POLICY_READ_ATTEMPTS:
             # A SHORT pause between the attempts.  The worker is about to
@@ -495,10 +561,13 @@ def _resolve_finish_policy_at_worker_start(
             workspace=str(workspace or "") if fallback.is_end else "",
         )
 
-    # Both sources failed.  The run ends BEFORE the first round, with the
-    # FIXED WORD as the reason, so the classifier can never read the detail
-    # behind the colon as a provider fault and requeue the run for a second
-    # paid attempt.
+    # Both sources failed.  easybutt0n-440, fix C: THE DECISION for an
+    # entry that could not be read is to STOP BEFORE ROUND ONE
+    # (``FINISH_POLICY_UNREADABLE_DECISION``).  The run ends HERE, at
+    # worker start, with the FIXED WORD as the reason, so the classifier can
+    # never read the detail behind the colon as a provider fault and
+    # requeue the run for a second paid attempt -- and ``rounds_run`` is 0,
+    # so nothing was paid for it.
     detail = last_error or "the finish policy could not be read"
     return FinishPolicy(
         read_error=policy_unreadable_reason(

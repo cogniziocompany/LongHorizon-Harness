@@ -705,6 +705,18 @@ run can never be queued again as a second paid attempt.
 A run that was **not** launched from the queue has no policy to read, and
 keeps asking exactly as before.
 
+An entry that **was read** and is known to carry no `on_finish` is a different
+case, and it keeps asking too, byte for byte as before: nothing was lost, the
+entry answered, so the run really has no policy to end on.
+
+An entry that could **not** be read — damaged, or gone — is the case above.
+The file store answers "not found" for a damaged file and for a missing one
+alike, so the two are the same case, and the entry may well have carried
+`on_finish="end"`: the run cannot prove that it did not. It therefore stops
+**before its first round** rather than asking. Asking is only safe when the
+run really has no policy; a run that was told to close itself and cannot
+prove it would open the approval and wait for a person forever.
+
 ## Postgres backend and migration order
 
 The file store (atomic JSON files under the runs root) is the default. Setting

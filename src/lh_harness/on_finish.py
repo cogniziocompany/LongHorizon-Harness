@@ -287,11 +287,33 @@ def policy_unreadable_reason(detail: str) -> str:
     free text, so a "timeout" in it was read as an episode timeout and a
     queue id with a "429" in it as a provider rate limit -- both RETRYABLE,
     so a finished run was queued again as a second paid run.
+
+    easybutt0n-440, fix C: the function is IDEMPOTENT.  A reason is often
+    built by wrapping another reason -- the worker start wraps the store's
+    "not found" reason in "the finish policy of queue entry q-x could not
+    be read" -- and without this the word appeared twice::
+
+        policy_unreadable: ... could not be read: policy_unreadable: ...
+
+    The classifier only ever reads the word in front of the FIRST colon, so
+    the doubled word was never a correctness bug, but it is a confusing
+    message and a reader who greps for the word finds it twice.  The word is
+    therefore stripped off the detail -- wherever it sits in it -- before it
+    is put back on, so the reason carries the word exactly once.
     """
     text = str(detail or "").strip()
     if not text:
         return POLICY_UNREADABLE
-    return f"{POLICY_UNREADABLE}: {text}"
+    # The detail may already BE a reason, or may carry one: keep the word
+    # exactly once, in front, and let the rest be plain detail.
+    parts = [
+        part.strip()
+        for part in text.split(":")
+        if part.strip() and part.strip().lower() != POLICY_UNREADABLE
+    ]
+    if not parts:
+        return POLICY_UNREADABLE
+    return f"{POLICY_UNREADABLE}: {': '.join(parts)}"
 
 
 def _read_field(source: Any, name: str) -> Any:
