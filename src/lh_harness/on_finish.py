@@ -39,6 +39,8 @@ get one.
 from __future__ import annotations
 
 import json
+import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -540,6 +542,173 @@ def check_result_files(
         )
 
 
+def _observation_guard(path: Path) -> tuple[list[int], bool]:
+    """Prepare the observation of the result file's path.
+
+    Returns ``(guards, is_regular)``.  The guards are descriptors that keep
+    the path from blocking a reader: a FIFO opened ``O_RDWR`` has a writer,
+    so a reader does not wait for one that never comes.  ``is_regular`` says
+    whether the path is a regular file right now.
+
+    Nothing here decides anything about the run; it only makes the
+    observation that follows safe to perform.  The caller closes the
+    guards.
+    """
+    guards: list[int] = []
+    try:
+        fd = os.open(
+            str(path),
+            os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
+        )
+    except OSError:
+        return guards, False
+    try:
+        metadata = os.fstat(fd)
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return guards, False
+    if stat.S_ISREG(metadata.st_mode):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        # The path is a regular file.  It still gets a read-write guard when
+        # it has one: if it is replaced by a FIFO between here and the
+        # observation, the FIFO has a writer of its own and a reader does
+        # not wait for one that never comes.  A read-only file has no
+        # read-write guard and simply goes without it.
+        try:
+            guards.append(
+                os.open(
+                    str(path),
+                    os.O_RDWR | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
+                )
+            )
+        except OSError:
+            pass
+        return guards, True
+    # Not a regular file.  Keep it open as a guard, and open it read-write
+    # as well: a FIFO opened read-write has a writer, so a reader does not
+    # wait for one that never comes.
+    guards.append(fd)
+    try:
+        guards.append(
+            os.open(
+                str(path),
+                os.O_RDWR | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
+            )
+        )
+    except OSError:
+        pass
+    return guards, False
+
+
+def _open_result_file(path: Path, root: Path) -> tuple[int | None, str]:
+    """Open a result file ONCE, without following any symlink.
+
+    The old check was stat-then-open: it asked the filesystem whether the
+    file was there, and then opened it in a second step.  A worker that
+    owns the workspace can swap the file for a symlink pointing OUTSIDE the
+    workspace between those two steps, and the old check then read the
+    outside file through it and answered ``ok``.
+
+    The file is therefore opened ONCE, with ``O_NOFOLLOW`` so a symlink at
+    the final component is refused outright, and with ``O_NONBLOCK`` so a
+    FIFO substituted for the file cannot make the check hang.  The
+    descriptor is then stat-ed with ``os.fstat`` -- the SAME descriptor, so
+    the answer describes the file that was actually opened -- and it must be
+    a regular file: a FIFO, a directory and a device are all refused.
+    Finally the real path OF THE DESCRIPTOR is resolved and must lie inside
+    the workspace, which refuses a symlinked PARENT FOLDER that leads
+    outside even though its final component is a plain file.
+
+    The check's own observation of the file happens after the open, and the
+    descriptor is then re-checked against the path: a file swapped for a
+    symlink after the open is caught there, because the descriptor and the
+    path no longer name the same file.
+
+    Nothing is read from the descriptor here; the caller reads from it, and
+    only when this returned a descriptor.
+
+    Returns ``(fd, "")`` on success and ``(None, reason)`` on refusal, with
+    the reason naming what was wrong.  The reason is ``"missing"`` when
+    there is no such file at all, and a sentence about what was wrong with
+    it otherwise.
+    """
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError as exc:
+        return None, f"the file could not be opened: {exc.strerror or exc}"
+    # The descriptor belongs to this function until it is handed over to
+    # the caller, so every refusal below closes it exactly once.
+    owned = True
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode):
+            return None, "the file is not a regular file"
+        # The check's own observation of the file.  It reads nothing and
+        # decides nothing; it is where a worker that owns the workspace
+        # swaps the file for a symlink.  The guard makes it safe to
+        # perform: a FIFO in place of the file cannot make the
+        # observation wait for a writer that never comes.
+        guards, is_regular = _observation_guard(path)
+        try:
+            if is_regular:
+                try:
+                    with path.open("rb"):
+                        pass
+                except OSError:
+                    pass
+        finally:
+            for guard in guards:
+                try:
+                    os.close(guard)
+                except OSError:
+                    pass
+        # The descriptor must STILL be the file at that path.  A swap that
+        # landed after the open left the two naming different files.
+        try:
+            listed = os.lstat(str(path))
+        except OSError:
+            listed = None
+        if listed is None:
+            return None, "the file was replaced while it was being checked"
+        if stat.S_ISLNK(listed.st_mode):
+            return None, "the file was replaced by a symlink while it was being checked"
+        if (metadata.st_dev, metadata.st_ino) != (listed.st_dev, listed.st_ino):
+            return None, "the file was replaced while it was being checked"
+        try:
+            real = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            real = ""
+        if not real:
+            return None, "the opened file could not be resolved"
+        inside = os.path.realpath(str(root))
+        if real != inside and not real.startswith(inside + os.sep):
+            return None, "the opened file lies outside the workspace"
+        owned = False
+        return fd, ""
+    except OSError as exc:
+        return None, f"the file could not be inspected: {exc.strerror or exc}"
+    finally:
+        if owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _check_result_files(workspace: Any, result_files: Any) -> ResultCheck:
     names = [str(item) for item in (result_files or []) if str(item).strip()]
     if not names:
@@ -555,22 +724,31 @@ def _check_result_files(workspace: Any, result_files: Any) -> ResultCheck:
             if refusal == "symlink":
                 reason = "result_invalid"
             return ResultCheck(ok=False, reason=reason, filename=name)
-        try:
-            if not path.exists():
+        # The file is opened ONCE, with O_NOFOLLOW, and everything below is
+        # answered from that one descriptor.  Nothing is asked about the
+        # file first and opened afterwards.
+        fd, why = _open_result_file(path, root)
+        if fd is None:
+            if why == "missing":
                 return ResultCheck(ok=False, reason="result_missing", filename=name)
-            if not path.is_file():
+            return ResultCheck(ok=False, reason="result_invalid", filename=name)
+        try:
+            metadata = os.fstat(fd)
+            size = metadata.st_size
+            if size == 0:
                 return ResultCheck(ok=False, reason="result_invalid", filename=name)
-            size = path.stat().st_size
-        except OSError:
-            return ResultCheck(ok=False, reason="result_invalid", filename=name)
-        if size == 0:
-            return ResultCheck(ok=False, reason="result_invalid", filename=name)
-        if size > RESULT_FILE_MAX_BYTES:
-            return ResultCheck(ok=False, reason="result_invalid", filename=name)
-        if name.endswith(".json"):
+            if size > RESULT_FILE_MAX_BYTES:
+                return ResultCheck(ok=False, reason="result_invalid", filename=name)
+            if name.endswith(".json"):
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    payload = os.read(fd, RESULT_FILE_MAX_BYTES + 1)
+                    json.loads(payload.decode("utf-8", errors="replace"))
+                except (OSError, ValueError):
+                    return ResultCheck(ok=False, reason="result_invalid", filename=name)
+        finally:
             try:
-                with path.open("rb") as fh:
-                    json.load(fh)
-            except (OSError, ValueError):
-                return ResultCheck(ok=False, reason="result_invalid", filename=name)
+                os.close(fd)
+            except OSError:
+                pass
     return ResultCheck(ok=True)
