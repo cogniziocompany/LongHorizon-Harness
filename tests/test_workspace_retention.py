@@ -101,6 +101,32 @@ NOW = 1_792_752_000.0
 # before.  The chosen parent is the first of TMPDIR-independent candidates
 # that exists, is writable and has no harness-owned component.
 _TEMP_BASE_CANDIDATES = ("/tmp", "/var/tmp")
+#
+# The SECOND ambient element this module depends on: the git configuration
+# the shell injects.  A harness worker exports ``GIT_CONFIG_COUNT`` together
+# with ``GIT_CONFIG_KEY_<n>``/``GIT_CONFIG_VALUE_<n>``; one of the injected
+# entries can be an EMPTY ``url.https://.insteadOf``.  An empty insteadOf
+# matches EVERY url, so git rewrites even a plain local path into
+# ``https:///path/to/repo`` -- which breaks every ``git push`` this module
+# performs against its own local fixture remotes (measured: ``git push``
+# exits 128 with ``fatal: unable to access 'https:///tmp/.../remote.git/'``).
+#
+# The ambient config reaches the git children through the environment, and it
+# is NOT scrubbed by the code under test: ``scrub_env`` in
+# ``src/lh_harness/safe_subprocess.py:30`` drops the ``LH_HARNESS_*``
+# control-plane names only, so ``GIT_CONFIG_COUNT`` survives into
+# ``child_env()`` (``safe_subprocess.py:40``) and into every
+# ``_run_git`` probe (``src/lh_harness/disk_retention/workspaces.py:492``).
+# ``-c url.https://.insteadOf=`` on the command line does NOT undo it (the
+# injected entry still wins); ``GIT_CONFIG_COUNT=0`` in the CHILD's
+# environment does (git ignores the KEY/VALUE names when COUNT is 0).
+#
+# So the isolation below sets ``GIT_CONFIG_COUNT=0`` for this module and
+# clears the ``GIT_CONFIG_KEY_*``/``GIT_CONFIG_VALUE_*`` names, restoring
+# every one of them afterwards.  Only NAMES are ever handled here, never
+# values.
+_GIT_CONFIG_NAMES = ("GIT_CONFIG_COUNT",)
+_GIT_CONFIG_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
 
 
 def _harness_owned(path: Path) -> bool:
@@ -132,19 +158,30 @@ def _neutral_temp_parent() -> Path:
 
 @pytest.fixture(autouse=True, scope="module")
 def _isolate_from_worker_scratch(tmp_path_factory: pytest.TempPathFactory) -> Any:
-    """Pin this module's ``tmp_path`` base to a non-harness-owned directory.
+    """Isolate this module from the two ambient elements a harness worker adds.
 
-    ``tmp_path`` is what every filesystem test in this module builds its tree
-    under, and the work root under test is ``tmp_path / "work"``.  When the
-    ambient temp base is harness-owned (``.../.lh-harness/scratch/<run-id>``,
-    the shape a harness worker exports), that work root carries the
-    ``.lh-harness`` component and the sweep refuses it -- every filesystem
-    test in this file fails with the sweep returning no reports at all.
+    1. THE TEMP BASE.  ``tmp_path`` is what every filesystem test in this
+    module builds its tree under, and the work root under test is
+    ``tmp_path / "work"``.  When the ambient temp base is harness-owned
+    (``.../.lh-harness/scratch/<run-id>``, the shape a harness worker
+    exports), that work root carries the ``.lh-harness`` component and the
+    sweep refuses it -- every filesystem test in this file fails with the
+    sweep returning no reports at all.  Re-pointing the temp base here makes
+    the module's temp location a property of the TEST, not of the shell that
+    happened to launch it.  The base is only overridden when the ambient one
+    is harness-owned, so a clean shell keeps pytest's own base untouched.
 
-    Re-pointing the temp base here makes the module's temp location a
-    property of the TEST, not of the shell that happened to launch it.  The
-    base is only overridden when the ambient one is harness-owned, so a clean
-    shell keeps pytest's own base untouched.
+    2. THE INJECTED GIT CONFIGURATION.  A worker also exports
+    ``GIT_CONFIG_COUNT`` with ``GIT_CONFIG_KEY_<n>``/``GIT_CONFIG_VALUE_<n>``
+    entries; an EMPTY ``url.https://.insteadOf`` among them rewrites every
+    url -- including the local paths this module pushes to -- into
+    ``https:///...``, so every ``git push`` in this module exits 128.  The
+    injected config reaches the git children through the environment and is
+    not scrubbed by the code under test (``scrub_env``,
+    ``src/lh_harness/safe_subprocess.py:30``, drops the ``LH_HARNESS_*``
+    control-plane names only).  Here the names are cleared and
+    ``GIT_CONFIG_COUNT`` is set to ``0``, which git honours by ignoring the
+    KEY/VALUE names entirely.
 
     The ambient ``TMPDIR``/``TEMP``/``TMP`` are also cleared for the children
     this module spawns (``git``): a child that inherits the worker's scratch
@@ -152,39 +189,48 @@ def _isolate_from_worker_scratch(tmp_path_factory: pytest.TempPathFactory) -> An
     territory.  The names are cleared, never valued.
 
     EVERY piece of ambient state this fixture touches is restored in the
-    ``finally`` block below -- the three temp variables (with their previous
-    values, or their previous absence) and pytest's ``_basetemp`` -- so the
-    isolation cannot leak into the modules that run after this one.  The
-    temporary base is per-PID, so two runs of this suite on the same machine
-    cannot collide on the same directory.
+    ``finally`` block below -- the three temp variables and every
+    ``GIT_CONFIG_*`` name (with their previous values, or their previous
+    absence) and pytest's ``_basetemp`` -- so the isolation cannot leak into
+    the modules that run after this one.  The temporary base is per-PID, so
+    two runs of this suite on the same machine cannot collide on the same
+    directory.
     """
 
     import tempfile
 
     ambient = Path(tempfile.gettempdir())
-    if not _harness_owned(ambient):
-        # Clean shell: pytest's own base is already outside harness-owned
-        # territory.  Nothing to isolate, nothing to restore.
-        yield
-        return
+    ambient_is_harness_owned = _harness_owned(ambient)
 
     # Per-PID base directory: two concurrent or repeated runs of this suite
     # on one machine must never share a base directory.
     base = _neutral_temp_parent() / f"lh-harness-retention-tests-{os.getpid()}"
-    base.mkdir(parents=True, exist_ok=True)
-    # ``_basetemp`` is the lazily-resolved base pytest's TempPathFactory
-    # caches; setting it before the first ``tmp_path`` in this module is
-    # created moves every per-test directory under ``base``.
     previous_basetemp = tmp_path_factory._basetemp  # noqa: SLF001
-    tmp_path_factory._basetemp = base  # noqa: SLF001
+    if ambient_is_harness_owned:
+        base.mkdir(parents=True, exist_ok=True)
+        # ``_basetemp`` is the lazily-resolved base pytest's TempPathFactory
+        # caches; setting it before the first ``tmp_path`` in this module is
+        # created moves every per-test directory under ``base``.
+        tmp_path_factory._basetemp = base  # noqa: SLF001
 
-    # Children (the git probes) must not inherit the worker's scratch tree.
-    # Remember each name's previous value (or its absence) so it can be put
-    # back exactly as it was.
+    # Children (the git probes) must not inherit the worker's scratch tree,
+    # nor the git configuration the worker injects.  Remember each name's
+    # previous value (or its absence) so it can be put back exactly as it
+    # was.  Only NAMES are handled, never values.
     temp_names = ("TMPDIR", "TEMP", "TMP")
-    previous_env = {name: os.environ.get(name) for name in temp_names}
+    git_config_names = [
+        name
+        for name in os.environ
+        if name in _GIT_CONFIG_NAMES or name.startswith(_GIT_CONFIG_PREFIXES)
+    ]
+    previous_env = {name: os.environ.get(name) for name in (*temp_names, *git_config_names)}
     for name in temp_names:
         os.environ.pop(name, None)
+    for name in git_config_names:
+        os.environ.pop(name, None)
+    # git ignores the KEY/VALUE names when the count is 0, so the injected
+    # configuration cannot reach any child git.
+    os.environ["GIT_CONFIG_COUNT"] = "0"
 
     try:
         yield
@@ -196,6 +242,10 @@ def _isolate_from_worker_scratch(tmp_path_factory: pytest.TempPathFactory) -> An
                 os.environ.pop(name, None)
             else:
                 os.environ[name] = value
+        # ``GIT_CONFIG_COUNT`` may have been absent before: restore the
+        # absence too, not just the value.
+        if "GIT_CONFIG_COUNT" not in previous_env:
+            os.environ.pop("GIT_CONFIG_COUNT", None)
         tmp_path_factory._basetemp = previous_basetemp  # noqa: SLF001
         # Leave nothing of ours behind in the shared temp location.
         shutil.rmtree(base, ignore_errors=True)
@@ -1673,6 +1723,13 @@ class TestWiring:
 # consulted, and no existing assertion is weakened.
 _GUARD_TEST = "tests/test_workspace_retention.py::test_retention_tests_pass_under_worker_style_environment"
 _WORKER_STYLE_ENV_NAMES = ("TMPDIR", "TEMP", "TMP")
+# The hostile git configuration a harness worker injects, reproduced ON
+# PURPOSE in the child so that the guard does not depend on the ambient
+# shell being clean: an EMPTY ``url.https://.insteadOf`` rewrites every url
+# (even a plain local path) into ``https:///...`` and breaks every
+# ``git push`` this module performs.  See the module docstring above.
+_HOSTILE_GIT_CONFIG_KEY = "url.https://.insteadof"
+_HOSTILE_GIT_CONFIG_VALUE = ""
 
 
 def test_retention_tests_pass_under_worker_style_environment(tmp_path: Path) -> None:
@@ -1683,6 +1740,12 @@ def test_retention_tests_pass_under_worker_style_environment(tmp_path: Path) -> 
     the harness-owned ``.lh-harness`` path component, and it is started with
     a scratch-like working directory.  The real tests are then executed
     there; they must all pass.
+
+    The child ALSO gets the hostile git configuration a worker injects (an
+    empty ``url.https://.insteadOf``), set on purpose.  That makes the guard
+    independent of the ambient shell: it proves the tests pass under the
+    worker's environment even when that environment is actively hostile, not
+    merely because the shell that launched pytest happened to be clean.
 
     The child runs the same file with this test deselected, so the run
     terminates instead of recursing.
@@ -1698,10 +1761,14 @@ def test_retention_tests_pass_under_worker_style_environment(tmp_path: Path) -> 
     scratch = tmp_path / "worker-scratch" / HARNESS_OWNED_COMPONENT / "scratch" / "20261224T000000Z_guard"
     scratch.mkdir(parents=True)
 
-    # The worker-style environment: the three temp names, set on purpose.
+    # The worker-style environment: the three temp names, set on purpose,
+    # plus the git configuration the worker injects.
     env = dict(os.environ)
     for name in _WORKER_STYLE_ENV_NAMES:
         env[name] = str(scratch)
+    env["GIT_CONFIG_COUNT"] = "1"
+    env["GIT_CONFIG_KEY_0"] = _HOSTILE_GIT_CONFIG_KEY
+    env["GIT_CONFIG_VALUE_0"] = _HOSTILE_GIT_CONFIG_VALUE
 
     repo_root = Path(__file__).resolve().parents[1]
     python = sys.executable

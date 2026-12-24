@@ -1,0 +1,7 @@
+# COMMAND LINE (worker reproducibility proof -- the hostile git configuration a harness worker injects is set on purpose):
+# timeout 300 bash -c 'ulimit -v 8000000; GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.https://.insteadof" GIT_CONFIG_VALUE_0="" /home/harness/work/lhh-retention-tests-in-worker-20261224/.venv/bin/python -m pytest -q tests/test_workspace_retention.py'
+# BEGIN OUTPUT
+........................................................................ [ 75%]
+........................                                                 [100%]
+96 passed in 4.52s
+# EXIT CODE: 0

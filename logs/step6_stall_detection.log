@@ -1,0 +1,19 @@
+# COMMAND LINE (step 6, other failure #2 of 4 -- run ONCE, inside this harness worker; NOT excluded, NOT modified):
+# timeout 300 bash -c 'ulimit -v 8000000; /home/harness/work/lhh-retention-tests-in-worker-20261224/.venv/bin/python -m pytest -q tests/webapi/test_stall_detection.py'
+# BEGIN OUTPUT
+...F.                                                                    [100%]
+=================================== FAILURES ===================================
+_________________________ test_stall_window_derivation _________________________
+
+    def test_stall_window_derivation() -> None:
+        """Quarter of the budget, floored at 120 s, capped at 900 s; 0 disables."""
+>       assert _stall_window(EpisodeBudget(max_duration_seconds=3600)) == DEFAULT_STALL_SECONDS_CAP
+E       assert 1800.0 == 900.0
+E        +  where 1800.0 = _stall_window(EpisodeBudget(max_duration_seconds=3600, stall_seconds=None))
+E        +    where EpisodeBudget(max_duration_seconds=3600, stall_seconds=None) = EpisodeBudget(max_duration_seconds=3600)
+
+tests/webapi/test_stall_detection.py:94: AssertionError
+=========================== short test summary info ============================
+FAILED tests/webapi/test_stall_detection.py::test_stall_window_derivation - a...
+1 failed, 4 passed in 3.17s
+# EXIT CODE: 1
