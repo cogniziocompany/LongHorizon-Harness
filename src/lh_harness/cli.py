@@ -3270,6 +3270,64 @@ def _write_bootstrap_failure(log_dir: str, task: str, exc: BaseException, *, max
         pass
 
 
+def _write_policy_unreadable_marker(log_dir: str, reason: str) -> str | None:
+    """Leave a DURABLE marker for a run whose report could not be written.
+
+    easybutt0n-440, review round 3, PART A: when the run's own log folder
+    cannot be written, the report AND the terminal event are both lost, and
+    the run leaves NOTHING on disk that says why it stopped.  After a service
+    restart the supervisor has no process handle and answers "worker
+    disappeared without a final report", which the restart classifier reads
+    as an ordinary interruption -- so the run gets a SUCCESSOR and the
+    ``policy_unreadable`` stop costs a SECOND PAID RUN.
+
+    So the stop leaves a MARKER: a small JSON file that carries the FIXED
+    WORD ``policy_unreadable`` and ``rounds_run`` 0.  The marker is the
+    durable proof that this run stopped before it spent anything, so the
+    restart classifier can refuse a successor for it.
+
+    The marker is written to the FIRST place that accepts it:
+
+    1. the run's own CONTROL folder, beside ``owner.json`` -- the folder the
+       supervisor already writes the run's durable state into, and the place
+       that survives a restart;
+    2. the RUNS ROOT, when the control folder cannot be written either.
+
+    Returns the path of the marker that was written, or ``None`` when no
+    place was writable -- the caller then says so on stderr, because that is
+    a KNOWN LIMIT and not something to paper over.
+    """
+
+    from .on_finish import POLICY_UNREADABLE
+
+    root = Path(log_dir)
+    # ``log_dir`` is ``<runs_root>/<run_id>/lh_harness``: the control folder
+    # is its sibling and the runs root is its grandparent.
+    run_dir = root.parent
+    runs_root = run_dir.parent
+    payload = {
+        "schema_version": 1,
+        "policy_unreadable": True,
+        "reason": str(reason),
+        "rounds_run": 0,
+        "status": "failed",
+        "marker": POLICY_UNREADABLE,
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    candidates = [
+        run_dir / "control" / "policy_unreadable.json",
+        runs_root / f"{run_dir.name}_policy_unreadable.json",
+    ]
+    for target in candidates:
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_bytes_write(target, encoded.encode("utf-8"))
+        except OSError:
+            continue
+        return str(target)
+    return None
+
+
 def _end_run_before_first_round(
     log_dir: str,
     task: str,
@@ -3316,11 +3374,12 @@ def _end_run_before_first_round(
     }
     report = mask_credential_value(report)
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    failed_paths: list[str] = []
     for target in (root / "report.json", role_dir / "report.json"):
         try:
             _atomic_bytes_write(target, encoded.encode("utf-8"))
-        except OSError:
-            pass
+        except OSError as exc:
+            failed_paths.append(f"{target} ({exc.__class__.__name__})")
     events = role_dir / "events.jsonl"
     try:
         _append_jsonl_nofollow(events, mask_credential_value({
@@ -3331,8 +3390,36 @@ def _end_run_before_first_round(
             "reason": reason,
             "rounds_run": 0,
         }))
-    except OSError:
-        pass
+    except OSError as exc:
+        failed_paths.append(f"{events} ({exc.__class__.__name__})")
+
+    if failed_paths:
+        # The report and/or the event did not reach the disk, so the run
+        # leaves nothing that says WHY it stopped.  Leave a durable marker
+        # instead, so the restart classifier can see the ``policy_unreadable``
+        # stop and refuse the run a successor (a second paid run).
+        marker = _write_policy_unreadable_marker(log_dir, reason)
+        detail = "; ".join(failed_paths)
+        if marker is None:
+            # A KNOWN LIMIT: nothing on this machine would accept the marker.
+            # Say so loudly, on stderr, so it stands in worker.log.
+            print(
+                f"Finish policy unreadable: {reason}\n"
+                f"The report could not be written ({detail}), and NO marker "
+                "could be written either: the run's control folder and the "
+                "runs root are both unwritable.\n"
+                "This run leaves NOTHING on disk that says why it stopped, so "
+                "a service restart may give it a successor. KNOWN LIMIT.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"Finish policy unreadable: {reason}\n"
+                f"The report could not be written ({detail}).\n"
+                f"A marker was written to {marker}: the run stopped before "
+                "its first round, and it must not be paid for twice.",
+                file=sys.stderr,
+            )
 
 
 def _read_supervised_task(raw: str, *, run_dir: Path) -> str:

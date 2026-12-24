@@ -1,0 +1,585 @@
+"""easybutt0n-440: PR 289 review round 3, slice B -- PART A, the restart path.
+
+A run whose finish policy could not be read ends BEFORE its first round,
+with the fixed reason ``policy_unreadable`` and ``rounds_run`` 0.  Nothing
+was paid for it, so it must never get a successor: a successor would be a
+SECOND PAID RUN for a run that spent nothing.
+
+The hole this file closes was on the restart path.  Both of the worker's
+report writes swallowed their ``OSError`` (``cli._end_run_before_first_round``),
+so with an unwritable ``lh_harness`` folder the run left NO report and NO
+event.  After a service restart the supervisor has no process handle and
+answers "worker disappeared without a final report"
+(``supervisor/service.py``), and the restart classifier
+(``launcher._classify_interrupted_by_restart``) read that as an ordinary
+interruption and requeued the run as ``interrupted_by_restart`` -- a second
+paid run.
+
+The fix has two halves:
+
+* the worker leaves a DURABLE MARKER when the report cannot be written
+  (``cli._write_policy_unreadable_marker``): the fixed word
+  ``policy_unreadable`` and ``rounds_run`` 0, in the run's control folder
+  beside ``owner.json``, or -- failing that -- in the runs root;
+* the restart classifier REFUSES a successor for a run that stopped for an
+  unreadable policy, and the entry's own failure cause becomes
+  ``policy_unreadable``.
+
+The EXIT CODE is never part of the rule: after a real restart it is
+unknown (``supervisor/service.py`` keeps ``status.get('exit_code')``, which
+is ``None`` there).
+
+The tests go through the REAL ``Launcher`` terminal pass and the REAL
+reconcile; the only stub is the supervisor, which answers for a worker that
+has already ended -- that is what a restarted service sees.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from lh_harness.launcher import Launcher
+from lh_harness.on_finish import POLICY_UNREADABLE
+from lh_harness.queue import QueueStore
+from lh_harness.restart_recovery import INTERRUPTED_BY_RESTART, ServiceEpoch
+
+TEST_TIMEOUT_SECONDS = 60
+
+pytestmark = pytest.mark.timeout(TEST_TIMEOUT_SECONDS)
+
+
+@pytest.fixture(autouse=True)
+def _no_hang(request: pytest.FixtureRequest):
+    """Fail a test that runs past its mark, with or without pytest-timeout.
+
+    pytest-timeout is not a dependency of this repository, so the mark alone
+    would be a label.  This arms the same number of seconds by SIGALRM.
+    """
+
+    mark = request.node.get_closest_marker("timeout")
+    limit = float(mark.args[0]) if mark and mark.args else TEST_TIMEOUT_SECONDS
+
+    def _expired(signum: Any, frame: Any) -> None:
+        raise TimeoutError(f"test {request.node.name} exceeded {limit:g} s")
+
+    previous = signal.signal(signal.SIGALRM, _expired)
+    signal.setitimer(signal.ITIMER_REAL, limit)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+WORKER_DISAPPEARED = "worker disappeared without a final report"
+UNREADABLE_REASON = (
+    f"{POLICY_UNREADABLE}: the finish policy of queue entry q-x could not be read: store down"
+)
+
+
+# ===========================================================================
+# The real worker, ending before its first round
+# ===========================================================================
+
+
+class _EndedSupervisor:
+    """Answers for ONE worker that has already ended.
+
+    This is what a service sees after a restart for a worker the previous
+    instance started: its status and the owner record, no process handle.
+    """
+
+    def __init__(self, runs_root: Path, run_id: str, status: dict[str, Any], owner: dict[str, Any]) -> None:
+        self.runs_root = runs_root
+        self._run_id = run_id
+        self._status = status
+        self._owner = owner
+
+    def status(self, run_id: str) -> dict[str, Any]:
+        assert run_id == self._run_id
+        return dict(self._status)
+
+    def owner(self, run_id: str) -> dict[str, Any]:
+        return dict(self._owner)
+
+
+def _body(workspace: Path) -> dict[str, Any]:
+    return {
+        "name": "r3b-probe",
+        "task": "do the thing and stop",
+        "workspace": str(workspace),
+        "trio": "kimi",
+        "requested_by": "test-caller",
+        "requester": {"kind": "user", "name": "r3b", "host": "r3b-host"},
+        "on_finish": "end",
+        "result_files": ["out/report.json"],
+    }
+
+
+def _git_env() -> dict[str, str]:
+    # No user or system git config: no hook, credential helper or proxy of
+    # the host can be reached from these tests.
+    return {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True, env=_git_env(),
+        timeout=30,
+    ).stdout
+
+
+def _git_repo(workspace: Path) -> None:
+    """A workspace git repository with a LOCAL bare ``origin`` beside it."""
+
+    remote = workspace.parent / "origin.git"
+    remote.mkdir(parents=True)
+    subprocess.run(
+        ["git", "init", "-q", "--bare", "--initial-branch=main", str(remote)],
+        check=True, env=_git_env(), timeout=30,
+    )
+    subprocess.run(
+        ["git", "init", "-q", "--initial-branch=main", str(workspace)], check=True, env=_git_env(), timeout=30,
+    )
+    for key, value in (("user.email", "r3b@example.invalid"), ("user.name", "r3b")):
+        subprocess.run(
+            ["git", "-C", str(workspace), "config", key, value], check=True, env=_git_env(), timeout=30,
+        )
+    (workspace / "README").write_text("x\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(workspace), "add", "-A"], check=True, env=_git_env(), timeout=30)
+    subprocess.run(
+        ["git", "-C", str(workspace), "commit", "-q", "-m", "init"], check=True, env=_git_env(), timeout=30,
+    )
+    subprocess.run(
+        ["git", "-C", str(workspace), "remote", "add", "origin", str(remote)], check=True, env=_git_env(), timeout=30,
+    )
+    subprocess.run(
+        ["git", "-C", str(workspace), "push", "-q", "-u", "origin", "main"], check=True, env=_git_env(), timeout=30,
+    )
+
+
+def _setup(tmp_path: Path) -> tuple[QueueStore, str, Path]:
+    """A launched queue entry, in a run directory of the REAL shape.
+
+    The run directory holds the control folder (with ``owner.json``) and the
+    ``lh_harness`` log folder -- the two places the marker can go.
+    """
+
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _git_repo(workspace)
+    store = QueueStore(runs_root, config={"capacity": {"max_retries": 2}})
+    entry = store.create(_body(workspace))
+    run_id = "r3b0001"
+    launched = store.mark_launched(entry.queue_id, run_id)
+    assert launched is not None
+    # The owner record the PREVIOUS service instance wrote: its pid differs.
+    control = runs_root / run_id / "control"
+    control.mkdir(parents=True)
+    (control / "owner.json").write_text(json.dumps({
+        "service_pid": 4242, "started_at": 1.0,
+        "on_finish": "end", "result_files": ["out/report.json"],
+    }), encoding="utf-8")
+    return store, run_id, runs_root
+
+
+def _restarted_launcher(store: QueueStore, sup: _EndedSupervisor) -> Launcher:
+    """A launcher whose service epoch says the worker belonged to an EARLIER
+    service instance -- which is what a real restart looks like."""
+
+    launcher = Launcher(
+        sup, store, poll_seconds=0.01,
+        queue_config={"capacity": {"max_retries": 2}},
+        probe_open_pr=lambda repo, branch: None,
+    )
+    launcher._service_epoch = ServiceEpoch(pid=os.getpid(), started_at=2000000000.0, previous_pid=4242)
+    return launcher
+
+
+def _end_run_with_unwritable_log_dir(log_dir: Path) -> None:
+    """The REAL worker, ending for an unreadable policy, with a log folder
+    it cannot write: the report is lost and the run leaves its marker."""
+
+    from lh_harness import cli
+
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_dir.chmod(0o500)  # read and execute, no write
+    if os.access(log_dir, os.W_OK):
+        pytest.skip("running as root: chmod cannot make the directory unwritable")
+    try:
+        cli._end_run_before_first_round(str(log_dir), "t", UNREADABLE_REASON, max_rounds=3)
+    finally:
+        log_dir.chmod(0o700)
+
+
+# ===========================================================================
+# PART A (1): the durable marker
+# ===========================================================================
+
+
+def test_part_a_finding_the_lost_report_leaves_a_durable_marker(tmp_path: Path) -> None:
+    """FINDING (RED before the change): when the report cannot be written,
+    the run must leave a MARKER behind.
+
+    Before the change the two report writes and the event write swallowed
+    their ``OSError``, so the run left NOTHING on disk: no report, no
+    event, no marker.  A restarted service then reads "worker disappeared
+    without a final report" and gives the run a successor -- a second paid
+    run for a run that spent nothing.
+
+    CONTRACT: the marker carries the FIXED WORD ``policy_unreadable`` and
+    ``rounds_run`` 0, and it is written to the run's CONTROL folder, beside
+    ``owner.json``."""
+
+    from lh_harness import cli
+
+    base = tmp_path / "run"
+    log_dir = base / "lh_harness"
+    log_dir.mkdir(parents=True)
+    log_dir.chmod(0o500)
+    if os.access(log_dir, os.W_OK):
+        pytest.skip("running as root: chmod cannot make the directory unwritable")
+    try:
+        cli._end_run_before_first_round(str(log_dir), "t", UNREADABLE_REASON, max_rounds=3)
+    finally:
+        log_dir.chmod(0o700)
+
+    # The report and the event are still lost -- that is the premise.
+    assert not (log_dir / "report.json").exists()
+    assert not (log_dir / "role_orchestration" / "events.jsonl").exists()
+
+    # The marker is in the control folder, beside owner.json.
+    control = base / "control"
+    markers = sorted(control.glob("*.json")) if control.is_dir() else []
+    assert markers, (
+        "no marker was left: the run stopped for an unreadable policy and "
+        "nothing on disk says so"
+    )
+    marker = json.loads(markers[0].read_text(encoding="utf-8"))
+    assert POLICY_UNREADABLE in json.dumps(marker), marker
+    assert marker.get("rounds_run") == 0, marker
+
+
+def test_part_a_finding_the_marker_goes_to_the_runs_root_when_the_control_folder_is_unwritable(
+    tmp_path: Path,
+) -> None:
+    """FINDING (RED before the change): the SECOND choice of the marker.
+
+    When the run's control folder cannot be written either, the marker goes
+    to the RUNS ROOT.  The order is deliberate: the control folder is the
+    run's own folder, so a marker there is found with the run; the runs
+    root is the fallback for a control folder that is itself broken."""
+
+    from lh_harness import cli
+
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir()
+    run_dir = runs_root / "r3b0002"
+    control = run_dir / "control"
+    control.mkdir(parents=True)
+    control.chmod(0o500)
+    log_dir = run_dir / "lh_harness"
+    log_dir.mkdir(parents=True)
+    log_dir.chmod(0o500)
+    if os.access(log_dir, os.W_OK) or os.access(control, os.W_OK):
+        pytest.skip("running as root: chmod cannot make the directory unwritable")
+    try:
+        cli._end_run_before_first_round(str(log_dir), "t", UNREADABLE_REASON, max_rounds=3)
+    finally:
+        log_dir.chmod(0o700)
+        control.chmod(0o700)
+
+    assert not (log_dir / "report.json").exists()
+    markers = sorted(runs_root.glob("*policy_unreadable*.json"))
+    assert markers, (
+        "no marker was left: neither the control folder nor the runs root "
+        "could take one"
+    )
+    marker = json.loads(markers[0].read_text(encoding="utf-8"))
+    assert POLICY_UNREADABLE in json.dumps(marker), marker
+    assert marker.get("rounds_run") == 0, marker
+
+
+def test_part_a_control_the_marker_names_the_reason_and_the_failed_path_on_stderr(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CONTROL: the worker says OUT LOUD what happened.
+
+    The stderr line stands in for ``worker.log`` -- it is what an operator
+    reads when the run left no report -- so it must name the reason and the
+    path that could not be written."""
+
+    from lh_harness import cli
+
+    base = tmp_path / "run"
+    log_dir = base / "lh_harness"
+    log_dir.mkdir(parents=True)
+    log_dir.chmod(0o500)
+    if os.access(log_dir, os.W_OK):
+        pytest.skip("running as root: chmod cannot make the directory unwritable")
+    try:
+        cli._end_run_before_first_round(str(log_dir), "t", UNREADABLE_REASON, max_rounds=3)
+    finally:
+        log_dir.chmod(0o700)
+
+    err = capsys.readouterr().err
+    assert UNREADABLE_REASON in err or POLICY_UNREADABLE in err, err
+    assert "report.json" in err, err
+
+
+def test_part_a_control_the_run_still_returns_normally_and_the_worker_exits_non_zero(
+    tmp_path: Path,
+) -> None:
+    """CONTROL: the marker does not change the shape of the stop.
+
+    ``_end_run_before_first_round`` still RETURNS NORMALLY (it never raises,
+    and the worker still exits non-zero) and the marker is written beside
+    the call, not instead of it."""
+
+    from lh_harness import cli
+
+    base = tmp_path / "run"
+    log_dir = base / "lh_harness"
+    log_dir.mkdir(parents=True)
+    log_dir.chmod(0o500)
+    if os.access(log_dir, os.W_OK):
+        pytest.skip("running as root: chmod cannot make the directory unwritable")
+    try:
+        # Returns normally -- no exception is raised here.
+        cli._end_run_before_first_round(str(log_dir), "t", UNREADABLE_REASON, max_rounds=3)
+    finally:
+        log_dir.chmod(0o700)
+
+    assert (base / "control").is_dir(), "the control folder was not even created"
+    markers = sorted((base / "control").glob("*.json"))
+    assert markers, "no marker was left beside owner.json"
+
+
+# ===========================================================================
+# PART A (2): the classifier, through the REAL launcher and reconcile
+# ===========================================================================
+
+
+def test_part_a_finding_a_report_written_then_a_restart_gets_no_successor(tmp_path: Path) -> None:
+    """CONTROL C3, the guard that holds: the report IS on disk and says
+    ``policy_unreadable``.  The supervisor's failure reason is then the
+    report's own reason, the restart branch is off, and the store refuses a
+    successor.  One row, failed, ``policy_unreadable``."""
+
+    store, run_id, runs_root = _setup(tmp_path)
+    log_dir = runs_root / run_id / "lh_harness"
+    log_dir.mkdir(parents=True)
+    (log_dir / "report.json").write_text(json.dumps({
+        "schema_version": 2, "status": "failed", "completion_satisfied": False,
+        "rounds_run": 0, "max_rounds": 3,
+        "failure_reason": UNREADABLE_REASON,
+        "error": UNREADABLE_REASON, "supervisor_generated": False,
+    }), encoding="utf-8")
+    sup = _EndedSupervisor(
+        runs_root, run_id, {"status": "failed", "failure_reason": UNREADABLE_REASON, "exit_code": 1},
+        {"service_pid": 4242, "started_at": 1.0},
+    )
+    _restarted_launcher(store, sup)._update_launched_entries({})
+    rows = store.list()
+    assert len(rows) == 1, [(r.status, r.name, r.failure_cause) for r in rows]
+    assert rows[0].status == "failed"
+    assert rows[0].failure_cause == POLICY_UNREADABLE
+
+
+def test_part_a_finding_a_report_not_writable_then_a_restart_gets_no_successor(
+    tmp_path: Path,
+) -> None:
+    """FINDING, the blocking point of the round (RED before the change).
+
+    The real worker ends for an unreadable policy with an unwritable log
+    folder: no report, no event, and -- before the change -- no marker
+    either.  After the restart the supervisor answers "worker disappeared
+    without a final report" and the run got a SUCCESSOR: a second paid run
+    for a run that never spent anything.
+
+    CONTRACT: this run gets NO successor entry.  One row, failed, and the
+    failure cause is ``policy_unreadable`` -- never
+    ``interrupted_by_restart``."""
+
+    store, run_id, runs_root = _setup(tmp_path)
+    _end_run_with_unwritable_log_dir(runs_root / run_id / "lh_harness")
+    sup = _EndedSupervisor(
+        runs_root, run_id, {"status": "failed", "failure_reason": WORKER_DISAPPEARED, "exit_code": None},
+        {"service_pid": 4242, "started_at": 1.0},
+    )
+    _restarted_launcher(store, sup)._update_launched_entries({})
+    rows = store.list()
+    assert len(rows) == 1, (
+        "SECOND PAID RUN: a successor was created for a worker that ended "
+        f"{POLICY_UNREADABLE} before round one and lost its report: "
+        f"{[(r.status, r.name, r.failure_cause, r.retry_of) for r in rows]}"
+    )
+    assert rows[0].status == "failed", rows[0]
+    assert rows[0].failure_cause == POLICY_UNREADABLE, rows[0].failure_cause
+    assert rows[0].failure_cause != INTERRUPTED_BY_RESTART
+
+
+def test_part_a_control_an_ordinary_interrupted_run_still_gets_its_one_successor(
+    tmp_path: Path,
+) -> None:
+    """MIRROR CONTROL: the guard is NARROW.
+
+    An ordinary worker that belonged to the previous service instance and
+    vanished (no report, no marker, no terminal event) is still a restart
+    interruption, and it still gets its ONE successor.  The guard refuses a
+    successor only for a run that stopped for an unreadable finish policy
+    -- it must not have become a guard that refuses a successor for every
+    run whose report is missing."""
+
+    store, run_id, runs_root = _setup(tmp_path)
+    sup = _EndedSupervisor(
+        runs_root, run_id, {"status": "failed", "failure_reason": WORKER_DISAPPEARED, "exit_code": None},
+        {"service_pid": 4242, "started_at": 1.0},
+    )
+    _restarted_launcher(store, sup)._update_launched_entries({})
+    rows = store.list()
+    assert len(rows) == 2, [(r.status, r.name, r.failure_cause) for r in rows]
+    assert rows[1].status == "pending" and rows[1].name.endswith("-r1")
+    assert rows[0].failure_cause == INTERRUPTED_BY_RESTART
+    assert rows[1].failure_cause == INTERRUPTED_BY_RESTART and rows[1].attempt == 2
+
+
+def test_part_a_finding_the_marker_alone_stops_the_successor(tmp_path: Path) -> None:
+    """FINDING: the MARKER alone is enough.
+
+    The run's report was lost, so the classifier has only the marker: the
+    file the worker left beside ``owner.json``.  That marker says
+    ``policy_unreadable`` and ``rounds_run`` 0, and the run gets NO
+    successor."""
+
+    store, run_id, runs_root = _setup(tmp_path)
+    control = runs_root / run_id / "control"
+    (control / "policy_unreadable.json").write_text(json.dumps({
+        "schema_version": 1, "policy_unreadable": True, "rounds_run": 0,
+        "status": "failed", "reason": UNREADABLE_REASON,
+    }), encoding="utf-8")
+    sup = _EndedSupervisor(
+        runs_root, run_id, {"status": "failed", "failure_reason": WORKER_DISAPPEARED, "exit_code": None},
+        {"service_pid": 4242, "started_at": 1.0},
+    )
+    _restarted_launcher(store, sup)._update_launched_entries({})
+    rows = store.list()
+    assert len(rows) == 1, [(r.status, r.name, r.failure_cause) for r in rows]
+    assert rows[0].failure_cause == POLICY_UNREADABLE, rows[0].failure_cause
+
+
+def test_part_a_finding_a_policy_unreadable_terminal_event_stops_the_successor(
+    tmp_path: Path,
+) -> None:
+    """FINDING: a TERMINAL EVENT is enough.
+
+    The run's report was lost, but its event log carries the terminal
+    ``role_harness_failed`` event with the ``policy_unreadable`` reason.  The
+    run gets NO successor."""
+
+    store, run_id, runs_root = _setup(tmp_path)
+    role_dir = runs_root / run_id / "lh_harness" / "role_orchestration"
+    role_dir.mkdir(parents=True)
+    (role_dir / "events.jsonl").write_text(json.dumps({
+        "schema_version": 1, "event": "role_harness_failed", "status": "failed",
+        "ts": 1.0, "reason": UNREADABLE_REASON, "rounds_run": 0,
+    }) + "\n", encoding="utf-8")
+    sup = _EndedSupervisor(
+        runs_root, run_id, {"status": "failed", "failure_reason": WORKER_DISAPPEARED, "exit_code": None},
+        {"service_pid": 4242, "started_at": 1.0},
+    )
+    _restarted_launcher(store, sup)._update_launched_entries({})
+    rows = store.list()
+    assert len(rows) == 1, [(r.status, r.name, r.failure_cause) for r in rows]
+    assert rows[0].failure_cause == POLICY_UNREADABLE, rows[0].failure_cause
+
+
+def test_part_a_finding_a_zero_round_report_with_that_reason_stops_the_successor(
+    tmp_path: Path,
+) -> None:
+    """FINDING: a REPORT with ``rounds_run`` 0 and that reason is enough.
+
+    The report is on disk and says the run spent nothing and why.  The run
+    gets NO successor, and the entry's failure cause is
+    ``policy_unreadable``."""
+
+    store, run_id, runs_root = _setup(tmp_path)
+    log_dir = runs_root / run_id / "lh_harness"
+    log_dir.mkdir(parents=True)
+    (log_dir / "report.json").write_text(json.dumps({
+        "schema_version": 2, "status": "failed", "completion_satisfied": False,
+        "rounds_run": 0, "max_rounds": 3,
+        "failure_reason": UNREADABLE_REASON,
+        "error": UNREADABLE_REASON, "supervisor_generated": False,
+    }), encoding="utf-8")
+    sup = _EndedSupervisor(
+        runs_root, run_id, {"status": "failed", "failure_reason": WORKER_DISAPPEARED, "exit_code": None},
+        {"service_pid": 4242, "started_at": 1.0},
+    )
+    _restarted_launcher(store, sup)._update_launched_entries({})
+    rows = store.list()
+    assert len(rows) == 1, [(r.status, r.name, r.failure_cause) for r in rows]
+    assert rows[0].failure_cause == POLICY_UNREADABLE, rows[0].failure_cause
+
+
+def test_part_a_control_a_report_with_rounds_run_above_zero_is_not_a_policy_stop(
+    tmp_path: Path,
+) -> None:
+    """CONTROL: the zero-round rule is narrow.
+
+    A report that says the run DID spend something (``rounds_run`` 1) is
+    not a ``policy_unreadable`` stop, even when its reason text carries the
+    word.  The rule is about a run that stopped before it spent anything."""
+
+    store, run_id, runs_root = _setup(tmp_path)
+    log_dir = runs_root / run_id / "lh_harness"
+    log_dir.mkdir(parents=True)
+    (log_dir / "report.json").write_text(json.dumps({
+        "schema_version": 2, "status": "failed", "completion_satisfied": False,
+        "rounds_run": 1, "max_rounds": 3,
+        "failure_reason": UNREADABLE_REASON,
+        "error": UNREADABLE_REASON, "supervisor_generated": False,
+    }), encoding="utf-8")
+    sup = _EndedSupervisor(
+        runs_root, run_id, {"status": "failed", "failure_reason": WORKER_DISAPPEARED, "exit_code": None},
+        {"service_pid": 4242, "started_at": 1.0},
+    )
+    _restarted_launcher(store, sup)._update_launched_entries({})
+    rows = store.list()
+    assert len(rows) == 2, [(r.status, r.name, r.failure_cause) for r in rows]
+    assert rows[0].failure_cause == INTERRUPTED_BY_RESTART
+
+
+def test_part_a_control_the_exit_code_is_never_part_of_the_rule(tmp_path: Path) -> None:
+    """CONTROL: the EXIT CODE is not the rule.
+
+    After a real restart the exit code is UNKNOWN -- ``supervisor/service.py``
+    keeps ``status.get('exit_code')``, which is ``None`` when the service
+    has no process handle.  So the rule must read the same for every exit
+    code: an ordinary interrupted run gets its successor whatever the code
+    says, and a ``policy_unreadable`` stop gets none.
+
+    This test runs the ordinary interrupted run with SEVERAL exit codes and
+    asserts the answer does not change."""
+
+    for exit_code in (None, 0, 1, -15):
+        case = tmp_path / f"case_{exit_code}"
+        case.mkdir()
+        store, run_id, runs_root = _setup(case)
+        sup = _EndedSupervisor(
+            runs_root, run_id, {"status": "failed", "failure_reason": WORKER_DISAPPEARED, "exit_code": exit_code},
+            {"service_pid": 4242, "started_at": 1.0},
+        )
+        _restarted_launcher(store, sup)._update_launched_entries({})
+        rows = store.list()
+        assert len(rows) == 2, (exit_code, [(r.status, r.name, r.failure_cause) for r in rows])
+        assert rows[0].failure_cause == INTERRUPTED_BY_RESTART, exit_code

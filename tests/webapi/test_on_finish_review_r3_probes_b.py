@@ -294,6 +294,37 @@ def test_control_C1b_the_restart_reconcile_branch_is_alive_for_an_ordinary_inter
     assert rows[1].failure_cause == INTERRUPTED_BY_RESTART and rows[1].attempt == 2
 
 
+def test_control_C1c_an_ordinary_interrupted_run_with_no_exit_code_still_gets_its_successor(
+    tmp_path: Path,
+) -> None:
+    """MIRROR CONTROL of the finding, added in review round 3 (PART A).
+
+    The finding's probe pinned the worker's exit code to 1 and to -15, and
+    neither is what a RESTARTED service really sees: the supervisor has no
+    process handle for a worker it did not start, and
+    ``supervisor/service.py`` keeps ``status.get('exit_code')``, which is
+    ``None`` there.
+
+    So the mirror control is the ordinary interrupted run with the REAL
+    values: ``exit_code`` None, NO marker, NO report.  It must still get its
+    ONE successor -- the guard of the finding is narrow (it refuses a
+    successor only for a run that stopped for an unreadable finish policy),
+    and it must not have become a guard that refuses a successor for every
+    run whose report is missing.
+    """
+    store, run_id, runs_root = _setup(tmp_path, report=False)
+    sup = _EndedSupervisor(
+        runs_root, run_id, {"status": "failed", "failure_reason": WORKER_DISAPPEARED, "exit_code": None},
+        {"service_pid": 4242, "started_at": 1.0},
+    )
+    _restarted_launcher(store, sup)._update_launched_entries({})
+    rows = store.list()
+    assert len(rows) == 2, [(r.status, r.name, r.failure_cause) for r in rows]
+    assert rows[1].status == "pending" and rows[1].name.endswith("-r1")
+    assert rows[0].failure_cause == INTERRUPTED_BY_RESTART
+    assert rows[1].failure_cause == INTERRUPTED_BY_RESTART and rows[1].attempt == 2
+
+
 def test_restart_path_finding_an_interrupted_run_whose_report_was_lost_still_gets_its_successor(
     tmp_path: Path,
 ) -> None:
@@ -307,10 +338,36 @@ def test_restart_path_finding_an_interrupted_run_whose_report_was_lost_still_get
 
     CONTRACT: a run stopped for ``policy_unreadable`` must never cost a
     second paid run, whatever is on the disk. So this run gets NO successor
-    entry: one row, failed, and not ``interrupted_by_restart``."""
+    entry: one row, failed, and not ``interrupted_by_restart``.
+
+    easybutt0n-440, review round 3, PART A: the SET-UP was a gap in this
+    probe.  It claimed the report was lost but wrote no evidence of it, and
+    it pinned the worker's exit code to 1 -- a number that does not exist
+    after a real restart (``supervisor/service.py`` keeps
+    ``status.get('exit_code')``, which is ``None`` when the service has no
+    process handle).  So the set-up now creates the lost report the way the
+    REAL worker creates it: the real
+    ``cli._end_run_before_first_round`` with an unwritable ``lh_harness``
+    folder, exactly as control C4 does.  The supervisor stub answers
+    ``exit_code: None``, the value a restarted service really sees.  The
+    ASSERTIONS are unchanged: no successor, and not
+    ``interrupted_by_restart``."""
+    from lh_harness import cli
+
     store, run_id, runs_root = _setup(tmp_path, report=False)
+    # The real worker, ending for an unreadable policy, with a log folder it
+    # cannot write: the report is lost, and the run leaves its own marker.
+    log_dir = runs_root / run_id / "lh_harness"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_dir.chmod(0o500)  # read and execute, no write
+    if os.access(log_dir, os.W_OK):
+        pytest.skip("running as root: chmod cannot make the directory unwritable")
+    try:
+        cli._end_run_before_first_round(str(log_dir), "t", UNREADABLE_REASON, max_rounds=3)
+    finally:
+        log_dir.chmod(0o700)
     sup = _EndedSupervisor(
-        runs_root, run_id, {"status": "failed", "failure_reason": WORKER_DISAPPEARED, "exit_code": 1},
+        runs_root, run_id, {"status": "failed", "failure_reason": WORKER_DISAPPEARED, "exit_code": None},
         {"service_pid": 4242, "started_at": 1.0},
     )
     _restarted_launcher(store, sup)._update_launched_entries({})
