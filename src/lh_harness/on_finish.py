@@ -219,10 +219,23 @@ class FinishPolicy:
     # a run may be launched into a resolved copy of it), so the launcher
     # fills it in when it hands the policy to the run.
     workspace: str = ""
+    # easybutt0n-440: the reason the policy could NOT be read, when the
+    # queue entry carries one but reading it failed.  Empty means "there is
+    # no policy" (or the policy was read fine) -- the run asks, exactly as
+    # before.  A non-empty reason means the entry HAS a policy the run could
+    # not read: the store is down, the record is broken, or the entry is
+    # gone.  The run then ends FAILED with this reason; it never silently
+    # degrades to "ask", because that is what hangs a self-closing run.
+    read_error: str = ""
 
     @property
     def is_end(self) -> bool:
         return self.mode == "end"
+
+    @property
+    def is_unreadable(self) -> bool:
+        """True when the entry HAS a policy that could not be read."""
+        return bool(self.read_error)
 
     def summary(self) -> str:
         """The one short line that says WHY a run did not ask.
@@ -231,6 +244,8 @@ class FinishPolicy:
         a person reading any of them sees the same thing: the mode, and the
         files a self-closing run promised to produce.
         """
+        if self.read_error:
+            return f"on_finish={self.mode} unreadable: {self.read_error}"
         if not self.is_end:
             return f"on_finish={self.mode}"
         files = ", ".join(self.result_files) if self.result_files else "-"
@@ -277,30 +292,98 @@ def finish_policy_from_entry(entry: Any) -> FinishPolicy:
     return FinishPolicy(mode=mode, result_files=tuple(files))
 
 
+def project_config_for(runs_root: Any) -> dict[str, Any]:
+    """Read the project config the CONFIGURED queue store is chosen from.
+
+    The SAME file the supervisor reads it from: the project config next to
+    the runs root (``<runs_root>/.lh-harness/config.toml``) when it exists,
+    else the process's project config path.  Only the ``[queue]`` table
+    matters here (``backend`` and ``database_url``); a config that cannot be
+    read is an empty config, so the file store stays the default.
+    """
+    if not runs_root:
+        return {}
+    try:
+        from .config import load_run_defaults
+
+        path = config_path_for(runs_root)
+        if not Path(path).is_file():
+            return {}
+        project = load_run_defaults(path)
+    except Exception:
+        # A config that cannot be read must not crash a run.  An empty
+        # config selects the file store, which is the default deployment.
+        return {}
+    return project if isinstance(project, dict) else {}
+
+
+def select_configured_queue_store(runs_root: Any, project: Any = None) -> Any:
+    """Return the CONFIGURED queue store -- the same one the supervisor uses.
+
+    This is ``queue._select_queue_store``: the file store by default, and
+    ``PgQueueStore`` when the project config says
+    ``[queue] backend = "postgres"``.  The worker MUST read the finish policy
+    through it: a deployment whose queue lives in Postgres has no
+    ``<runs_root>/queue/<id>.json``, so reading the file store there finds
+    nothing and the policy silently degrades to "ask".
+    """
+    from .queue import _select_queue_store
+
+    if project is None:
+        project = project_config_for(runs_root)
+    return _select_queue_store(runs_root, project)
+
+
 def finish_policy_for_queue_entry(
     runs_root: Any,
     queue_id: Any,
+    *,
+    project: Any = None,
+    store: Any = None,
 ) -> FinishPolicy:
     """Read the finish policy of the queue entry a run was launched from.
 
-    Returns the default ("ask") policy when the entry cannot be found or read
-    -- a run whose queue entry vanished keeps today's behavior (it asks),
-    because a run that cannot prove it was told to end must not end by
-    itself.
+    The entry is read from the CONFIGURED queue store -- the same selection
+    the supervisor makes with ``queue._select_queue_store`` -- so a
+    Postgres-backed deployment reads the entry that is actually there.  The
+    file store is only the DEFAULT, not the only store.
+
+    Three outcomes, and the difference matters:
+
+    * the entry is read and carries a policy -- that policy is returned.
+    * there is no policy to read (no queue id at all, or the entry carries
+      no ``on_finish``) -- the default ("ask") policy is returned, which is
+      today's behavior, byte for byte.
+    * the entry HAS a policy but it could not be READ -- the store is down,
+      the record is broken, or the entry is missing although a queue id was
+      given.  Then the policy carries ``read_error`` and the run ends FAILED
+      with that reason.  It is NEVER silently downgraded to "ask": that
+      downgrade is exactly what hangs a run that was told to close itself.
     """
     if not queue_id or runs_root is None:
+        # No queue id: there is no policy, and the run asks, exactly as
+        # before.
         return FinishPolicy()
     try:
-        from .queue import QueueStore
-
-        store = QueueStore(runs_root)
+        if store is None:
+            store = select_configured_queue_store(runs_root, project)
+        if store is None:
+            raise ValueError("no queue store is configured")
         entry = store.get(str(queue_id))
-    except Exception:
-        # A missing or unreadable queue entry must never crash a run: the
-        # default policy asks, which is the safe direction.
-        return FinishPolicy()
+    except Exception as exc:
+        # The entry HAS a policy (a queue id was given) but it could not be
+        # read.  The run must not silently ask: it ends FAILED with the
+        # reason named.
+        return FinishPolicy(
+            read_error=f"the finish policy of queue entry {queue_id} could not be read: {exc}"
+        )
     if entry is None:
-        return FinishPolicy()
+        # A queue id was given but the entry is gone.  The entry may well
+        # have carried a policy, so this is NOT silently "ask": the run ends
+        # FAILED and says so.
+        return FinishPolicy(
+            read_error=f"queue entry {queue_id} was not found in the configured queue store"
+        )
     return finish_policy_from_entry(entry)
 
 

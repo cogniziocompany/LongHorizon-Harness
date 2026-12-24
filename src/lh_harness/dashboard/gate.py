@@ -112,8 +112,11 @@ FINISHED_WITHOUT_ASKING_EVENT = "finished_without_asking"
 def _policy_is_end(policy: Any) -> bool:
     """True when the policy says the run finishes WITHOUT asking a person.
 
-    A missing policy, a policy that cannot be read, and the default "ask"
-    policy all answer False -- the run asks, exactly as before.
+    A missing policy and the default "ask" policy both answer False -- the
+    run asks, exactly as before.  A policy that could NOT be read answers
+    False too, but it is handled BEFORE this check (see
+    ``_policy_read_error``): the run ends FAILED with the reason instead of
+    opening an approval it can never get an answer to.
     """
     if policy is None:
         return False
@@ -122,6 +125,23 @@ def _policy_is_end(policy: Any) -> bool:
         return is_end
     mode = getattr(policy, "mode", None)
     return isinstance(mode, str) and mode.strip() == "end"
+
+
+def _policy_read_error(policy: Any) -> str:
+    """The reason the policy could not be read, or "" when it could.
+
+    A policy that carries a reason is one the queue entry HAS but the worker
+    could not read: the store was down, the record was broken, or the entry
+    was gone although a queue id was given.  Such a run must end FAILED with
+    that reason -- it must never fall back to "ask", which is what silently
+    hangs a run that was told to close itself.
+    """
+    if policy is None:
+        return ""
+    reason = getattr(policy, "read_error", None)
+    if isinstance(reason, str) and reason.strip():
+        return reason.strip()
+    return ""
 
 
 def _policy_result_files(policy: Any) -> tuple[str, ...]:
@@ -141,6 +161,56 @@ def _policy_workspace(policy: Any, context: dict[str, Any]) -> str:
     if isinstance(candidate, str) and candidate.strip():
         return candidate
     return ""
+
+
+def _end_unreadable_policy(
+    state: DashboardState,
+    *,
+    reason: str,
+    trigger: str,
+    outcome: str,
+    context: dict[str, Any],
+) -> dict[str, Any]:
+    """End a run whose finish policy could NOT be read (easybutt0n-440).
+
+    The queue entry HAS a finish policy, but reading it failed: the store
+    was down, the record was broken, or the entry was gone although a queue
+    id was given.  The run ends FAILED with the reason -- it does NOT open
+    an approval, and it does NOT fall back to "ask".
+
+    Why that matters: "ask" opens an approval and waits for a person.  On a
+    deployment with nobody watching, the run hangs until its time limit
+    turns finished work into a failure -- and the reason it hung is
+    invisible.  Ending FAILED with the real reason is the honest answer: the
+    run could not prove it was told to end, so it says so instead of waiting
+    for a person who may never come.
+
+    Exactly ONE run-log event is written: ``finished_without_asking`` with
+    the trigger, the outcome "failed" and the reason.
+    """
+    payload = {
+        "trigger": trigger,
+        "outcome": "failed",
+        "reason": reason,
+        "on_finish": "unreadable",
+        "result_files": [],
+    }
+    _emit_finished_without_asking(state, payload)
+
+    decision: dict[str, Any] = {
+        # "stop" ends the run here: no extra round, no question, no approval.
+        "action": "stop",
+        "instructions": "",
+        "extra_rounds": 0,
+        "reason": reason,
+        # The two facts the manager needs to write the run's report: the run
+        # FAILED with this reason.
+        "finished_without_asking": True,
+        "end_outcome": "failed",
+        "end_reason": reason,
+        "failure_reason": reason,
+    }
+    return decision
 
 
 def _end_without_asking(
@@ -275,6 +345,20 @@ def make_human_hook(
             return {"action": "continue", "instructions": "\n".join(injections)}
 
         kind, extra_message = classified
+
+        # easybutt0n-440: a run whose finish policy could NOT be read ends
+        # FAILED with the reason.  It never opens an approval: the policy
+        # says the run may close itself, and asking a person instead would
+        # hang a deployment with nobody watching.
+        read_error = _policy_read_error(finish_policy)
+        if read_error:
+            return _end_unreadable_policy(
+                state,
+                reason=read_error,
+                trigger=kind,
+                outcome=outcome,
+                context=context,
+            )
 
         # easybutt0n-440: a run told to finish without asking never opens the
         # approval.  It ends here, on its own, and records ONE event that says

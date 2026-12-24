@@ -292,10 +292,23 @@ def _resolve_finish_policy(args: Any, workspace: Any) -> Any:
     retry by the harness, and a restart of the harness between the enqueue
     and the launch -- the entry is the carrier, not any in-memory value.
 
-    A run that was NOT launched from the queue has no policy, and a queue
-    entry that cannot be read has none either.  Both get the default
-    ("ask"), which is today's behavior: the run opens the approval and waits
-    for a person.
+    The entry is read from the CONFIGURED queue store -- the same selection
+    the supervisor makes with ``queue._select_queue_store`` -- so a
+    Postgres-backed deployment reads the entry that is actually there.  The
+    file store is only the default, not the only store.
+
+    Three outcomes:
+
+    * A run that was NOT launched from the queue has no policy at all.  It
+      gets the default ("ask"), which is today's behavior, byte for byte:
+      the run opens the approval and waits for a person.
+    * A run launched from a queue entry that carries a policy reads that
+      policy.
+    * A run launched from a queue entry whose policy could NOT be read (the
+      store is down, the record is broken, the entry is gone) gets a policy
+      that carries the reason.  The run ends FAILED with that reason.  It is
+      NEVER silently downgraded to "ask": that downgrade is exactly what
+      hangs a run that was told to close itself.
 
     The result files are resolved against the run's OWN workspace, so the
     policy carries the workspace with it.
@@ -304,15 +317,26 @@ def _resolve_finish_policy(args: Any, workspace: Any) -> Any:
 
     queue_id = getattr(args, "queue_id", None)
     if not queue_id:
+        # No queue id: no policy, and the run asks, exactly as before.
         return FinishPolicy()
     try:
         policy = finish_policy_for_queue_entry(
             getattr(args, "runs_root", None), queue_id
         )
-    except Exception:
-        return FinishPolicy()
+    except Exception as exc:
+        # A crash while reading the policy must not hang the run either:
+        # the run ends FAILED and says why.
+        return FinishPolicy(
+            read_error=f"the finish policy of queue entry {queue_id} could not be read: {exc}"
+        )
     if not policy.is_end:
-        return policy
+        # An unreadable policy keeps its reason; it is NOT turned into a
+        # plain "ask".
+        return FinishPolicy(
+            mode=policy.mode,
+            result_files=policy.result_files,
+            read_error=policy.read_error,
+        )
     return FinishPolicy(
         mode=policy.mode,
         result_files=policy.result_files,
