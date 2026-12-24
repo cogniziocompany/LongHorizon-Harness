@@ -75,6 +75,14 @@ def test_store_column_list_and_row_values_cover_the_new_fields() -> None:
             # an entry with no result files), like skip_reasons and roles.
             assert json.loads(values[column] or "[]") == expected[column], column
             continue
+        if column == "requested_by_claimed":
+            # easybutt0n-440 (finding 4): an entry that claimed nothing has
+            # the EMPTY claim, and the row carries it as NULL -- the same
+            # "no claim was kept" reading a row written before the column
+            # existed gives back.  A claimed value travels as itself.
+            assert values[column] is None, column
+            assert expected[column] == "", column
+            continue
         assert values[column] == expected[column], column
 
 
