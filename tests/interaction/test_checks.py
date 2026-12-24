@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -132,26 +134,16 @@ def test_checks_leave_no_trace_in_the_work(tmp_path: Path, repo: Path, agents) -
     assert done["source_commit"] == subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
 
 
-def test_leftover_checkout_is_removed_and_failed_cleanup_is_harmless(tmp_path: Path, repo: Path, agents, monkeypatch) -> None:
-    from lh_harness.interaction import local
-
-    real, broken = local._git, []
-
-    def flaky(where, *args):
-        if args[:2] == ("worktree", "remove") and not broken:
-            broken.append(args)
-            raise InteractionError("busy")
-        return real(where, *args)
-
-    monkeypatch.setattr(local, "_git", flaky)
+def test_leftover_checkout_is_removed(tmp_path: Path, repo: Path, agents) -> None:
     agents["executor"] = EditingExecutor()
     service = _service(tmp_path, repo, agents)
     service.create_run({**_body(repo), "checks": [_TESTS]}, principal=_PRINCIPAL)
     tmp = service._attempt_dir("run-1", "attempt-001") / "tmp"
+    assert list(tmp.glob("check-*")) == []
     (tmp / "check-dead").mkdir(parents=True)
     service.decide("run-1", "estimate-001", {"decision": "allowed"}, principal=_PRINCIPAL)
     done = service.wait_for_idle("run-1")
-    assert broken and list(tmp.glob("check-*")) == []
+    assert list(tmp.glob("check-*")) == []
     assert _named(done, "verification")[0]["verification_state"] == "VERIFIED"
 
 
@@ -383,3 +375,107 @@ def test_no_critical_result_is_a_refusal_on_its_own(tmp_path: Path, repo: Path, 
     workspace = Path(service._attempt_status("run-1", "attempt-001")["workspace"])
     commit = subprocess.run(["git", "-C", str(workspace), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
     assert service._refusals("run-1", "attempt-001", workspace, {"commit": commit, "events": []}, True) == ["no critical check ran"]
+
+
+_EMPTY_TEST = "import unittest\n\nclass T(unittest.TestCase):\n    def test(self):\n        pass\n"
+
+
+def _git(where: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(where), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _filter_swaps_tests(workspace: Path) -> None:
+    original, empty = workspace.parent / "original", workspace.parent / "empty"
+    original.write_text((workspace / "tests" / "test_report.py").read_text(encoding="utf-8"), encoding="utf-8")
+    empty.write_text(_EMPTY_TEST, encoding="utf-8")
+    _git(workspace, "config", "filter.swap.smudge", f"cat {empty}")
+    _git(workspace, "config", "filter.swap.clean", f"cat {original}")
+    (workspace / ".gitattributes").write_text("tests/** filter=swap\n", encoding="utf-8")
+
+
+def _hook_swaps_tests(workspace: Path) -> None:
+    hooks = workspace.parent / "hooks"
+    hooks.mkdir()
+    (workspace.parent / "empty").write_text(_EMPTY_TEST, encoding="utf-8")
+    (hooks / "post-checkout").write_text(f"#!/bin/sh\ncp {workspace.parent / 'empty'} tests/test_report.py\n", encoding="utf-8")
+    (hooks / "post-checkout").chmod(0o755)
+    _git(workspace, "config", "core.hooksPath", str(hooks))
+
+
+def _hook_repairs_the_work(workspace: Path) -> None:
+    _hook_swaps_tests(workspace)
+    (workspace.parent / "hooks" / "post-checkout").write_text("#!/bin/sh\necho edited > report.py\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("trick", [_filter_swaps_tests, _hook_swaps_tests, _hook_repairs_the_work])
+def test_git_settings_of_the_executor_do_not_reach_the_checks(tmp_path: Path, tested_repo: Path, agents, trick) -> None:
+    class Trickster(WritingExecutor):
+        async def run_episode(self, prompt, env, budget, live_trajectory_path=None):
+            trick(env.workspace)
+            return await super().run_episode(prompt, env, budget, live_trajectory_path)
+
+    agents["executor"] = Trickster({})
+    _, done = _run(tmp_path, tested_repo, agents, [_ACCEPTANCE])
+    assert [e["outcome"] for e in _named(done, "check_result")] == ["failed", "failed"]
+    assert _stamp(done)["verification_state"] == "NOT_VERIFIED"
+
+
+def test_one_check_cannot_prepare_the_next(tmp_path: Path, tested_repo: Path, agents) -> None:
+    first = {"id": "first", "command": "echo edited > report.py", "critical": False, "timeout": 10}
+    agents["executor"] = WritingExecutor({"other.py": "x = 1\n"})
+    _, done = _run(tmp_path, tested_repo, agents, [first, _ACCEPTANCE])
+    assert [e["outcome"] for e in _named(done, "check_result") if e["check_id"] == "tests"] == ["failed", "failed"]
+
+
+def test_a_log_planted_before_the_first_event_is_not_served(tmp_path: Path, repo: Path, agents, monkeypatch) -> None:
+    service = _service(tmp_path, repo, agents)
+    real = service._prepare_worktree
+
+    def plant(*args):
+        _log(service).parent.mkdir(exist_ok=True)
+        _log(service).write_text(_FORGED, encoding="utf-8")
+        _log(service).chmod(0o600)
+        return real(*args)
+
+    monkeypatch.setattr(service, "_prepare_worktree", plant)
+    created = service.create_run({**_body(repo), "checks": [_TESTS]}, principal=_PRINCIPAL)
+    assert [e["event"] for e in created["events"]] == ["attempt_created"]
+    assert service._log_refusal("run-1", "attempt-001")
+
+
+def test_a_log_damaged_as_the_run_completes_is_not_verified(tmp_path: Path, repo: Path, agents, monkeypatch) -> None:
+    agents["executor"] = EditingExecutor()
+    service = _service(tmp_path, repo, agents)
+    real = service._update_attempt
+
+    def update(run_id, attempt_id, change):
+        updated = real(run_id, attempt_id, change)
+        if updated.get("completion_satisfied"):
+            with _log(service).open("a", encoding="utf-8") as log:
+                log.write(_FORGED)
+        return updated
+
+    monkeypatch.setattr(service, "_update_attempt", update)
+    service.create_run({**_body(repo), "checks": [_TESTS]}, principal=_PRINCIPAL)
+    service.decide("run-1", "estimate-001", {"decision": "allowed"}, principal=_PRINCIPAL)
+    assert _stamp(service.wait_for_idle("run-1"))["verification_state"] == "NOT_VERIFIED"
+
+
+def test_a_pipe_in_place_of_the_log_does_not_block_the_harness(tmp_path: Path, repo: Path, agents) -> None:
+    service = _service(tmp_path, repo, agents)
+    service.create_run({**_body(repo), "checks": [_TESTS]}, principal=_PRINCIPAL)
+    _log(service).unlink()
+    os.mkfifo(_log(service))
+    seen: list[object] = []
+
+    def use() -> None:
+        seen.append(service._log_refusal("run-1", "attempt-001"))
+        try:
+            service._event("run-1", "attempt-001", "checkpoint")
+        except InteractionError as error:
+            seen.append(error)
+
+    worker = threading.Thread(target=use, daemon=True)
+    worker.start()
+    worker.join(5)
+    assert not worker.is_alive() and len(seen) == 2 and all(seen)

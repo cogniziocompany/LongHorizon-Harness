@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -127,7 +128,7 @@ def _validated_checks(value: Any) -> list[dict[str, Any]]:
     return sorted(checks, key=lambda item: item["critical"])
 
 
-_TEST_CONFIG = {"conftest.py", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml"}
+_TEST_CONFIG = {".gitattributes", "conftest.py", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml"}
 
 
 def _can_change_checks(path: str) -> bool:
@@ -141,6 +142,46 @@ def _can_change_checks(path: str) -> bool:
         or parts[-1] in _TEST_CONFIG
         or parts[0].split(".", 1)[0] in sys.stdlib_module_names
     )
+
+
+def _check_files(root: Path) -> dict[str, str]:
+    """Content of every file below ``root`` that can change what a check does."""
+    found = {}
+    for folder, folders, files in os.walk(root):
+        if Path(folder) == root and ".git" in folders:
+            folders.remove(".git")
+        for name in [*files, *(item for item in folders if os.path.islink(os.path.join(folder, item)))]:
+            path = Path(folder) / name
+            relative = path.relative_to(root).as_posix()
+            if _can_change_checks(relative):
+                raw = b"link:" + os.fsencode(os.readlink(path)) if path.is_symlink() else b"file:" + path.read_bytes()
+                found[os.fsencode(relative).decode("utf-8", "backslashreplace")] = hashlib.sha256(raw).hexdigest()
+    return found
+
+
+def _clean_checkout(repo: Path, commit: str, target: Path) -> None:
+    """Check out ``commit`` without the hooks, filters and settings of ``repo``, which the Executor can write."""
+    objects = Path(_git(repo, "rev-parse", "--git-path", "objects"))
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1", GIT_NO_REPLACE_OBJECTS="1")
+    try:
+        subprocess.run(["git", "init", "-q", "--template=", str(target)], check=True, capture_output=True, timeout=20, env=env)
+        info = target / ".git" / "objects" / "info"
+        info.mkdir(parents=True, exist_ok=True)
+        (info / "alternates").write_text(f"{(repo / objects).resolve()}\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "-C", str(target), "-c", f"core.attributesFile={os.devnull}", "checkout", "-q", "--detach", commit],
+            check=True, capture_output=True, timeout=60, env=env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise InteractionError(f"clean checkout failed: {exc}", 422) from exc
+
+
+def _is_plain_file(path: Path) -> bool:
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return False
 
 
 class _WorkspaceEnvironment(LocalEnvironment):
@@ -177,7 +218,7 @@ class LocalInteractiveService:
         # ``root``. What decides a verdict is therefore also kept here, in
         # memory; a run this process did not create can never be VERIFIED.
         self._log_lock = threading.Lock()
-        self._declared: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+        self._declared: dict[str, tuple[dict[str, str], list[dict[str, Any]]]] = {}
         self._written: dict[Path, list[str]] = {}
 
     @staticmethod
@@ -256,8 +297,8 @@ class LocalInteractiveService:
         }
         path = self._attempt_dir(run_id, attempt_id) / "control" / "events.jsonl"
         with self._log_lock:
-            if path not in self._written and not os.path.lexists(path):
-                self._written[path] = []
+            if os.path.lexists(path) and not _is_plain_file(path):
+                raise InteractionError("the event log is not a plain file")  # opening a FIFO would block
             _append_jsonl(path, record)
             if path in self._written:
                 self._written[path].append(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
@@ -276,7 +317,8 @@ class LocalInteractiveService:
             if path not in self._written:
                 return "the harness restarted, so the event log cannot be vouched for"
             try:
-                intact = path.read_bytes() == "".join(self._written[path]).encode("utf-8")
+                expected = "".join(self._written[path]).encode("utf-8")
+                intact = _is_plain_file(path) and path.stat().st_size == len(expected) and path.read_bytes() == expected
             except OSError:
                 intact = False
         return None if intact else "the event log on disk is not what the harness wrote"
@@ -361,6 +403,7 @@ class LocalInteractiveService:
             attempt_id = "attempt-001"
             attempt_dir = run_dir / "attempts" / attempt_id
             attempt_dir.mkdir(parents=True)
+            self._written[attempt_dir / "control" / "events.jsonl"] = []
             now = time.time()
             spec_revision = _digest({"task": task, "criteria": criteria})
             rubric_revision = _rubric_digest(criteria, checks)
@@ -433,7 +476,14 @@ class LocalInteractiveService:
                 "idempotency_key": idempotency_key,
                 "request_digest": fingerprint,
             })
-            self._declared[run_id] = (source_commit, checks)
+            if checks:
+                original = attempt_dir / "tmp" / "check-original"
+                original.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    _clean_checkout(source_repo, source_commit, original)
+                    self._declared[run_id] = (_check_files(original), checks)
+                finally:
+                    shutil.rmtree(original, ignore_errors=True)
             self._event(run_id, attempt_id, "attempt_created", selected_stage="manager.plan", source_commit=source_commit)
             return self.projection(run_id)
 
@@ -740,6 +790,7 @@ class LocalInteractiveService:
             ControlBus(self._attempt_dir(run_id, attempt_id)).receipt(command, "accepted", result={"restart_id": restart_id, "attempt_id": new_attempt_id})
         new_dir = self._run_dir(run_id) / "attempts" / new_attempt_id
         new_dir.mkdir(parents=True)
+        self._written[new_dir / "control" / "events.jsonl"] = []
         source_repo = Path(str(parent["source_repo"]))
         new_workspace = self._prepare_worktree(source_repo, run_id, new_attempt_id, str(parent["source_commit"]))
         inherited = {
@@ -1111,10 +1162,11 @@ class LocalInteractiveService:
                 pass
 
     async def _run_checks(self, run_id: str, attempt_id: str, phase: str) -> dict[str, Any]:
-        """Run every declared check on a throwaway checkout of the committed work.
+        """Run every declared check on its own throwaway checkout of the committed work.
 
         A separate checkout keeps files written by a check out of the attempt
-        workspace, and ties the results to one exact commit.
+        workspace and away from the next check, and ties the results to one
+        exact commit.
         """
         status = self._attempt_status(run_id, attempt_id)
         checks = self._declared[run_id][1] if run_id in self._declared else status.get("checks") or []
@@ -1125,13 +1177,18 @@ class LocalInteractiveService:
         tmp_dir = self._attempt_dir(run_id, attempt_id) / "tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         for leftover in tmp_dir.glob("check-*"):  # from a process that died mid-check
-            self._discard_checkout(workspace, leftover)
-        checkout = tmp_dir / f"check-{uuid.uuid4().hex}"
-        _git(workspace, "worktree", "add", "--detach", str(checkout), commit)
+            shutil.rmtree(leftover, ignore_errors=True)
+        original = self._declared[run_id][0] if run_id in self._declared else None
         events: list[dict[str, Any]] = []
-        try:
-            env = _WorkspaceEnvironment(checkout, tmp_dir)
-            for check in checks:
+        changed: set[str] = set()
+        for check in checks:
+            checkout = tmp_dir / f"check-{uuid.uuid4().hex}"
+            try:
+                _clean_checkout(workspace, commit, checkout)
+                if original is not None:
+                    present = _check_files(checkout)
+                    changed.update(name for name in original.keys() | present.keys() if original.get(name) != present.get(name))
+                env = _WorkspaceEnvironment(checkout, tmp_dir)
                 started_at = time.time()
                 exit_code: int | None = None
                 try:
@@ -1159,23 +1216,9 @@ class LocalInteractiveService:
                     started_at=started_at,
                     ended_at=time.time(),
                 ))
-        finally:
-            self._discard_checkout(workspace, checkout)
-        return {"commit": commit, "events": events}
-
-    @staticmethod
-    def _discard_checkout(workspace: Path, checkout: Path) -> None:
-        # Cleanup must never turn a finished check into a failed attempt.
-        try:
-            _git(workspace, "worktree", "remove", "--force", str(checkout))
-        except InteractionError:
-            shutil.rmtree(checkout, ignore_errors=True)
-
-    def _changed_tests(self, run_id: str, workspace: Path, commit: str) -> list[str]:
-        """Files that decide a check and differ from the commit the run was created on."""
-        base = self._declared[run_id][0]
-        changed = _git(workspace, "--no-replace-objects", "diff-tree", "-r", "-z", "--no-renames", "--name-only", base, commit)
-        return [path for path in changed.split("\0") if path and _can_change_checks(path)]
+            finally:
+                shutil.rmtree(checkout, ignore_errors=True)  # never turns a finished check into a failed attempt
+        return {"commit": commit, "events": events, "changed": sorted(changed)}
 
     def _refusals(self, run_id: str, attempt_id: str, workspace: Path, checked: dict[str, Any], audit_complete: bool) -> list[str]:
         """Every reason not to verify; VERIFIED needs an empty list."""
@@ -1188,19 +1231,19 @@ class LocalInteractiveService:
         failed = [item["check_id"] for item in critical if item["outcome"] != "passed"]
         if failed:
             reasons.append("critical checks did not pass: " + ", ".join(failed))
+        changed = checked.get("changed") or []
+        if changed:
+            more = f" and {len(changed) - 20} more" if len(changed) > 20 else ""
+            reasons.append("the acceptance tests or their configuration changed: " + ", ".join(changed[:20]) + more)
+        if critical and run_id not in self._declared:
+            reasons.append("the harness restarted, so the original tests and checks are not known")
         # The verdict covers the commit that was checked, nothing written after it.
         if _git(workspace, "rev-parse", "HEAD") != checked["commit"] or _git(workspace, "status", "--porcelain"):
             reasons.append("the work changed after it was checked")
+        # Last, so that as little as possible happens between this and the stamp.
         log = self._log_refusal(run_id, attempt_id)
         if log:
             reasons.append(log)
-        if run_id not in self._declared:
-            reasons.append("the harness restarted, so the original tests and checks are not known")
-        elif checked["commit"]:
-            changed = self._changed_tests(run_id, workspace, checked["commit"])
-            if changed:
-                more = f" and {len(changed) - 20} more" if len(changed) > 20 else ""
-                reasons.append("the acceptance tests or their configuration changed: " + ", ".join(changed[:20]) + more)
         return reasons
 
     async def _execute(self, run_id: str, attempt_id: str, selected_stage: str) -> None:
@@ -1229,9 +1272,9 @@ class LocalInteractiveService:
         audit = parse_audit_report(audit_text, 1, language="en")
         complete = audit.status == "complete" and audit.integrity_status == "clean" and audit.contract_audit_status == "aligned"
         assert checked is not None  # every path to here passes a stage after the build
-        refusals = self._refusals(run_id, attempt_id, Path(str(status["workspace"])), checked, complete)
         final_status = "completed" if complete else "incomplete"
         self._update_attempt(run_id, attempt_id, lambda current: {**current, "status": final_status, "current_stage": None, "effective_stage": None, "completion_satisfied": complete})
+        refusals = self._refusals(run_id, attempt_id, Path(str(status["workspace"])), checked, complete)
         self._event(
             run_id,
             attempt_id,
