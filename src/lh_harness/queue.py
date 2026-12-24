@@ -573,6 +573,16 @@ class QueueEntry:
     trio: str
     priority: int
     requested_by: str
+    # easybutt0n-440: the CLIENT's own ``requested_by`` text, kept when the
+    # server stamped a VERIFIED identity into ``requested_by`` instead.  It
+    # happens for exactly one case: an enqueue with ``on_finish = "end"``
+    # whose signature verified as a caller listed in
+    # ``[on_finish].end_allowed``.  ``requested_by`` then holds the VERIFIED
+    # name (the ownership proof) and this field holds what the client
+    # claimed, so the claim is still visible but can never be mistaken for
+    # the proof.  Empty on every other entry, including every entry without
+    # an ``on_finish`` end.
+    requested_by_claimed: str = ""
     # Workspace-guard continuation opt-in (task 201).  ``branch`` names a
     # specific branch to use as-is; ``continue_branch`` accepts whatever branch
     # the workspace currently has checked out.  When either is set the
@@ -689,6 +699,7 @@ class QueueEntry:
             "trio",
             "priority",
             "requested_by",
+            "requested_by_claimed",
             "branch",
             "continue_branch",
             "base_check",
@@ -732,6 +743,12 @@ class QueueEntry:
             kwargs["on_finish"] = DEFAULT_ON_FINISH
         if kwargs.get("result_files") is None:
             kwargs["result_files"] = []
+        # Same for the client's own claimed text (easybutt0n-440): an entry
+        # written before the field existed (old JSON without the key) or a
+        # Postgres row written before the column reads back as "no claim was
+        # kept", never as None.
+        if kwargs.get("requested_by_claimed") is None:
+            kwargs["requested_by_claimed"] = ""
         return cls(**kwargs)
 
 
@@ -1092,6 +1109,23 @@ def _validate_requested_by(value: Any) -> str:
     return text
 
 
+def _validate_claimed_requested_by(value: Any) -> str:
+    """Bound the CLIENT's own ``requested_by`` text (easybutt0n-440).
+
+    Unlike ``requested_by`` this field is OPTIONAL and may be empty: it
+    holds what a client claimed, and a client that claimed nothing leaves
+    it empty.  It is bounded by the same 256 characters as the name it
+    shadows, so the stored claim can never be bigger than the field it
+    was moved out of.
+    """
+    if isinstance(value, bool) or not isinstance(value, str):
+        raise ValueError("requested_by_claimed must be a string")
+    text = value.strip()
+    if len(text) > 256:
+        raise ValueError("requested_by_claimed is too long")
+    return text
+
+
 def _bounded(value: Any, *, field: str, max_chars: int, required: bool = False) -> str:
     """Bound a string field to ``max_chars`` (mcp_tools-style, local copy).
 
@@ -1318,7 +1352,12 @@ def _queue_requester_mode() -> str:
     return raw
 
 
-def _normalize_request(body: dict[str, Any], *, settings_runtime: Any = None) -> dict[str, Any]:
+def _normalize_request(
+    body: dict[str, Any],
+    *,
+    settings_runtime: Any = None,
+    requested_by_claimed: str = "",
+) -> dict[str, Any]:
     """Convert a POST /api/queue body into validated launch parameters.
 
     Unknown body keys are rejected (task 233) with an error naming every
@@ -1334,6 +1373,13 @@ def _normalize_request(body: dict[str, Any], *, settings_runtime: Any = None) ->
 
     ``requested_by`` stays required and its caller stamp wins over the block --
     the two are independent proofs.
+
+    ``requested_by_claimed`` (easybutt0n-440, finding 4) is the CLIENT's own
+    ``requested_by`` text, kept aside when the server stamped the VERIFIED
+    identity into ``requested_by`` (an ``on_finish = "end"`` enqueue).  It
+    arrives as a PARAMETER, not as a body key, so a client can never assert
+    it -- the same store-set-only rule ``observed_addr`` and
+    ``verified_caller`` follow.
 
     LHH-QUEUE-HOTRELOAD (R6): ``roles`` as a string keeps its exact legacy
     trio-alias behaviour; a dict form is a per-role configuration validated
@@ -1415,6 +1461,15 @@ def _normalize_request(body: dict[str, Any], *, settings_runtime: Any = None) ->
     else:
         requested_by = _validate_requested_by(requested_by_value)
 
+    # easybutt0n-440: the CLIENT's own ``requested_by`` text, kept aside when
+    # the server stamped the VERIFIED identity into ``requested_by`` (an
+    # ``on_finish = "end"`` enqueue).  Server-set like ``requested_by``
+    # itself, so a client may not assert it: it arrives as a PARAMETER, not
+    # as a body key, and only the layer that stamped the verified name fills
+    # it.  Empty means "no claim was kept" -- the common case, and the case
+    # for every entry without an ``on_finish`` end.
+    claimed_text = _validate_claimed_requested_by(requested_by_claimed)
+
     # easybutt0n-440: the finish policy.  A missing ``on_finish`` means "ask"
     # (today's behavior, unchanged); any value other than "ask"/"end" is
     # refused by ``validate_on_finish`` with the allowed values named.
@@ -1449,6 +1504,9 @@ def _normalize_request(body: dict[str, Any], *, settings_runtime: Any = None) ->
         "continue_branch": continue_branch,
         "base_check": _validate_base_check(body.get("base_check")),
         "requested_by": requested_by,
+        # easybutt0n-440: the client's own text, kept aside when the server
+        # stamped the VERIFIED identity into ``requested_by`` above.
+        "requested_by_claimed": claimed_text,
         "dedup_key": _validate_dedup_key(body.get("dedup_key")),
         "requester": requester_block,
         "time_limit_minutes": validate_time_limit_minutes(body.get("time_limit_minutes")),
@@ -1823,6 +1881,7 @@ class QueueStore:
         *,
         observed_addr: str | None = None,
         verified_caller: str | None = None,
+        requested_by_claimed: str = "",
         model_fetch: Any = None,
         settings_runtime: Any = None,
     ) -> QueueEntry:
@@ -1859,6 +1918,13 @@ class QueueStore:
         supply them, so the block they land in is never the caller's own
         assertion.
 
+        ``requested_by_claimed`` (easybutt0n-440, finding 4) is the CLIENT's own
+        ``requested_by`` text, kept aside when the server stamped the VERIFIED
+        identity into ``requested_by`` (an ``on_finish = "end"`` enqueue).  It
+        is store/API-set only, exactly like the two above: a caller may not
+        supply it, so the claim it holds is never the caller's own assertion
+        about the proof.
+
         The requester-block rollout mode (strict vs legacy) is read from
         ``LH_HARNESS_QUEUE_REQUESTER`` at call time (``_queue_requester_mode``),
         so a deploy behind the legacy flag synthesizes the block until the
@@ -1871,7 +1937,11 @@ class QueueStore:
         single-orchestrator guarantee against that window is the lease proposed
         as new work in the migration plan (section 4), not implemented here.
         """
-        params = _normalize_request(body, settings_runtime=settings_runtime)
+        params = _normalize_request(
+            body,
+            settings_runtime=settings_runtime,
+            requested_by_claimed=requested_by_claimed,
+        )
         requester = params.get("requester")
         if requester is not None:
             requester = _stamp_requester(requester, observed_addr=observed_addr, verified_caller=verified_caller)
@@ -2192,6 +2262,10 @@ class QueueStore:
             trio=fallback_trio or entry.trio,
             priority=entry.priority,
             requested_by=entry.requested_by,
+            # easybutt0n-440 (finding 4): the client's own claimed text
+            # carries over like the verified name it sits beside -- a retry
+            # of an "end" task keeps both halves of who asked.
+            requested_by_claimed=entry.requested_by_claimed,
             branch=entry.branch,
             continue_branch=(
                 entry.continue_branch if continue_branch is None else bool(continue_branch)

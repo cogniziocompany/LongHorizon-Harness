@@ -568,6 +568,24 @@ def _path_requires_bearer(path: str) -> bool:
     return any(path == prefix or path.startswith(prefix) for prefix in _BEARER_GUARDED_PREFIXES)
 
 
+def _client_requested_by_text(body: dict[str, Any]) -> str:
+    """The CLIENT's own ``requested_by`` text, ready to be kept aside.
+
+    easybutt0n-440 (finding 4): an ``on_finish = "end"`` enqueue stores the
+    VERIFIED identity in ``requested_by``, so the client's own text would
+    otherwise be lost.  It is kept in the separate ``requested_by_claimed``
+    field instead -- visible, but never mistaken for the proof.
+
+    The text is read exactly as the client sent it: a missing or non-string
+    value is no claim at all, so the field stays empty.  The store validates
+    the shape (a string, at most 256 characters) when it takes the field.
+    """
+    raw = body.get("requested_by")
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        return ""
+    return raw
+
+
 def _load_caller_specs(
     runs_root: str | Path | None,
 ) -> dict[str, dict[str, Any]] | None:
@@ -2231,26 +2249,33 @@ def create_app(
         effect_lease_wire.check_effect(request, caller=caller, tool=tool)
         return caller
 
-    def _refuse_end(request: Request, body: dict[str, Any]) -> None:
+    def _refuse_end(request: Request, body: dict[str, Any]) -> str | None:
         """Refuse an unauthorized ``on_finish = "end"`` enqueue (easybutt0n-440).
 
         Raises HTTPException(403) with a message that names the problem.
         Returns quietly for every enqueue that does not ask for "end" and
         for every "end" enqueue whose signature verifies against a caller
         listed in ``[on_finish].end_allowed``.
+
+        easybutt0n-440 (finding 4): an authorized "end" returns the VERIFIED
+        caller name, so the enqueue path can store THAT as ``requested_by``
+        instead of the client's own text.  The verified name is never dropped:
+        a refusal still raises, and an authorized end returns the name that
+        checked out.  ``None`` means "this enqueue does not ask for an end",
+        so nothing is stamped.
         """
         from ..on_finish import OnFinishError, authorize_end_headers
 
         raw = body.get("on_finish")
         if raw is None or (isinstance(raw, str) and not raw.strip()):
-            return
+            return None
         if isinstance(raw, str) and raw.strip() == "ask":
             # "ask" stays open to everybody with the plain bearer.
-            return
+            return None
         if isinstance(raw, str) and raw.strip() != "end":
             # Neither "ask" nor "end": the store's own validator refuses it
             # with the allowed values named.
-            return
+            return None
         try:
             verified, reason = authorize_end_headers(
                 request.headers,
@@ -2264,6 +2289,7 @@ def create_app(
                 status_code=403,
                 detail=f"on_finish='end' refused: {reason}",
             )
+        return verified
 
     def _run_control_caller(request: Request) -> str | None:
         """401/403 gate for the overseer-only REST run-control routes.
@@ -2609,7 +2635,13 @@ def create_app(
         # The check runs BEFORE the task-174 scoping, because the "end" list
         # is its own table and must work while the [callers] scoping is off.
         # A refusal is a clear error, never a silent downgrade to "ask".
-        _refuse_end(request, body)
+        #
+        # easybutt0n-440 (finding 4): an authorized "end" hands back the
+        # VERIFIED name, so the entry stores THAT as ``requested_by`` and
+        # keeps the client's own text aside in ``requested_by_claimed``.
+        # ``None`` means the enqueue does not ask for an end, so nothing is
+        # stamped and the entry is stored exactly as today.
+        end_verified = _refuse_end(request, body)
         caller = _scoped_caller(request, "harness_enqueue_task")
         if caller is not None:
             spec = caller_specs.get(caller)
@@ -2631,6 +2663,18 @@ def create_app(
             # (task 174 scope item 3).
             stamped = dict(body)
             stamped["requested_by"] = caller
+            # easybutt0n-440 (finding 4): an "end" entry stores the VERIFIED
+            # name.  The end identity and the scoping identity are verified
+            # from the SAME caller name with the SAME secret, so they are the
+            # same string; the stamp below therefore leaves the scoping-ON
+            # path exactly as it was.  The client's own text is kept aside,
+            # so the claim stays visible but can never be mistaken for the
+            # proof.  The claim is passed to the store as its OWN parameter,
+            # never in the body: a client may not assert it.
+            claimed = ""
+            if end_verified is not None:
+                stamped["requested_by"] = end_verified
+                claimed = _client_requested_by_text(body)
             # The requester block is passed through as an opaque dict; the
             # client may supply it (validated by the store), and the server
             # stamps the host it observed and the verified caller into it.  The
@@ -2642,6 +2686,7 @@ def create_app(
                     stamped,
                     observed_addr=observed,
                     verified_caller=caller,
+                    requested_by_claimed=claimed,
                 )
             except DuplicateQueueEntryError as exc:
                 # Form-like intake (2026-10-11): a live entry with the same
@@ -2681,9 +2726,27 @@ def create_app(
         # caller is stamped, and the client-supplied requester block is still
         # validated (strict mode still requires it).  ``observed_addr`` is
         # stamped from the request client when present (store-set only).
+        #
+        # easybutt0n-440 (finding 4): an "end" enqueue is the ONE case where
+        # a verified identity exists even with the [callers] scoping off --
+        # the "end" list is its own table.  There the VERIFIED name is stored
+        # as ``requested_by`` and the client's own text is kept aside in
+        # ``requested_by_claimed``.  Every enqueue without an "end" is stored
+        # exactly as today.  The claim travels to the store as its OWN
+        # parameter, never in the body: a client may not assert it.
+        stored = body
+        claimed = ""
+        if end_verified is not None:
+            stored = dict(body)
+            stored["requested_by"] = end_verified
+            claimed = _client_requested_by_text(body)
         observed = request.client.host if request.client is not None else None
         try:
-            entry = queue_store.create(body, observed_addr=observed)
+            entry = queue_store.create(
+                stored,
+                observed_addr=observed,
+                requested_by_claimed=claimed,
+            )
         except DuplicateQueueEntryError as exc:
             raise HTTPException(
                 status_code=409,

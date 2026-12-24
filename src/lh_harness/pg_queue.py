@@ -92,6 +92,13 @@ _COLUMN_WORK_ORIGIN = "work_origin"
 # QueueEntry.on_finish / QueueEntry.result_files (queue.py).
 _COLUMN_ON_FINISH = "on_finish"
 _COLUMN_RESULT_FILES = "result_files"
+# easybutt0n-440: the CLIENT's own ``requested_by`` text, kept aside when the
+# server stamped the VERIFIED identity into ``requested_by`` (an
+# ``on_finish = "end"`` enqueue).  Mirrors the file store's persistence of
+# QueueEntry.requested_by_claimed (queue.py); a row written before the column
+# reads back empty, exactly how the file store loads an entry written before
+# the field existed.
+_COLUMN_REQUESTED_BY_CLAIMED = "requested_by_claimed"
 # ``requester`` (task 300) still has no column; see ``create``.
 _QUEUE_COLUMNS = (
     _COLUMN_QUEUE_ID,
@@ -129,6 +136,7 @@ _QUEUE_COLUMNS = (
     _COLUMN_WORK_ORIGIN,
     _COLUMN_ON_FINISH,
     _COLUMN_RESULT_FILES,
+    _COLUMN_REQUESTED_BY_CLAIMED,
 )
 
 # LHH-QUEUE-HOTRELOAD R9: the two per-task override columns, applied in-code
@@ -194,6 +202,20 @@ _MIGRATION_ON_FINISH_SQL = """\
 ALTER TABLE harness.queue
     ADD COLUMN IF NOT EXISTS on_finish VARCHAR(16),
     ADD COLUMN IF NOT EXISTS result_files JSONB;
+"""
+
+# easybutt0n-440: the client's own ``requested_by`` text, kept aside when the
+# server stamped the VERIFIED identity into ``requested_by`` (an
+# ``on_finish = "end"`` enqueue).  Mirrors the file store's persistence of
+# QueueEntry.requested_by_claimed (queue.py).  Same ADD COLUMN IF NOT EXISTS
+# pattern: a no-op once the column exists; a row written before it reads back
+# empty, exactly how the file store loads an entry written before the field
+# existed.
+_MIGRATION_REQUESTED_BY_CLAIMED_SQL = """\
+-- easybutt0n-440: the client's own requested_by text, kept aside when the
+-- verified identity was stamped into requested_by (on_finish='end').
+ALTER TABLE harness.queue
+    ADD COLUMN IF NOT EXISTS requested_by_claimed VARCHAR(256);
 """
 
 # Same bound the file store applies in ``QueueStore.requeue``.
@@ -311,6 +333,7 @@ def _entry_values(entry: QueueEntry) -> list[Any]:
         work_origin_json,
         on_finish,
         result_files_json,
+        getattr(entry, "requested_by_claimed", None) or None,
     ]
 
 
@@ -491,6 +514,9 @@ class PgQueueStore:
                 # easybutt0n-440: the finish-policy columns, in the same single
                 # committed unit as the migrations above.
                 txn.execute(_MIGRATION_ON_FINISH_SQL)
+                # easybutt0n-440: the claimed-requested_by column, in the same
+                # single committed unit as the migrations above.
+                txn.execute(_MIGRATION_REQUESTED_BY_CLAIMED_SQL)
                 txn.commit()
         except Exception as exc:
             raise OperationalError(f"migration failed: {exc}") from exc
@@ -554,6 +580,7 @@ class PgQueueStore:
         *,
         observed_addr: str | None = None,
         verified_caller: str | None = None,
+        requested_by_claimed: str = "",
         model_fetch: Any = None,
         settings_runtime: Any = None,
     ) -> QueueEntry:
@@ -589,7 +616,7 @@ class PgQueueStore:
             _validate_model_live,
         )
 
-        params = _normalize_request(body)
+        params = _normalize_request(body, requested_by_claimed=requested_by_claimed)
         if params.get("requester") is not None:
             params["requester"] = _stamp_requester(
                 params["requester"], observed_addr=observed_addr, verified_caller=verified_caller
@@ -1012,6 +1039,9 @@ class PgQueueStore:
             trio=fallback_trio or entry.trio,
             priority=entry.priority,
             requested_by=entry.requested_by,
+            # easybutt0n-440 (finding 4): the client's own claimed text
+            # carries over like the verified name it sits beside.
+            requested_by_claimed=getattr(entry, "requested_by_claimed", "") or "",
             # Like the file store (task 233): a retried continuation task
             # stays a continuation task.
             branch=entry.branch,

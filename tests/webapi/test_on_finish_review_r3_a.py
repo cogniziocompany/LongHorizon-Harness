@@ -1,4 +1,5 @@
-"""easybutt0n-440: the executor's own tests for Part A (finding 8).
+"""easybutt0n-440: the executor's own tests for Part A (finding 8) and
+Part B (finding 4).
 
 The reviewer's probes live in ``test_on_finish_review_r3_probes_a.py`` and
 are never edited.  This file holds the tests the fix job wrote for itself.
@@ -28,6 +29,7 @@ pytest-timeout plugin.
 from __future__ import annotations
 
 import os
+import secrets
 import signal
 import time
 from pathlib import Path
@@ -35,7 +37,14 @@ from typing import Any
 
 import pytest
 
+pytest.importorskip("fastapi")
+
+from lh_harness.caller_auth import compute_signature  # noqa: E402
+from lh_harness.config import _caller_secret_env  # noqa: E402
+from lh_harness.mcp_tools import dispatch  # noqa: E402
 from lh_harness.on_finish import check_result_files  # noqa: E402
+from lh_harness.queue import QueueStore  # noqa: E402
+from lh_harness.webapi.server import create_app  # noqa: E402
 
 TEST_TIMEOUT_SECONDS = 30
 
@@ -272,3 +281,279 @@ def test_an_empty_result_file_is_refused(tmp_path: Path) -> None:
     check = check_result_files(ws, ["report.json"])
     assert check.ok is False
     assert check.reason == "result_invalid"
+
+
+# ===========================================================================
+# Part B -- finding 4: under scoping OFF an "end" enqueue stored the
+# CLIENT's own ``requested_by`` text, not the verified identity.  The
+# verified name must be stored instead, and the client's text must survive
+# only in the separate ``requested_by_claimed`` field.
+#
+# The reviewer's probes cover the REST and the MCP stamp of the verified
+# name.  These tests add the halves around it: that the client's text is
+# kept aside (and only there), that an entry WITHOUT an "end" is stored
+# exactly as today, that the scoping-ON path is untouched, and that a
+# refusal still names the verified caller.
+# ===========================================================================
+
+
+CONNECTOR = "rfp-connector"
+BEARER = "secret"
+# Only an [on_finish] table: the task-174 [callers] scoping is OFF, so the
+# signature is the one verified fact about who is asking.
+CONFIG = '[on_finish]\nend_allowed = ["rfp-connector"]\n'
+
+
+def _runs_root(tmp_path: Path) -> Path:
+    root = tmp_path / "runs"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _write_config(runs_root: Path, text: str) -> None:
+    cfg = runs_root / ".lh-harness"
+    cfg.mkdir(parents=True, exist_ok=True)
+    (cfg / "config.toml").write_text(text, encoding="utf-8")
+
+
+def _client(tmp_path: Path, config: str = CONFIG) -> Any:
+    from fastapi.testclient import TestClient
+
+    root = _runs_root(tmp_path)
+    _write_config(root, config)
+    return TestClient(create_app(runs_root=root, auth_token=BEARER, bind_host="testserver"))
+
+
+def _sig(name: str = CONNECTOR) -> dict[str, str]:
+    ts = str(int(time.time()))
+    secret = os.environ.get(_caller_secret_env(name), "")
+    return {
+        "X-Harness-Caller": name,
+        "X-Harness-Timestamp": ts,
+        "X-Harness-Signature": compute_signature(name, ts, secret),
+    }
+
+
+def _payload(**over: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "name": "r3-part-b",
+        "task": "do the work",
+        "workspace": "./workspace",
+        "requested_by": "whoever",
+        "requester": {
+            "kind": "service",
+            "name": "probe",
+            "host": "probe.local",
+            "session_id": "s-r3b",
+            "cwd": "/tmp",
+        },
+        "on_finish": "end",
+        "result_files": ["report.json"],
+    }
+    body.update(over)
+    return body
+
+
+@pytest.fixture(autouse=True)
+def _secret():
+    os.environ[_caller_secret_env(CONNECTOR)] = secrets.token_hex(16)
+    yield
+    os.environ.pop(_caller_secret_env(CONNECTOR), None)
+
+
+def test_b_rest_end_entry_keeps_the_client_text_in_the_claimed_field(tmp_path: Path) -> None:
+    """CONTRACT: the client's own ``requested_by`` text is kept aside, in
+    ``requested_by_claimed`` -- never in ``requested_by``."""
+    client = _client(tmp_path)
+    resp = client.post(
+        "/api/queue",
+        json=_payload(),
+        headers={**_sig(), "Authorization": f"Bearer {BEARER}"},
+    )
+    assert resp.status_code == 200, resp.text
+    entry = QueueStore(_runs_root(tmp_path)).get(resp.json()["queue_id"])
+    assert entry.requested_by == CONNECTOR
+    assert entry.requested_by_claimed == "whoever", (
+        f"requested_by_claimed is {entry.requested_by_claimed!r}"
+    )
+
+
+def test_b_mcp_end_entry_keeps_the_client_text_in_the_claimed_field(tmp_path: Path) -> None:
+    """CONTRACT: the same, through the MCP tool."""
+    root = _runs_root(tmp_path)
+    _write_config(root, CONFIG)
+    store = QueueStore(root)
+    ts = str(int(time.time()))
+    secret = os.environ[_caller_secret_env(CONNECTOR)]
+    out = dispatch(
+        "harness_enqueue_task",
+        {
+            "name": "r3-part-b-mcp",
+            "task": "do the work",
+            "workspace": "./workspace",
+            "requested_by": "whoever",
+            "requester": {
+                "kind": "service",
+                "name": "probe",
+                "host": "probe.local",
+                "session_id": "s-r3b",
+                "cwd": "/tmp",
+            },
+            "on_finish": "end",
+            "result_files": ["report.json"],
+            "caller": CONNECTOR,
+            "caller_ts": ts,
+            "caller_sig": compute_signature(CONNECTOR, ts, secret),
+        },
+        queue_store=store,
+        registry=None,
+        supervisor=None,
+        auth_token=None,
+        request_token=None,
+    )
+    assert out.get("ok"), out
+    entry = store.get(out["queue_id"])
+    assert entry.requested_by == CONNECTOR
+    assert entry.requested_by_claimed == "whoever", (
+        f"requested_by_claimed is {entry.requested_by_claimed!r}"
+    )
+
+
+def test_b_rest_entry_without_an_end_is_stored_exactly_as_today(tmp_path: Path) -> None:
+    """CONTRACT: an entry WITHOUT an ``on_finish`` end keeps the client's own
+    text in ``requested_by`` and carries no claim at all."""
+    client = _client(tmp_path)
+    resp = client.post(
+        "/api/queue",
+        json=_payload(on_finish="ask", result_files=None, name="r3-part-b-ask"),
+        headers={"Authorization": f"Bearer {BEARER}"},
+    )
+    assert resp.status_code == 200, resp.text
+    entry = QueueStore(_runs_root(tmp_path)).get(resp.json()["queue_id"])
+    assert entry.requested_by == "whoever"
+    assert entry.requested_by_claimed == ""
+    assert entry.on_finish == "ask"
+
+
+def test_b_mcp_entry_without_an_end_is_stored_exactly_as_today(tmp_path: Path) -> None:
+    """CONTRACT: the same, through the MCP tool."""
+    root = _runs_root(tmp_path)
+    _write_config(root, CONFIG)
+    store = QueueStore(root)
+    out = dispatch(
+        "harness_enqueue_task",
+        {
+            "name": "r3-part-b-mcp-ask",
+            "task": "do the work",
+            "workspace": "./workspace",
+            "requested_by": "whoever",
+            "requester": {
+                "kind": "service",
+                "name": "probe",
+                "host": "probe.local",
+                "session_id": "s-r3b",
+                "cwd": "/tmp",
+            },
+            "on_finish": "ask",
+        },
+        queue_store=store,
+        registry=None,
+        supervisor=None,
+        auth_token=None,
+        request_token=None,
+    )
+    assert out.get("ok"), out
+    entry = store.get(out["queue_id"])
+    assert entry.requested_by == "whoever"
+    assert entry.requested_by_claimed == ""
+
+
+def test_b_rest_refusal_still_names_the_verified_caller(tmp_path: Path) -> None:
+    """CONTRACT: a refused "end" does not drop the verified name -- the
+    refusal message names the caller whose signature did NOT check out."""
+    client = _client(tmp_path)
+    resp = client.post(
+        "/api/queue",
+        json=_payload(),
+        headers={"Authorization": f"Bearer {BEARER}"},
+    )
+    assert resp.status_code == 403, resp.text
+    detail = resp.json()["detail"]
+    assert "on_finish='end' refused" in detail, detail
+
+
+def test_b_rest_scoping_on_path_is_unchanged(tmp_path: Path) -> None:
+    """CONTRACT: with the [callers] scoping ON, an "end" enqueue from a
+    scoped caller still stores that VERIFIED caller in ``requested_by``, and
+    the client's text is kept aside."""
+    config = (
+        '[callers]\n'
+        '[callers.rfp-connector]\n'
+        'secret_env = "LH_HARNESS_CALLER_RFP_CONNECTOR_SECRET"\n'
+        'tools = ["harness_enqueue_task"]\n'
+        '[on_finish]\n'
+        'end_allowed = ["rfp-connector"]\n'
+    )
+    client = _client(tmp_path, config)
+    resp = client.post(
+        "/api/queue",
+        json=_payload(name="r3-part-b-scoped"),
+        headers={**_sig(), "Authorization": f"Bearer {BEARER}"},
+    )
+    assert resp.status_code == 200, resp.text
+    entry = QueueStore(_runs_root(tmp_path)).get(resp.json()["queue_id"])
+    assert entry.requested_by == CONNECTOR
+    assert entry.requested_by_claimed == "whoever"
+
+
+def test_b_rest_client_cannot_assert_the_claimed_field(tmp_path: Path) -> None:
+    """CONTRACT: ``requested_by_claimed`` is SERVER-set.  A client that
+    supplies it is refused with the unknown-field error, exactly like
+    ``observed_addr`` -- it can never forge a claim."""
+    client = _client(tmp_path)
+    resp = client.post(
+        "/api/queue",
+        json=_payload(requested_by_claimed="forged"),
+        headers={**_sig(), "Authorization": f"Bearer {BEARER}"},
+    )
+    assert resp.status_code == 400, resp.text
+    assert "requested_by_claimed" in resp.json()["detail"]
+
+
+def test_b_mcp_client_cannot_assert_the_claimed_field(tmp_path: Path) -> None:
+    """CONTRACT: the same, through the MCP tool."""
+    root = _runs_root(tmp_path)
+    _write_config(root, CONFIG)
+    store = QueueStore(root)
+    ts = str(int(time.time()))
+    secret = os.environ[_caller_secret_env(CONNECTOR)]
+    out = dispatch(
+        "harness_enqueue_task",
+        {
+            "name": "r3-part-b-mcp-forged",
+            "task": "do the work",
+            "workspace": "./workspace",
+            "requested_by": "whoever",
+            "requested_by_claimed": "forged",
+            "requester": {
+                "kind": "service",
+                "name": "probe",
+                "host": "probe.local",
+                "session_id": "s-r3b",
+                "cwd": "/tmp",
+            },
+            "on_finish": "end",
+            "result_files": ["report.json"],
+            "caller": CONNECTOR,
+            "caller_ts": ts,
+            "caller_sig": compute_signature(CONNECTOR, ts, secret),
+        },
+        queue_store=store,
+        registry=None,
+        supervisor=None,
+        auth_token=None,
+        request_token=None,
+    )
+    assert out.get("ok") is False, out
+    assert out.get("code") == 400, out
+    assert "requested_by_claimed" in out["error"]
