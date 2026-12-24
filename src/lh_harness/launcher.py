@@ -366,6 +366,21 @@ def _classify_failure_cause(text: str) -> str | None:
     lowered = (text or "").lower()
     if not lowered:
         return None
+    # easybutt0n-440: an UNREADABLE finish policy is never retryable, and
+    # this check comes FIRST, before every other rule.
+    #
+    # The reason a policy could not be read used to be FREE TEXT, and the
+    # classifier reads the WORDS of a failure text: a store error that said
+    # "connection timeout expired" was read as an episode timeout, a queue
+    # id that contained "429" as a provider rate limit, and an earlier
+    # NO_OUTPUT_STALL as a provider stall -- all RETRYABLE, so finished work
+    # ended FAILED and was queued again as a SECOND PAID RUN.
+    #
+    # The reason is now the FIXED WORD ``policy_unreadable`` with the detail
+    # behind a colon.  Only the word is read: the detail after the colon is
+    # never classified, whatever it says.
+    if _is_policy_unreadable(lowered):
+        return None
     # easybutt0n-440: a run that ended WITHOUT asking (on_finish="end") and
     # did not succeed is never retried.  The check comes FIRST, before the
     # retryable patterns, because the reason may carry a FILE NAME that
@@ -387,10 +402,40 @@ def _classify_failure_cause(text: str) -> str | None:
     return None
 
 
-def _is_end_reason(lowered_text: str) -> bool:
-    """True when a failure text carries one of the six end reasons.
+def _is_policy_unreadable(lowered_text: str) -> bool:
+    """True when a failure text carries the ``policy_unreadable`` reason.
 
-    The six reasons are the closed set of ways a run that finished without
+    easybutt0n-440: the reason a finish policy could not be read is a FIXED
+    WORD, and the text that explains it travels after a colon::
+
+        policy_unreadable: the finish policy of queue entry q-x could not be read: ...
+
+    The word is matched EXACTLY, in the same way the other end reasons are
+    (see ``queue.py::_end_reason_word``): it is the segment in front of a
+    colon, never a word that merely appears somewhere in the text.  A queue
+    id that happens to contain the word is not a reason.
+
+    This check exists so the rule is READ as a rule and not as a side
+    effect of the end-reasons list: an unreadable policy must never cost a
+    second paid run, and the detail behind the colon must never be read as
+    a provider fault.
+    """
+    from .on_finish import POLICY_UNREADABLE
+
+    text = str(lowered_text or "").strip().lower()
+    if not text:
+        return False
+    for part in text.split("|"):
+        for segment in part.split(":"):
+            if segment.strip() == POLICY_UNREADABLE:
+                return True
+    return False
+
+
+def _is_end_reason(lowered_text: str) -> bool:
+    """True when a failure text carries one of the end reasons.
+
+    The end reasons are the closed set of ways a run that finished without
     asking can fail.  Such a run has already said what it could not do, so a
     successor entry would only repeat the same end -- there is no retry.
 

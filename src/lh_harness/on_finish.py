@@ -65,7 +65,7 @@ RESULT_FILES_MAX_CHARS = 200
 
 # The reasons a run with on_finish="end" can end FAILED with.  They are the
 # contract's closed set: a run that finishes without asking either succeeds
-# (its result files check out) or fails with one of these six reasons.
+# (its result files check out) or fails with one of these reasons.
 #
 #   result_missing     a named result file does not exist (or is not a regular
 #                      file inside the workspace)
@@ -76,9 +76,20 @@ RESULT_FILES_MAX_CHARS = 200
 #   needs_input        the manager asked a question nobody was there to answer
 #   needs_human        the manager reported it was blocked
 #   repeated_failure   the manager was looping on failing rounds
+#   policy_unreadable  the finish policy of the queue entry could NOT be read
 #
 # NONE of them is retryable.  A run that ends this way has already said what
 # it could not do; a successor entry would repeat the same end.
+#
+# easybutt0n-440: ``policy_unreadable`` is a FIXED WORD, and the store/error
+# text that explains it is kept AFTER a colon
+# (``policy_unreadable: connection timeout expired``).  It has to be a fixed
+# word: the classifier reads the WORDS of a failure text, so a free-text
+# reason that happened to say "timeout" was read as an episode timeout, a
+# queue id that contains "429" as a provider rate limit, and an earlier
+# NO_OUTPUT_STALL as a provider stall -- all RETRYABLE, so finished work was
+# queued again as a SECOND PAID RUN.  Only the word in front of the colon is
+# ever read as the reason.
 END_REASONS = (
     "result_missing",
     "result_invalid",
@@ -86,7 +97,13 @@ END_REASONS = (
     "needs_input",
     "needs_human",
     "repeated_failure",
+    "policy_unreadable",
 )
+
+# easybutt0n-440: the FIXED WORD of a finish policy that could not be read.
+# It is the reason the run ends with, and it is the only part of that text
+# the classifier reads -- see ``policy_unreadable_reason`` below.
+POLICY_UNREADABLE = "policy_unreadable"
 
 # The biggest a result file may be.  Above this the file is treated as
 # invalid: a self-closing run must not leave a huge blob behind that nobody
@@ -226,6 +243,11 @@ class FinishPolicy:
     # not read: the store is down, the record is broken, or the entry is
     # gone.  The run then ends FAILED with this reason; it never silently
     # degrades to "ask", because that is what hangs a self-closing run.
+    #
+    # The reason is the FIXED WORD ``policy_unreadable`` followed by the
+    # detail after a colon (see ``policy_unreadable_reason``): the word is
+    # what the classifier reads, so the detail can never make the run look
+    # retryable and cost a second paid run.
     read_error: str = ""
 
     @property
@@ -250,6 +272,26 @@ class FinishPolicy:
             return f"on_finish={self.mode}"
         files = ", ".join(self.result_files) if self.result_files else "-"
         return f"on_finish={self.mode} result_files={files}"
+
+
+def policy_unreadable_reason(detail: str) -> str:
+    """The end reason of a finish policy that could NOT be read.
+
+    easybutt0n-440: the reason is the FIXED WORD ``policy_unreadable``,
+    and the text that explains it travels AFTER a colon::
+
+        policy_unreadable: the finish policy of queue entry q-x could not be read: ...
+
+    The word is what the classifier reads, and the text behind the colon is
+    detail it never reads.  That is the whole point: the reason used to be
+    free text, so a "timeout" in it was read as an episode timeout and a
+    queue id with a "429" in it as a provider rate limit -- both RETRYABLE,
+    so a finished run was queued again as a second paid run.
+    """
+    text = str(detail or "").strip()
+    if not text:
+        return POLICY_UNREADABLE
+    return f"{POLICY_UNREADABLE}: {text}"
 
 
 def _read_field(source: Any, name: str) -> Any:
@@ -373,16 +415,22 @@ def finish_policy_for_queue_entry(
     except Exception as exc:
         # The entry HAS a policy (a queue id was given) but it could not be
         # read.  The run must not silently ask: it ends FAILED with the
-        # reason named.
+        # reason named.  The reason is the FIXED WORD plus the detail
+        # after a colon, so the classifier cannot mistake the detail for
+        # a provider fault and requeue the run (easybutt0n-440).
         return FinishPolicy(
-            read_error=f"the finish policy of queue entry {queue_id} could not be read: {exc}"
+            read_error=policy_unreadable_reason(
+                f"the finish policy of queue entry {queue_id} could not be read: {exc}"
+            )
         )
     if entry is None:
         # A queue id was given but the entry is gone.  The entry may well
         # have carried a policy, so this is NOT silently "ask": the run ends
         # FAILED and says so.
         return FinishPolicy(
-            read_error=f"queue entry {queue_id} was not found in the configured queue store"
+            read_error=policy_unreadable_reason(
+                f"queue entry {queue_id} was not found in the configured queue store"
+            )
         )
     return finish_policy_from_entry(entry)
 

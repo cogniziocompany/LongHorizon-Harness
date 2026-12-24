@@ -159,7 +159,14 @@ def _write_file(path: Path, text: str) -> Path:
 
 
 def test_the_two_end_reason_lists_agree() -> None:
-    """``queue`` and ``on_finish`` must name the same six reasons."""
+    """``queue`` and ``on_finish`` must name the same reasons.
+
+    easybutt0n-440: the seventh reason is ``policy_unreadable`` -- the fixed
+    word of a finish policy that could not be read.  It has to be in BOTH
+    lists: a list that does not name it classifies the reason by its free
+    text, which is what made an unreadable policy look retryable and cost a
+    second paid run.
+    """
     assert tuple(END_REASONS) == tuple(ON_FINISH_END_REASONS)
     assert set(END_REASONS) == {
         "result_missing",
@@ -168,6 +175,7 @@ def test_the_two_end_reason_lists_agree() -> None:
         "needs_input",
         "needs_human",
         "repeated_failure",
+        "policy_unreadable",
     }
 
 

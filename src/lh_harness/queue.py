@@ -296,12 +296,20 @@ DEFAULT_ON_FINISH = "ask"
 RESULT_FILES_MIN = 1
 RESULT_FILES_MAX = 10
 RESULT_FILES_MAX_CHARS = 200
-# The six reasons a run that finished WITHOUT asking can fail with
+# The reasons a run that finished WITHOUT asking can fail with
 # (easybutt0n-440).  They are spelled out HERE rather than imported from
 # ``on_finish`` because that module imports this one: the queue store must be
 # able to recognise a non-retryable end reason without an import cycle.
 # ``on_finish.END_REASONS`` holds the same list and the tests assert that
 # the two agree.
+#
+# ``policy_unreadable`` is the FIXED WORD of a finish policy that could not
+# be read (the store was down, the record was broken, or the entry was
+# gone).  The text that explains it travels AFTER a colon, so the classifier
+# reads the word and never the text -- a free-text reason that said
+# "timeout" or carried a queue id with a "429" in it used to be classified
+# as a RETRYABLE provider fault, and the finished run was queued again as a
+# second paid run.
 ON_FINISH_END_REASONS = (
     "result_missing",
     "result_invalid",
@@ -309,13 +317,14 @@ ON_FINISH_END_REASONS = (
     "needs_input",
     "needs_human",
     "repeated_failure",
+    "policy_unreadable",
 )
 
 
 def _end_reason_word(cause: Any) -> str:
     """The end-reason word of a failure text, or "" when it is not one.
 
-    The six end reasons (easybutt0n-440) are the closed set of ways a run
+    The end reasons (easybutt0n-440) are the closed set of ways a run
     that finished without asking can fail.  The text may carry the offending
     FILE NAME after a colon (``result_missing: out/report.json``), so the
     word of a segment must be matched EXACTLY -- a file name that happens to
@@ -349,7 +358,7 @@ def _end_reason_word(cause: Any) -> str:
 
 
 def _is_end_reason(cause: Any) -> bool:
-    """True when a failure text is one of the six end reasons."""
+    """True when a failure text is one of the end reasons."""
     return bool(_end_reason_word(cause))
 
 

@@ -313,7 +313,11 @@ def _resolve_finish_policy(args: Any, workspace: Any) -> Any:
     The result files are resolved against the run's OWN workspace, so the
     policy carries the workspace with it.
     """
-    from .on_finish import FinishPolicy, finish_policy_for_queue_entry
+    from .on_finish import (
+        FinishPolicy,
+        finish_policy_for_queue_entry,
+        policy_unreadable_reason,
+    )
 
     queue_id = getattr(args, "queue_id", None)
     if not queue_id:
@@ -325,9 +329,13 @@ def _resolve_finish_policy(args: Any, workspace: Any) -> Any:
         )
     except Exception as exc:
         # A crash while reading the policy must not hang the run either:
-        # the run ends FAILED and says why.
+        # the run ends FAILED and says why.  The reason is the FIXED WORD
+        # plus the detail after a colon (easybutt0n-440), so the classifier
+        # never reads the detail as a provider fault and requeues the run.
         return FinishPolicy(
-            read_error=f"the finish policy of queue entry {queue_id} could not be read: {exc}"
+            read_error=policy_unreadable_reason(
+                f"the finish policy of queue entry {queue_id} could not be read: {exc}"
+            )
         )
     if not policy.is_end:
         # An unreadable policy keeps its reason; it is NOT turned into a

@@ -1519,7 +1519,7 @@ async def _human_gate(ctx: _GateContext, outcome: str, round_index: int, task_st
 
     # easybutt0n-440: a run told to finish WITHOUT asking (on_finish="end")
     # ends here, on its own.  The gate already decided HOW it ended -- done
-    # with valid result files, or failed with one of the six end reasons --
+    # with valid result files, or failed with one of the end reasons --
     # and never opened an approval.  The manager only has to carry that
     # decision into the run's report, so the report and the queue entry say
     # the same thing.
@@ -2058,8 +2058,10 @@ def _latest_auditor_is_clean_complete(rounds: list[ManagedRound], *, language: s
 def _end_reason_word(abort_reason: str) -> str | None:
     """The end-reason word of an ``on_finish="end"`` failure, or None.
 
-    The six end reasons are ``result_missing``, ``result_invalid``,
-    ``max_rounds``, ``needs_input``, ``needs_human`` and ``repeated_failure``.
+    The end reasons are ``result_missing``, ``result_invalid``,
+    ``max_rounds``, ``needs_input``, ``needs_human``, ``repeated_failure``
+    and ``policy_unreadable`` (easybutt0n-440: the fixed word of a finish
+    policy that could not be read).
     The recorded reason may carry the offending FILE NAME after a colon
     (``result_missing: out/report.json``), so only the leading word counts.
 
@@ -2093,7 +2095,7 @@ def _final_report(
     # claim. The auditor artifact remains the natural-language audit report.
     latest_report_text = _latest_auditor_report_text(rounds)
     # easybutt0n-440: a run that finished WITHOUT asking and did not succeed
-    # is FAILED, and the reason names which of the six end reasons it was.
+    # is FAILED, and the reason names which of the end reasons it was.
     # The reason text may carry the offending file name after a colon
     # ("result_missing: out/report.json"), so the check is on the leading
     # reason word, not on the whole string.
