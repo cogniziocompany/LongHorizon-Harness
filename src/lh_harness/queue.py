@@ -146,6 +146,8 @@ KNOWN_REQUEST_KEYS = frozenset(
         "time_limit_minutes",
         "gtm_manager",
         "work_origin",
+        "on_finish",
+        "result_files",
     }
 )
 
@@ -280,6 +282,109 @@ def validate_time_limit_minutes(value: Any) -> int | None:
             f"{TIME_LIMIT_MAX_MINUTES}"
         )
     return value
+
+
+# ------------------------------------------------------------- on_finish --
+# easybutt0n-440: what happens when a run finishes.  "ask" (the default, and
+# the value a missing field takes) opens the "Task complete. Continue the
+# run?" approval and waits for a person -- today's behavior, unchanged.
+# "end" closes the run itself, without an approval.
+ON_FINISH_VALUES = ("ask", "end")
+DEFAULT_ON_FINISH = "ask"
+# result_files: a list of 1..10 workspace-relative paths the run must have
+# produced when it finishes with "end".
+RESULT_FILES_MIN = 1
+RESULT_FILES_MAX = 10
+RESULT_FILES_MAX_CHARS = 200
+
+
+def validate_on_finish(value: Any) -> str:
+    """``"ask"`` or ``"end"``; a missing field means ``"ask"``.
+
+    Any other value raises ``ValueError`` so the enqueue path's existing 422
+    mapping refuses it -- an unknown value is never stored, and the message
+    names the allowed values.
+    """
+
+    if value is None:
+        return DEFAULT_ON_FINISH
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(
+            "on_finish must be one of: " + ", ".join(ON_FINISH_VALUES)
+        )
+    text = value.strip()
+    if text not in ON_FINISH_VALUES:
+        raise ValueError(
+            "on_finish must be one of: " + ", ".join(ON_FINISH_VALUES)
+        )
+    return text
+
+
+def validate_result_files(value: Any) -> list[str]:
+    """Validate the optional ``result_files`` list.
+
+    ``None`` means the field was not supplied.  A supplied list holds 1..10
+    workspace-RELATIVE paths, each at most 200 characters.  An absolute
+    path, a path containing ``..``, an empty path, a doubled separator (of
+    either kind: ``a//b`` and ``a\\b``), a too-long path, a too-long list or
+    a non-string entry is refused with a message that names the problem --
+    never silently dropped.
+
+    The list is REQUIRED when ``on_finish`` is ``"end"``; that check lives in
+    :func:`_normalize_request`, where both fields are visible together.
+    """
+
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("result_files must be a list of workspace-relative paths")
+    if not value:
+        raise ValueError(
+            "result_files must hold between "
+            f"{RESULT_FILES_MIN} and {RESULT_FILES_MAX} paths"
+        )
+    if len(value) > RESULT_FILES_MAX:
+        raise ValueError(
+            f"result_files holds at most {RESULT_FILES_MAX} paths, got {len(value)}"
+        )
+    result: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise ValueError("result_files entries must be strings")
+        text = item.strip()
+        if not text:
+            raise ValueError("result_files entries must not be empty")
+        if len(text) > RESULT_FILES_MAX_CHARS:
+            raise ValueError(
+                f"result_files entries must be at most {RESULT_FILES_MAX_CHARS} characters"
+            )
+        if text.startswith("/") or text.startswith("\\") or os.path.isabs(text):
+            raise ValueError(
+                f"result_files entry {text!r} must be relative to the workspace"
+            )
+        if len(text) > 1 and text[1] == ":":
+            # A Windows drive letter ("C:\\out") is absolute too.
+            raise ValueError(
+                f"result_files entry {text!r} must be relative to the workspace"
+            )
+        parts = text.replace("\\", "/").split("/")
+        if any(part == ".." for part in parts):
+            raise ValueError(
+                f"result_files entry {text!r} must not contain '..'"
+            )
+        # A DOUBLED separator of EITHER kind is refused: "a//b" and "a\\b"
+        # both name an empty path segment, and an empty segment is a path
+        # that resolves ambiguously (the workspace guard would then have to
+        # guess which directory was meant).  Checking the raw text for both
+        # separators -- not only the normalized one -- is what makes a
+        # doubled BACKSLASH visible here.
+        if "//" in text or "\\\\" in text:
+            raise ValueError(
+                f"result_files entry {text!r} must not contain an empty path segment "
+                "(a doubled path separator)"
+            )
+        result.append(text)
+    return result
 
 
 class UnknownQueueFieldError(ValueError):
@@ -480,6 +585,18 @@ class QueueEntry:
     # the column).  RECORD-ONLY: it says where the work came from; it never
     # decides whether the work may run.
     work_origin: dict[str, Any] | None = None
+    # What happens when the run finishes (easybutt0n-440).  ``"ask"`` (the
+    # default, and the value a missing field takes) opens the "Task complete.
+    # Continue the run?" approval and waits for a person -- today's behavior,
+    # unchanged.  ``"end"`` closes the run itself, without an approval.
+    # A legacy entry (an old JSON file written before the field existed, or a
+    # Postgres row written before the column) reads back as ``"ask"``.
+    on_finish: str = DEFAULT_ON_FINISH
+    # The result files the run must have produced when it finishes with
+    # ``on_finish = "end"`` (easybutt0n-440): workspace-relative paths, 1..10
+    # of them, each at most 200 characters.  Empty on every entry that does
+    # not use "end" (and on every legacy entry).
+    result_files: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -526,6 +643,8 @@ class QueueEntry:
             "roles",
             "gtm_manager",
             "work_origin",
+            "on_finish",
+            "result_files",
         ):
             if key in data:
                 kwargs[key] = data[key]
@@ -534,6 +653,13 @@ class QueueEntry:
         # back as the default manager, never as "nobody".
         if kwargs.get("gtm_manager") is None:
             kwargs["gtm_manager"] = DEFAULT_GTM_MANAGER
+        # Same for the finish policy (easybutt0n-440): an entry written before
+        # the field existed reads back as "ask" -- today's behavior -- never
+        # as "end" and never as a value that ends the run by accident.
+        if kwargs.get("on_finish") is None:
+            kwargs["on_finish"] = DEFAULT_ON_FINISH
+        if kwargs.get("result_files") is None:
+            kwargs["result_files"] = []
         return cls(**kwargs)
 
 
@@ -1217,6 +1343,27 @@ def _normalize_request(body: dict[str, Any], *, settings_runtime: Any = None) ->
     else:
         requested_by = _validate_requested_by(requested_by_value)
 
+    # easybutt0n-440: the finish policy.  A missing ``on_finish`` means "ask"
+    # (today's behavior, unchanged); any value other than "ask"/"end" is
+    # refused by ``validate_on_finish`` with the allowed values named.
+    on_finish = validate_on_finish(body.get("on_finish"))
+    result_files = validate_result_files(body.get("result_files"))
+    # "end" is the one mode that needs the result files: a run that closes
+    # itself has to say WHAT it produced, otherwise "finished" would be
+    # unfalsifiable.  The list is REQUIRED here and refused with a message
+    # that names the field -- never stored as an empty list.
+    if on_finish == "end" and not result_files:
+        raise ValueError(
+            "result_files is required when on_finish is 'end' "
+            "(1-10 workspace-relative paths)"
+        )
+    # With "ask" the list is ALLOWED and IGNORED: it is validated (so a
+    # client learns about a bad path either way) and then dropped, so the
+    # stored entry says exactly what will happen -- an "ask" run never looks
+    # at result files.
+    if on_finish != "end":
+        result_files = []
+
     return {
         "name": _validate_name(body.get("name")),
         "task": task_text,
@@ -1244,6 +1391,11 @@ def _normalize_request(body: dict[str, Any], *, settings_runtime: Any = None) ->
         # validated by ``validate_work_origin``.  It is STORED and PROJECTED
         # only -- no gate, no store, no write path reads it.
         "work_origin": validate_work_origin(body.get("work_origin")),
+        # easybutt0n-440: the finish policy and the files it must produce.
+        # "ask" (the default) keeps today's approval-and-wait behavior;
+        # "end" closes the run itself.
+        "on_finish": on_finish,
+        "result_files": result_files,
     }
 
 
@@ -1972,6 +2124,12 @@ class QueueStore:
             # view must still see it (task easybutt0n-17).  Copied, not
             # shared, so a later edit of one never mutates the other.
             work_origin=copy.deepcopy(entry.work_origin),
+            # The finish policy carries over (easybutt0n-440): a retry of a
+            # run that was told to finish without asking must not fall back
+            # to the approval-and-wait behavior, and a retry must not lose the
+            # result files it has to produce.  Copied, not shared.
+            on_finish=entry.on_finish,
+            result_files=list(entry.result_files),
             not_before=float(not_before) if not_before is not None else None,
             wait_reason=str(wait_reason)[:64] if (not_before is not None and wait_reason) else None,
         )

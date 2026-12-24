@@ -257,6 +257,84 @@ def ask_caller_specs(
     return specs
 
 
+# ------------------------------------------- "end" authorization (easybutt0n-440) --
+# A run with ``on_finish = "end"`` closes itself when it finishes instead of
+# opening the "Task complete. Continue the run?" approval and waiting for a
+# person.  Only the callers named in ``[on_finish].end_allowed`` may ask for
+# it, and only with a VERIFIED signature -- the same shape the ask-store
+# tools use (``ask_caller_specs``): the secret is read from the conventional
+# env var ``LH_HARNESS_CALLER_<NAME>_SECRET`` even while the task-174
+# ``[callers]`` scoping is OFF, so a config that carries ONLY the
+# ``[on_finish]`` table keeps the plain bearer behavior of every other route.
+#
+# The signature scheme is the task-174 one: HMAC-SHA256 over ``"<caller>:<ts>"``
+# with a +-300 s window.  It covers the CALLER and the TIME, not the body, and
+# it carries no nonce, so a captured signature pair can be replayed with ANY
+# body until it expires (five minutes).  That is acceptable here because the
+# "end" decision is a one-line policy on the queue entry, not a value move:
+# the worst a replay buys is one extra self-closing run by an already-listed
+# caller.  The list itself stays empty unless an owner fills it in.
+
+
+def end_caller_specs(
+    caller_configs: dict[str, dict[str, Any]] | None,
+    end_allowed: list[str] | None,
+) -> dict[str, dict[str, Any]]:
+    """Caller table used to verify the ``on_finish = "end"`` enqueues.
+
+    Mirrors :func:`ask_caller_specs`: a caller that appears only in
+    ``[on_finish].end_allowed`` uses the conventional env name
+    ``LH_HARNESS_CALLER_<NAME>_SECRET``; a caller configured in ``[callers]``
+    keeps its own ``secret_env``.  ``anon`` is always present and empty.
+    """
+    from .config import _caller_secret_env
+
+    specs: dict[str, dict[str, Any]] = {
+        name: dict(spec) for name, spec in (caller_configs or {}).items()
+    }
+    for name in end_allowed or []:
+        specs.setdefault(name, {"secret_env": _caller_secret_env(name), "tools": []})
+    specs[ANON_CALLER] = {"secret_env": "", "tools": []}
+    return specs
+
+
+def verify_end_caller(
+    caller: Any,
+    ts: Any,
+    signature: Any,
+    specs: dict[str, dict[str, Any]],
+    end_allowed: list[str] | None,
+) -> tuple[str, str]:
+    """Return ``(caller, reason)`` for an ``on_finish = "end"`` enqueue.
+
+    ``caller`` is the VERIFIED identity -- never the text of ``requested_by``
+    or ``requester``.  A failure returns ``(anon, reason)`` with a reason that
+    names the problem, so the enqueue path can refuse clearly instead of
+    silently downgrading "end" to "ask".
+    """
+    allowed = list(end_allowed or [])
+    if not allowed:
+        return ANON_CALLER, "no caller is allowed to use on_finish='end'"
+    if not isinstance(caller, str) or not caller.strip():
+        return ANON_CALLER, "missing caller identity"
+    name = caller.strip()
+    if name == ANON_CALLER or not _CALLER_NAME_RE.match(name):
+        return ANON_CALLER, "missing or malformed caller"
+    if name not in allowed:
+        return ANON_CALLER, f"caller {name!r} is not allowed to use on_finish='end'"
+    ts_text = _fresh(canonical_timestamp(ts))
+    if ts_text is None:
+        return ANON_CALLER, "missing or expired caller timestamp"
+    if not isinstance(signature, str) or not signature.strip():
+        return ANON_CALLER, "missing caller signature"
+    secret = _secret_for(specs.get(name))
+    if not secret:
+        return ANON_CALLER, f"no secret is configured for caller {name!r}"
+    if not _signature_matches(name, ts_text, signature, secret):
+        return ANON_CALLER, "bad caller signature"
+    return name, ""
+
+
 # --------------------------------------------------- ask-tool request signing --
 # Task A3d review (M2): the task-174 HMAC covers only ``caller:ts`` and accepts
 # +-300 s with no nonce, so a sniffed signature can be replayed with ANY body
@@ -566,8 +644,10 @@ __all__ = [
     "ask_scope_allowed",
     "ask_signature",
     "canonical_body",
+    "end_caller_specs",
     "strip_ask_signature",
     "verify_ask_request",
+    "verify_end_caller",
     "REST_RUN_CONTROL_TOOL",
     "RESOLVE_TOOL",
     "ANNOTATE_TOOL",

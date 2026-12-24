@@ -90,13 +90,15 @@ def test_column_list_covers_both_overrides_append_only() -> None:
     # The gtm_manager column (migration 007, GTM-MANAGER-G1-a) is appended
     # after the two override columns, and the restart-recovery lineage
     # columns (migration 009, easybutt0n-17) after that, and the record-only
-    # work_origin column (migration 010, easybutt0n-17) after that, so the
-    # list keeps growing at its tail only.
-    assert columns[-8] == "time_limit_minutes"
-    assert columns[-7:-5] == OVERRIDE_COLUMNS
-    assert columns[-5] == "gtm_manager"
-    assert columns[-4:-1] == ("interrupted_run", "successor", "needs_review")
-    assert columns[-1] == "work_origin"
+    # work_origin column (migration 010, easybutt0n-17) after that, and the
+    # finish-policy columns (easybutt0n-440) after that, so the list keeps
+    # growing at its tail only.
+    assert columns[-10] == "time_limit_minutes"
+    assert columns[-9:-7] == OVERRIDE_COLUMNS
+    assert columns[-7] == "gtm_manager"
+    assert columns[-6:-3] == ("interrupted_run", "successor", "needs_review")
+    assert columns[-3] == "work_origin"
+    assert columns[-2:] == ("on_finish", "result_files")
     assert _OVERRIDE_COLUMNS_SQL_MARKERS()
 
 

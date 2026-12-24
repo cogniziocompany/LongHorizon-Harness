@@ -15,6 +15,7 @@ Two layers:
 from __future__ import annotations
 
 import os
+import json
 import time
 from pathlib import Path
 from typing import Any
@@ -68,6 +69,11 @@ def test_store_column_list_and_row_values_cover_the_new_fields() -> None:
     expected = entry.to_dict()
     for column in columns:
         if column == "skip_reasons":
+            continue
+        if column == "result_files":
+            # A JSONB list column: the row carries the JSON text (or NULL for
+            # an entry with no result files), like skip_reasons and roles.
+            assert json.loads(values[column] or "[]") == expected[column], column
             continue
         assert values[column] == expected[column], column
 

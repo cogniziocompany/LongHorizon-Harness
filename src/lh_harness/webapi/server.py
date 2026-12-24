@@ -2225,6 +2225,40 @@ def create_app(
         effect_lease_wire.check_effect(request, caller=caller, tool=tool)
         return caller
 
+    def _refuse_end(request: Request, body: dict[str, Any]) -> None:
+        """Refuse an unauthorized ``on_finish = "end"`` enqueue (easybutt0n-440).
+
+        Raises HTTPException(403) with a message that names the problem.
+        Returns quietly for every enqueue that does not ask for "end" and
+        for every "end" enqueue whose signature verifies against a caller
+        listed in ``[on_finish].end_allowed``.
+        """
+        from ..on_finish import OnFinishError, authorize_end_headers
+
+        raw = body.get("on_finish")
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            return
+        if isinstance(raw, str) and raw.strip() == "ask":
+            # "ask" stays open to everybody with the plain bearer.
+            return
+        if isinstance(raw, str) and raw.strip() != "end":
+            # Neither "ask" nor "end": the store's own validator refuses it
+            # with the allowed values named.
+            return
+        try:
+            verified, reason = authorize_end_headers(
+                request.headers,
+                runs_root=runs_root,
+                caller_configs=caller_specs,
+            )
+        except OnFinishError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        if verified is None:
+            raise HTTPException(
+                status_code=403,
+                detail=f"on_finish='end' refused: {reason}",
+            )
+
     def _run_control_caller(request: Request) -> str | None:
         """401/403 gate for the overseer-only REST run-control routes.
 
@@ -2564,6 +2598,12 @@ def create_app(
     def create_queue_entry(request: Request, body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
         if queue_store is None:
             raise HTTPException(status_code=501, detail="queue requires a configured runs root")
+        # easybutt0n-440: an enqueue that asks for on_finish='end' needs a
+        # verified signature from a caller listed in [on_finish].end_allowed.
+        # The check runs BEFORE the task-174 scoping, because the "end" list
+        # is its own table and must work while the [callers] scoping is off.
+        # A refusal is a clear error, never a silent downgrade to "ask".
+        _refuse_end(request, body)
         caller = _scoped_caller(request, "harness_enqueue_task")
         if caller is not None:
             spec = caller_specs.get(caller)
