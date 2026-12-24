@@ -41,6 +41,7 @@ from lh_harness.disk_retention import (
 from lh_harness.disk_retention import config as cfg_mod
 from lh_harness.disk_retention.workspaces import (
     GIT_PROBE_TIMEOUT_SECONDS,
+    HARNESS_OWNED_COMPONENT,
     KEEP_STATES,
     QUEUE_TERMINAL_STATUSES,
     STATE_ERROR,
@@ -64,6 +65,118 @@ THRESHOLD = float(DEFAULT_WORKSPACE_MAX_AGE_HOURS) * HOUR  # 336 h
 # anchor must sit in the past relative to it; the predicate itself never
 # reads the clock at all (pinned by test_predicate_is_pure_no_fs_or_clock_access).
 NOW = 1_792_752_000.0
+
+
+# ------------------------------------------------------- worker isolation
+# easybutt0n-485: this module must pass the same way in a clean shell and
+# INSIDE a harness worker.  The worker exports TMPDIR/TEMP/TMP pointing at
+# its own scratch tree, e.g.
+# ``/home/harness/work/.lh-harness/scratch/<run-id>`` (measured in a worker:
+# ``TMPDIR=/home/harness/work/.lh-harness/scratch/20261224T211135Z_...``).
+# pytest derives its ``tmp_path`` base from ``tempfile.gettempdir()``
+# (``_pytest/tmpdir.py``: ``temproot = Path(from_env or
+# tempfile.gettempdir()).resolve()``), so EVERY ``tmp_path`` in this module
+# lands under that tree -- and every work root built from it
+# (``tmp_path / "work"``) therefore carries the ``.lh-harness`` path
+# component.
+#
+# The code under test refuses such a root on purpose: ``sweep_workspaces``
+# checks ``HARNESS_OWNED_COMPONENT in root.parts`` and returns ``[]``
+# (workspaces.py:761), because pointing the sweep at the runs tree is a
+# configuration error and the harness's own evidence must never be a
+# workspace candidate.  That refusal is a SAFETY property of the code and is
+# pinned by ``test_harness_owned_work_root_is_refused`` and by
+# ``should_retain_workspace`` -- so the code must not be relaxed here.
+#
+# The divergence is therefore entirely in the TESTS' ambient environment:
+# they inherited the worker's temp location instead of a neutral one.  The
+# fix is at the test layer: this module pins its own temp base to a location
+# that has no harness-owned path component, so the work roots it builds are
+# never mistaken for harness run evidence.  Every path is still a real
+# ``tmp_path`` under a fresh, per-run directory; nothing is skipped, no
+# assertion is weakened, and no marker on the worker is consulted.
+#
+# The temp base is only re-pointed when the ambient one is actually
+# harness-owned: in a clean shell (TMPDIR=/tmp) the module behaves exactly as
+# before.  The chosen parent is the first of TMPDIR-independent candidates
+# that exists, is writable and has no harness-owned component.
+_TEMP_BASE_CANDIDATES = ("/tmp", "/var/tmp")
+
+
+def _harness_owned(path: Path) -> bool:
+    """Is any component of ``path`` the harness-owned control directory?"""
+
+    return HARNESS_OWNED_COMPONENT in path.parts
+
+
+def _neutral_temp_parent() -> Path:
+    """A writable directory with NO harness-owned path component.
+
+    Deliberately NOT derived from the ambient TMPDIR: the ambient temp dir is
+    exactly the thing that may be harness-owned.  ``/tmp`` and ``/var/tmp`` are
+    the conventional system temp locations and are not under a worker's
+    scratch tree.
+    """
+
+    for candidate in _TEMP_BASE_CANDIDATES:
+        path = Path(candidate)
+        if not path.is_dir() or not os.access(path, os.W_OK):
+            continue
+        if _harness_owned(path):
+            continue
+        return path
+    # No system temp dir available: fall back to the user's cache dir, which
+    # is never under the worker's scratch tree either.
+    return Path.home() / ".cache"
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _isolate_from_worker_scratch(tmp_path_factory: pytest.TempPathFactory) -> Any:
+    """Pin this module's ``tmp_path`` base to a non-harness-owned directory.
+
+    ``tmp_path`` is what every filesystem test in this module builds its tree
+    under, and the work root under test is ``tmp_path / "work"``.  When the
+    ambient temp base is harness-owned (``.../.lh-harness/scratch/<run-id>``,
+    the shape a harness worker exports), that work root carries the
+    ``.lh-harness`` component and the sweep refuses it -- every filesystem
+    test in this file fails with the sweep returning no reports at all.
+
+    Re-pointing the temp base here makes the module's temp location a
+    property of the TEST, not of the shell that happened to launch it.  The
+    base is only overridden when the ambient one is harness-owned, so a clean
+    shell keeps pytest's own base untouched.
+
+    The ambient ``TMPDIR``/``TEMP``/``TMP`` are also cleared for the children
+    this module spawns (``git``): a child that inherits the worker's scratch
+    tree would otherwise resolve ``git``'s own temp files inside harness-owned
+    territory.  The names are cleared, never valued.
+    """
+
+    import tempfile
+
+    ambient = Path(tempfile.gettempdir())
+    if not _harness_owned(ambient):
+        # Clean shell: pytest's own base is already outside harness-owned
+        # territory.  Nothing to isolate.
+        yield
+        return
+
+    base = _neutral_temp_parent() / "lh-harness-retention-tests"
+    base.mkdir(parents=True, exist_ok=True)
+    # ``_basetemp`` is the lazily-resolved base pytest's TempPathFactory
+    # caches; setting it before the first ``tmp_path`` in this module is
+    # created moves every per-test directory under ``base``.
+    tmp_path_factory._basetemp = base  # noqa: SLF001
+
+    # Children (the git probes) must not inherit the worker's scratch tree.
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        os.environ.pop(name, None)
+
+    try:
+        yield
+    finally:
+        # Leave nothing of ours behind in the shared temp location.
+        shutil.rmtree(base, ignore_errors=True)
 
 
 # ------------------------------------------------------------------ helpers
