@@ -1,0 +1,4 @@
+=== COMMAND LINE (step 5, GREEN, worker env) ===
+timeout 300 bash -c 'ulimit -v 8000000; /home/harness/work/lhh-retention-tests-in-worker-20261224/.venv/bin/python -m pytest -q tests/test_workspace_retention.py'
+=== RESULT: 95 passed ===
+
