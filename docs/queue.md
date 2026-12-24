@@ -676,7 +676,7 @@ The other four gate triggers — `max_rounds`, `needs_input`, `needs_human` and
 no extra round and no invented answer. Operator notes and a manual stop are
 unchanged.
 
-None of these six reasons is ever retried: a run that ended this way never
+None of these seven reasons is ever retried: a run that ended this way never
 creates a successor entry, even when a result file is named
 `rate_limit_429.json` or an older error text looks retryable. The
 pre-existing provider-limit retries are unaffected.
@@ -685,6 +685,25 @@ The queue entry, the run report and the web run view all show the same one-line
 summary (`on_finish=end result_files=report.json`), and the run log carries
 exactly one `finished_without_asking` event with the trigger, the outcome and
 the reason.
+
+### When the finish policy itself cannot be read
+
+A queued run reads its finish policy from the durable queue entry at **worker
+start**, before it spends anything. If that read fails — the store is down, the
+record is broken, the entry is gone — the worker retries the read up to three
+times with a short pause between the attempts, and then takes the policy off
+the run's own owner record (`control/owner.json`), which carries the same
+`on_finish` and `result_files` the supervisor stamped on the reservation.
+
+Only if **both** sources fail does the run end, and it ends **before its first
+round**: `rounds_run` is 0, so nothing was paid for it, and the reason is the
+fixed word `policy_unreadable` with the detail behind a colon
+(`policy_unreadable: connection timeout expired`). Only the word is ever
+classified, so the detail can never be mistaken for a provider fault and the
+run can never be queued again as a second paid attempt.
+
+A run that was **not** launched from the queue has no policy to read, and
+keeps asking exactly as before.
 
 ## Postgres backend and migration order
 
