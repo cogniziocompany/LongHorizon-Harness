@@ -317,14 +317,35 @@ def _end_reason_word(cause: Any) -> str:
 
     The six end reasons (easybutt0n-440) are the closed set of ways a run
     that finished without asking can fail.  The text may carry the offending
-    FILE NAME after a colon (``result_missing: out/report.json``), so only
-    the leading word counts.
+    FILE NAME after a colon (``result_missing: out/report.json``), so the
+    word of a segment must be matched EXACTLY -- a file name that happens to
+    read like a reason (``max_rounds.json``) is not one.
+
+    The text may also be the JOINED text the launcher builds out of the
+    reasons a failed run carries (``abort_reason | failure_reason |
+    <runtime signals> | run <status>``, see
+    ``launcher.py::_reconcile_failure_cause``).  In that text the end reason
+    is in ONE of the pipe-separated parts, not in the first one: a run that
+    stalled once and then ran out of rounds ends with ``max_rounds |
+    max_rounds | NO_OUTPUT_STALL | run failed``, and the end reason must
+    still be found there -- otherwise the run looks like a provider stall
+    and gets retried, which the contract forbids.
+
+    So the text is split on the PIPE sign, and each part is then split on
+    the COLON: every segment of every part is a candidate.  That also
+    covers a text that carries a prefix of its own (``run failed:
+    result_missing: rate_limit_429.json``), where the end reason is the
+    SECOND colon-segment of the FIRST pipe-part.
     """
     text = str(cause or "").strip().lower()
     if not text:
         return ""
-    word = text.split(":", 1)[0].strip()
-    return word if word in ON_FINISH_END_REASONS else ""
+    for part in text.split("|"):
+        for segment in part.split(":"):
+            word = segment.strip()
+            if word in ON_FINISH_END_REASONS:
+                return word
+    return ""
 
 
 def _is_end_reason(cause: Any) -> bool:
@@ -2134,8 +2155,15 @@ class QueueStore:
         #
         # The reason may carry the offending FILE NAME after a colon
         # ("result_missing: rate_limit_429.json").  Only the leading word
-        # counts, so a file that happens to be named like a provider rate
-        # limit can never make this end look retryable.
+        # of a part counts, so a file that happens to be named like a
+        # provider rate limit can never make this end look retryable.
+        #
+        # The reason the launcher hands over is the JOINED text
+        # ("abort_reason | failure_reason | <signals> | run <status>"), so
+        # the end reason sits in ONE of the pipe-separated parts, not
+        # necessarily in the first one: a run that stalled once and then
+        # ran out of rounds ends with "max_rounds | max_rounds |
+        # NO_OUTPUT_STALL | run failed" and must not get a successor.
         if _is_end_reason(cause):
             raise ValueError(
                 f"not retryable: the run ended without asking ({_end_reason_word(cause)})"

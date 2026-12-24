@@ -401,6 +401,49 @@ def _resolve_connection_url(database_url: str) -> str:
     return database_url
 
 
+def _pg_end_reason_word(cause: Any) -> str:
+    """The end-reason word of a failure text, or "" when it is not one.
+
+    easybutt0n-440: a run that ended WITHOUT asking (``on_finish="end"``) and
+    did not succeed is never retried -- the file store refuses to create a
+    successor, and this store refuses it the same way.
+
+    The reason the launcher hands over is the JOINED text
+    (``abort_reason | failure_reason | <runtime signals> | run <status>``),
+    so the end reason sits in ONE of the pipe-separated parts, not
+    necessarily in the first one.  A run that stalled once and then ran out
+    of rounds ends with ``max_rounds | max_rounds | NO_OUTPUT_STALL | run
+    failed``: reading only the leading word of the whole text would miss
+    the end reason and let this store create a successor for a run that
+    already said it could not do anything more.
+
+    Only the word of a segment counts when it matches EXACTLY, so a file name
+    that looks like a provider rate limit (``result_missing:
+    rate_limit_429.json``) can never make this end look retryable.
+
+    The text is split on the PIPE sign and each part is then split on the
+    COLON, so every segment of every part is a candidate.  That also covers
+    a text that carries a prefix of its own (``run failed:
+    result_missing: rate_limit_429.json``), where the end reason is the
+    second colon-segment of the first pipe-part.
+
+    The rule is the file store's (``queue.py::_end_reason_word``); this
+    copy is the same rule, so the two stores cannot disagree about it.
+    """
+
+    from .queue import ON_FINISH_END_REASONS
+
+    text = str(cause or "").strip().lower()
+    if not text:
+        return ""
+    for part in text.split("|"):
+        for segment in part.split(":"):
+            word = segment.strip()
+            if word in ON_FINISH_END_REASONS:
+                return word
+    return ""
+
+
 class PgQueueStore:
     """Postgres-backed store for queue entries.
 
@@ -945,15 +988,16 @@ class PgQueueStore:
 
         # easybutt0n-440: a run that ended WITHOUT asking (on_finish="end")
         # and did not succeed is never retried.  The same refusal the file
-        # store makes, on the same rule: only the LEADING word of the reason
-        # counts, so a file name that looks like a provider rate limit
-        # ("result_missing: rate_limit_429.json") cannot make this end look
-        # retryable.
-        from .queue import _is_end_reason, _end_reason_word
+        # store makes, on the same rule: the end reason is looked for in EACH
+        # pipe-separated part of the reason text, and only the LEADING word
+        # of a part counts, so a file name that looks like a provider rate
+        # limit ("result_missing: rate_limit_429.json") cannot make this end
+        # look retryable.
+        word = _pg_end_reason_word(cause)
 
-        if _is_end_reason(cause):
+        if word:
             raise ValueError(
-                f"not retryable: the run ended without asking ({_end_reason_word(cause)})"
+                f"not retryable: the run ended without asking ({word})"
             )
 
         # Create successor entry

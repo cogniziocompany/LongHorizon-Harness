@@ -34,6 +34,7 @@ from .queue import (
     DEFAULT_QUOTA_BACKOFF_MINUTES,
     QueueEntry,
     QueueStore,
+    _end_reason_word,
     acquire_lease,
     default_queue_config,
     normalize_quota_backoff_minutes,
@@ -387,24 +388,30 @@ def _classify_failure_cause(text: str) -> str | None:
 
 
 def _is_end_reason(lowered_text: str) -> bool:
-    """True when a failure text starts with one of the six end reasons.
+    """True when a failure text carries one of the six end reasons.
 
     The six reasons are the closed set of ways a run that finished without
     asking can fail.  Such a run has already said what it could not do, so a
     successor entry would only repeat the same end -- there is no retry.
 
-    Only the LEADING word counts.  A reason may carry the offending file
-    name after a colon ("result_invalid: rate_limit_429.json"), and that
-    name must not be mistaken for the reason itself, nor for a provider
-    rate limit.
-    """
-    from .on_finish import END_REASONS
+    Only the word of a segment counts when it matches EXACTLY.  A reason
+    may carry the offending file name after a colon ("result_invalid:
+    rate_limit_429.json"), and that name must not be mistaken for the
+    reason itself, nor for a provider rate limit.
 
-    text = str(lowered_text or "").strip()
-    if not text:
-        return False
-    word = text.split(":", 1)[0].strip()
-    return word in END_REASONS
+    The text the launcher builds is the JOINED text
+    (``abort_reason | failure_reason | <runtime signals> | run <status>``,
+    ``_reconcile_failure_cause``), and in it the end reason sits in ONE of
+    the pipe-separated parts, not necessarily in the first one.  A run that
+    stalled once and then ran out of rounds ends with ``max_rounds |
+    max_rounds | NO_OUTPUT_STALL | run failed``: reading only the leading
+    word of the whole text would miss it, class the run as a provider stall
+    and retry a run that already said it could not do anything more.
+
+    The rule lives in ``queue.py::_end_reason_word`` so the launcher, the
+    file store and the Postgres store cannot disagree about it.
+    """
+    return bool(_end_reason_word(lowered_text))
 
 
 def _is_retryable_cause(cause: str) -> bool:
@@ -1378,6 +1385,21 @@ class Launcher:
                     # itself interrupted).
                     updated.failure_cause = interrupted
                     updated = self.queue_store.update(updated)
+                elif updated is not None:
+                    # easybutt0n-440: a run that ended WITHOUT asking
+                    # (on_finish="end") and did not succeed records the END
+                    # REASON as the entry's own failure cause -- the durable
+                    # entry then says the same thing as the run report, which
+                    # is what the PR text promises.  The reason is looked for
+                    # in EACH pipe-separated part of the cause text, so a run
+                    # that stalled once and then ran out of rounds
+                    # ("max_rounds | max_rounds | NO_OUTPUT_STALL | run
+                    # failed") records "max_rounds" and not the whole joined
+                    # text.
+                    end_reason = _end_reason_word(cause)
+                    if end_reason:
+                        updated.failure_cause = end_reason
+                        updated = self.queue_store.update(updated)
                 self._emit_run_event(
                     run_id,
                     "queue.failed",
