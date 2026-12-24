@@ -416,6 +416,17 @@ def _read_owner_finish_policy(run_dir: Any) -> Any:
     queue id at all (an ordinary run has no policy, and it keeps asking,
     byte for byte as before).
 
+    easybutt0n-440, review round 3 (comment 8045791959, PART 3): an owner
+    record that EXPLICITLY says ``on_finish="ask"`` is a COMPLETE answer and
+    it is taken.  It used to be thrown away, because "ask" with no result
+    files is also the shape an ordinary run's owner record has -- so the run
+    fell through to the fixed word ``policy_unreadable`` even though it had
+    been told, in writing, what to do.  The two are told apart by the
+    FIELD: a record that carries ``on_finish`` states the promise, and a
+    record without it states nothing at all.  The second case is unchanged:
+    nothing was promised, so the run still stops ``policy_unreadable``
+    before its first round.
+
     Returns ``None`` when there is no owner record to read, or when it
     carries no finish policy at all.
     """
@@ -439,9 +450,10 @@ def _read_owner_finish_policy(run_dir: Any) -> Any:
         # run, and it keeps asking.
         return None
     policy = finish_policy_from_entry(raw)
-    if not policy.is_end and not policy.result_files:
-        # "ask" with no result files is what an ordinary run carries; it
-        # tells the worker nothing it did not already know.
+    if not policy.is_end and not policy.result_files and "on_finish" not in raw:
+        # "ask" with no result files AND no stated ``on_finish``: the record
+        # does not say what to do, so it is not an answer.  This is the
+        # ordinary run's owner record, and the run keeps asking.
         return None
     return policy
 

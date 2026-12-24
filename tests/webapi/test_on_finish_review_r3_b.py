@@ -583,3 +583,136 @@ def test_part_a_control_the_exit_code_is_never_part_of_the_rule(tmp_path: Path) 
         rows = store.list()
         assert len(rows) == 2, (exit_code, [(r.status, r.name, r.failure_cause) for r in rows])
         assert rows[0].failure_cause == INTERRUPTED_BY_RESTART, exit_code
+
+
+# ===========================================================================
+# PART B: the owner record that says "ask"
+# ===========================================================================
+
+
+class _PolicyArgs:
+    """The CLI arguments the worker start reads the policy from."""
+
+    def __init__(self, **kw: Any) -> None:
+        self.runs_root = None
+        self.queue_id = None
+        for key, value in kw.items():
+            setattr(self, key, value)
+
+
+def _policy_case(tmp_path: Path) -> tuple[QueueStore, Any, Path, Path]:
+    """A queued entry whose queue file is GONE, plus a run folder.
+
+    The entry is deleted from the store on purpose: that is the UNREADABLE
+    case -- the entry may well have carried ``on_finish="end"``, so the run
+    may not silently degrade to "ask" on its own.
+    """
+
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    store = QueueStore(runs_root, config={"capacity": {"max_retries": 2}})
+    entry = store.create(_body(workspace))
+    assert entry is not None and entry.status == "pending"
+    (runs_root / "queue" / f"{entry.queue_id}.json").unlink()
+    run_dir = runs_root / "r3b0002"
+    (run_dir / "control").mkdir(parents=True)
+    return store, entry, run_dir, workspace
+
+
+def test_part_b_finding_the_owner_record_that_says_ask_makes_the_run_ask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FINDING (RED before the change): the owner record that says "ask" was
+    thrown away, so an unreadable entry still stopped ``policy_unreadable``.
+
+    The queue entry cannot be read.  The owner record is there, it is
+    intact, and it says ``on_finish=ask`` with no result files: a COMPLETE,
+    readable promise, and a safe one to act on.  The owner record is the
+    SECOND source of that promise (``supervisor/service.py`` stamps the
+    reservation with it before the worker is spawned), and the review
+    (comment 8045791959, PART 3) says "ask" is a complete answer.
+
+    Before the change ``cli._read_owner_finish_policy`` answered ``None``
+    for an "ask" policy with no result files -- the shape an ordinary run
+    carries -- so the run fell through to the fixed word
+    ``policy_unreadable`` even though it had been told what to do.
+
+    CONTRACT: when the entry cannot be read and the owner record answers,
+    the run follows the owner record.  Here it ASKS.  It must not end
+    ``policy_unreadable``, and it must not end either: an "ask" run asks.
+    """
+
+    from lh_harness import cli
+
+    monkeypatch.setattr(cli, "FINISH_POLICY_RETRY_PAUSE_SECONDS", 0.0)
+    _store, entry, run_dir, workspace = _policy_case(tmp_path)
+    (run_dir / "control" / "owner.json").write_text(
+        json.dumps({"service_pid": 4242, "started_at": 1.0, "on_finish": "ask", "result_files": []}),
+        encoding="utf-8",
+    )
+    policy = cli._resolve_finish_policy_at_worker_start(
+        _PolicyArgs(runs_root=str(tmp_path / "runs"), queue_id=entry.queue_id),
+        workspace,
+        run_dir=run_dir,
+    )
+    assert not policy.is_unreadable, (
+        f"the run ends {policy.read_error!r} although the owner record says 'ask' "
+        f"(mode={policy.mode!r})"
+    )
+    assert policy.mode == "ask", policy
+    assert not policy.is_end, policy
+
+
+def test_part_b_control_an_owner_record_without_the_field_still_stops_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CONTROL: an owner record WITHOUT ``on_finish`` is NOT an answer.
+
+    The owner record of an ordinary run carries no finish policy at all.
+    That is not the same case as an owner record that SAYS "ask": the first
+    says nothing, the second says "ask".  So the unreadable entry keeps
+    stopping ``policy_unreadable`` before the first round -- nothing was
+    paid for it, and its policy may well have been ``on_finish="end"``.
+    """
+
+    from lh_harness import cli
+    from lh_harness.launcher import _classify_failure_cause
+
+    monkeypatch.setattr(cli, "FINISH_POLICY_RETRY_PAUSE_SECONDS", 0.0)
+    _store, entry, run_dir, workspace = _policy_case(tmp_path)
+    (run_dir / "control" / "owner.json").write_text(
+        json.dumps({"service_pid": 4242, "started_at": 1.0}), encoding="utf-8",
+    )
+    policy = cli._resolve_finish_policy_at_worker_start(
+        _PolicyArgs(runs_root=str(tmp_path / "runs"), queue_id=entry.queue_id),
+        workspace,
+        run_dir=run_dir,
+    )
+    assert policy.is_unreadable, policy
+    assert policy.read_error.startswith(f"{POLICY_UNREADABLE}: "), policy.read_error
+    assert _classify_failure_cause(policy.read_error) is None, policy.read_error
+
+
+def test_part_b_control_a_damaged_owner_record_still_stops_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CONTROL: a DAMAGED owner record is not an answer either.
+
+    It cannot be read, so there is nothing to act on: the run stops
+    ``policy_unreadable`` before round one, exactly as before.
+    """
+
+    from lh_harness import cli
+
+    monkeypatch.setattr(cli, "FINISH_POLICY_RETRY_PAUSE_SECONDS", 0.0)
+    _store, entry, run_dir, workspace = _policy_case(tmp_path)
+    (run_dir / "control" / "owner.json").write_text("{broken", encoding="utf-8")
+    policy = cli._resolve_finish_policy_at_worker_start(
+        _PolicyArgs(runs_root=str(tmp_path / "runs"), queue_id=entry.queue_id),
+        workspace,
+        run_dir=run_dir,
+    )
+    assert policy.is_unreadable, policy
+    assert policy.read_error.startswith(f"{POLICY_UNREADABLE}: "), policy.read_error
