@@ -778,3 +778,83 @@ def test_part_c_control_an_uppercase_json_suffix_that_parses_is_ok(tmp_path: Pat
     (workspace / "report.JSON").write_text("[1, 2]", encoding="utf-8")
     check = check_result_files(workspace, ["report.JSON"])
     assert check.ok, check
+
+
+# ===========================================================================
+# PART D: a result_files entry that names a FOLDER is accepted at enqueue
+# ===========================================================================
+
+
+@pytest.mark.parametrize("name", ["out/", "a/b/", "./"])
+def test_part_d_finding_a_folder_shaped_path_is_refused_at_enqueue(name: str) -> None:
+    """FINDING (RED before the change): ``result_files`` are FILE paths, but
+    the enqueue check let a path that can only name a FOLDER through.
+
+    A trailing separator (``out/``), a path that IS a folder reference
+    (``./``) or a path whose last segment is empty reaches the worker as a
+    result file.  The only thing that can happen with it is the run-time
+    check, AFTER the paid rounds: the file is not a file, so the run ends
+    ``result_invalid`` -- the rounds were paid for and the answer was lost.
+
+    The review (comment 8045791959, finding 10) says exactly that: a
+    trailing separator "is accepted at enqueue and only fails at run time,
+    after the rounds were paid for".  A shape error is refused at enqueue
+    like every other shape error.
+
+    CONTRACT: the enqueue check refuses a path that ends in a path
+    separator, a path that is ``.`` or ``./``, and a path with an empty or
+    ``.`` segment -- with a message that names the problem.
+    """
+
+    from lh_harness.queue import validate_result_files
+
+    with pytest.raises(ValueError) as excinfo:
+        validate_result_files([name])
+    message = str(excinfo.value)
+    assert name in message, (
+        "the refusal must name the offending path: " + message
+    )
+    assert "result_files" in message, message
+
+
+def test_part_d_control_a_real_file_path_is_still_accepted() -> None:
+    """CONTROL: an ordinary file path is unchanged -- the fix refuses only
+    the shapes that can name a folder."""
+
+    from lh_harness.queue import validate_result_files
+
+    assert validate_result_files(["out/result.json"]) == ["out/result.json"]
+    assert validate_result_files(["report.md", "out/data.json"]) == [
+        "report.md",
+        "out/data.json",
+    ]
+
+
+@pytest.mark.parametrize("name", [".", "a/./b", "out/."])
+def test_part_d_finding_a_dot_segment_is_refused_at_enqueue(name: str) -> None:
+    """FINDING (RED before the change): a ``.`` segment is the same mistake
+    in another spelling -- the path names no file at all.
+
+    ``.`` alone is the current folder, not a file; ``a/./b`` and ``out/.``
+    name a folder (or nothing) too.  All of them must be refused at
+    enqueue, with a message that names the problem.
+    """
+
+    from lh_harness.queue import validate_result_files
+
+    with pytest.raises(ValueError) as excinfo:
+        validate_result_files([name])
+    message = str(excinfo.value)
+    assert name in message, (
+        "the refusal must name the offending path: " + message
+    )
+
+
+def test_part_d_control_an_empty_segment_is_still_refused() -> None:
+    """CONTROL: the doubled-separator refusal (an empty segment) is
+    unchanged -- it was already refused, and stays refused."""
+
+    from lh_harness.queue import validate_result_files
+
+    with pytest.raises(ValueError):
+        validate_result_files(["a//b"])

@@ -390,9 +390,10 @@ def validate_result_files(value: Any) -> list[str]:
     ``None`` means the field was not supplied.  A supplied list holds 1..10
     workspace-RELATIVE paths, each at most 200 characters.  An absolute
     path, a path containing ``..``, an empty path, a doubled separator (of
-    either kind: ``a//b`` and ``a\\b``), a too-long path, a too-long list or
-    a non-string entry is refused with a message that names the problem --
-    never silently dropped.
+    either kind: ``a//b`` and ``a\\b``), a path that names a FOLDER rather
+    than a file (a trailing separator, ``.``, ``./`` or a ``.`` segment),
+    a too-long path, a too-long list or a non-string entry is refused with
+    a message that names the problem -- never silently dropped.
 
     The list is REQUIRED when ``on_finish`` is ``"end"``; that check lives in
     :func:`_normalize_request`, where both fields are visible together.
@@ -446,6 +447,28 @@ def validate_result_files(value: Any) -> list[str]:
             raise ValueError(
                 f"result_files entry {text!r} must not contain an empty path segment "
                 "(a doubled path separator)"
+            )
+        # A result_files entry names a FILE.  A path that ends in a path
+        # separator ("out/", "a/b/") can only name a FOLDER, and a path that
+        # is "." or "./" -- or that holds a "." segment ("a/./b", "out/.") --
+        # names no file at all.  Such a path used to be accepted here and to
+        # fail only at RUN time, after the paid rounds: the run-time check
+        # finds no file and ends the run "result_invalid", so the rounds were
+        # paid for and the answer was lost.  A shape error is refused at
+        # enqueue, like every other shape error.
+        #
+        # "parts" was built above from the text with BOTH separators folded
+        # to "/", so a trailing separator of either kind leaves an empty
+        # LAST segment, and a "." segment is visible as it is.
+        if parts[-1] == "":
+            raise ValueError(
+                f"result_files entry {text!r} must name a file, not a folder "
+                "(a trailing path separator)"
+            )
+        if any(part == "." for part in parts):
+            raise ValueError(
+                f"result_files entry {text!r} must name a file, not a folder "
+                "(a '.' path segment)"
             )
         result.append(text)
     return result
