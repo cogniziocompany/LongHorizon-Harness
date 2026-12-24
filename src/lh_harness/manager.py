@@ -1533,6 +1533,17 @@ async def _human_gate(ctx: _GateContext, outcome: str, round_index: int, task_st
             # successor entry is created (never, for these reasons).
             ctx.abort_reason = end_reason or "needs_human"
             ctx.failure_reason = end_reason or ctx.failure_reason
+            # The completion authority already ruled "completed" for this
+            # round (it is what produced the "completed" outcome the gate
+            # decided on), so `completion_satisfied` is True by the time the
+            # gate sees it.  A FAILED end must clear it: a run whose result
+            # file is missing or invalid did NOT satisfy its task, and the
+            # report has to say so.  Without this reset the flag outranks
+            # the end reason in `_final_report` (status "complete"), and the
+            # launcher reads `completion_satisfied` and marks the entry
+            # DONE -- which is exactly the defect docs/queue.md promises
+            # against ("otherwise it ends failed").
+            ctx.completion_satisfied = False
         else:
             # The run finished and its result files check out: it is DONE.
             # The completion authority already ruled that the task is
@@ -2088,14 +2099,20 @@ def _final_report(
     # reason word, not on the whole string.
     end_reason = _end_reason_word(abort_reason)
     status = (
-        "complete"
+        # The end reason is consulted BEFORE `completion_satisfied`: an
+        # `on_finish="end"` run that failed (missing or invalid result
+        # file) is FAILED even though the completion authority had ruled
+        # the round "completed".  The completion flag says the task looked
+        # finished; the end reason says the run did not finish, and the
+        # end reason is the more specific of the two.
+        "failed"
+        if end_reason is not None
+        else "complete"
         if completion_satisfied
         else "cancelled"
         if abort_reason == "user_cancelled"
         else "failed"
         if abort_reason.startswith("provider_")
-        else "failed"
-        if end_reason is not None
         else "blocked"
         if abort_reason == "manager_blocked"
         else "incomplete"
