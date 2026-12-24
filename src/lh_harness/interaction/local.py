@@ -5,7 +5,10 @@ import json
 import os
 import re
 import shlex
+import shutil
+import stat
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -97,6 +100,108 @@ def _safe_id(value: str, field: str) -> str:
     return value
 
 
+def _rubric_digest(criteria: list[str], checks: list[dict[str, Any]]) -> str:
+    return _digest({"criteria": criteria, "checks": checks} if checks else criteria)
+
+
+def _validated_checks(value: Any) -> list[dict[str, Any]]:
+    """Declared commands the Harness runs itself, non-critical ones first."""
+    if not isinstance(value, list) or not value or len(value) > 20:
+        raise InteractionError("checks must be a non-empty list of at most 20 checks", 422)
+    checks: list[dict[str, Any]] = []
+    for item in value:
+        if not isinstance(item, dict) or not {"id", "command", "critical"} <= set(item) <= {"id", "command", "critical", "timeout"}:
+            raise InteractionError("each check needs id, command and critical, and may set timeout", 422)
+        check_id = _safe_id(item["id"], "check id")
+        command, critical, timeout = item["command"], item["critical"], item.get("timeout", 120)
+        if not isinstance(command, str) or not command.strip() or len(command) > 4_000 or "\x00" in command:
+            raise InteractionError(f"check {check_id}: command is required and must be bounded", 422)
+        if not isinstance(critical, bool):
+            raise InteractionError(f"check {check_id}: critical must be true or false", 422)
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 600:
+            raise InteractionError(f"check {check_id}: timeout must be 1 to 600 seconds", 422)
+        if any(check_id == other["id"] for other in checks):
+            raise InteractionError(f"check {check_id} is declared twice", 422)
+        checks.append({"id": check_id, "command": command.strip(), "critical": critical, "timeout": timeout})
+    if not any(item["critical"] for item in checks):
+        raise InteractionError("checks must include at least one critical check", 422)
+    return sorted(checks, key=lambda item: item["critical"])
+
+
+_TEST_CONFIG = {".gitattributes", "conftest.py", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml"}
+
+
+def _can_change_checks(path: str) -> bool:
+    """A test, test configuration, or a top-level module hiding a real one (``unittest.py``)."""
+    parts = path.lower().split("/")
+    stem = parts[-1].rsplit(".", 1)[0]
+    return (
+        bool({"test", "tests"} & set(parts[:-1]))
+        or stem.startswith("test_")
+        or stem.endswith("_test")
+        or parts[-1] in _TEST_CONFIG
+        or parts[0].split(".", 1)[0] in {*sys.stdlib_module_names, "pytest", "_pytest"}
+    )
+
+
+def _check_files(root: Path) -> dict[str, str]:
+    """Content of every file below ``root`` that can change what a check does."""
+    found = {}
+    for folder, folders, files in os.walk(root):
+        if Path(folder) == root and ".git" in folders:
+            folders.remove(".git")
+        for name in [*files, *(item for item in folders if os.path.islink(os.path.join(folder, item)))]:
+            path = Path(folder) / name
+            relative = path.relative_to(root).as_posix()
+            if _can_change_checks(relative):
+                raw = b"link:" + os.fsencode(os.readlink(path)) if path.is_symlink() else b"file:" + path.read_bytes()
+                found[os.fsencode(relative).decode("utf-8", "backslashreplace")] = hashlib.sha256(raw).hexdigest()
+    return found
+
+
+def _clean_git(repo: Path, target: Path, *commands: list[str], work_tree: Path | None = None) -> str:
+    """Run Git in a new repository at ``target`` that reads the objects of ``repo``.
+
+    The Executor can write the hooks, filters, settings and index of ``repo``;
+    none of them apply here. Returns the output of the last command.
+    """
+    objects = Path(_git(repo, "rev-parse", "--git-path", "objects"))
+    object_format = _git(repo, "rev-parse", "--show-object-format")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1", GIT_NO_REPLACE_OBJECTS="1")
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", *args], check=True, capture_output=True, text=True, timeout=60, env=env).stdout.strip()
+
+    try:
+        git("init", "-q", "--template=", f"--object-format={object_format}", str(target))
+        info = target / ".git" / "objects" / "info"
+        info.mkdir(parents=True, exist_ok=True)
+        (info / "alternates").write_text(f"{(repo / objects).resolve()}\n", encoding="utf-8")
+        place = [f"--git-dir={target / '.git'}", f"--work-tree={work_tree or target}", "-c", f"core.attributesFile={os.devnull}"]
+        output = ""
+        for command in commands:
+            output = git("-C", str(work_tree or target), *place, *command)
+        return output
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise InteractionError(f"clean Git operation failed: {exc}", 422) from exc
+
+
+def _clean_checkout(repo: Path, commit: str, target: Path) -> None:
+    _clean_git(repo, target, ["checkout", "-q", "--detach", commit])
+
+
+def _is_plain_file(path: Path) -> bool:
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return False
+
+
+# Passed per command: runs on one source repository share its config file.
+_AUTHOR = ("-c", "user.name=LH-Harness Executor checkpoint", "-c", "user.email=interactive-office@example.invalid")
+
+
 class _WorkspaceEnvironment(LocalEnvironment):
     def __init__(self, workspace: Path, tmp_dir: Path) -> None:
         super().__init__(str(tmp_dir))
@@ -126,7 +231,13 @@ class LocalInteractiveService:
         self.adapter_factory = adapter_factory
         self.poll_interval = max(0.01, poll_interval)
         self._lock = threading.RLock()
-        self._threads: dict[str, threading.Thread] = {}
+        self._threads: dict[tuple[str, str], threading.Thread] = {}
+        # The Executor runs as the same user and can write every file below
+        # ``root``. What decides a verdict is therefore also kept here, in
+        # memory; a run this process did not create can never be VERIFIED.
+        self._log_lock = threading.RLock()
+        self._declared: dict[str, tuple[dict[str, str], list[dict[str, Any]]]] = {}
+        self._written: dict[Path, list[str]] = {}
 
     @staticmethod
     def manifest() -> dict[str, Any]:
@@ -202,8 +313,33 @@ class LocalInteractiveService:
             "ts": time.time(),
             **payload,
         }
-        _append_jsonl(self._attempt_dir(run_id, attempt_id) / "control" / "events.jsonl", record)
+        path = self._attempt_dir(run_id, attempt_id) / "control" / "events.jsonl"
+        with self._log_lock:
+            if os.path.lexists(path) and not _is_plain_file(path):
+                raise InteractionError("the event log is not a plain file")  # opening a FIFO would block
+            _append_jsonl(path, record)
+            if path in self._written:
+                self._written[path].append(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
         return record
+
+    def _events(self, run_id: str, attempt_id: str) -> list[dict[str, Any]]:
+        """The events this process wrote, or the file for a run it did not write."""
+        path = self._attempt_dir(run_id, attempt_id) / "control" / "events.jsonl"
+        with self._log_lock:
+            lines = list(self._written[path]) if path in self._written else None
+        return _records(path) if lines is None else [json.loads(line) for line in lines]
+
+    def _log_refusal(self, run_id: str, attempt_id: str) -> str | None:
+        path = self._attempt_dir(run_id, attempt_id) / "control" / "events.jsonl"
+        with self._log_lock:
+            if path not in self._written:
+                return "the harness restarted, so the event log cannot be vouched for"
+            try:
+                expected = "".join(self._written[path]).encode("utf-8")
+                intact = _is_plain_file(path) and path.stat().st_size == len(expected) and path.read_bytes() == expected
+            except OSError:
+                intact = False
+        return None if intact else "the event log on disk is not what the harness wrote"
 
     def _source_repo(self, source_repo: str | Path) -> Path:
         candidate = Path(source_repo).expanduser().resolve()
@@ -238,9 +374,7 @@ class LocalInteractiveService:
             raise InteractionError("checkpoint diff contains potential secret material; no commit was created", 422)
         if not _git(workspace, "diff", "--cached", "--name-only"):
             return _git(workspace, "rev-parse", "HEAD")
-        _git(workspace, "config", "user.email", "interactive-office@example.invalid")
-        _git(workspace, "config", "user.name", "LH-Harness Executor checkpoint")
-        _git(workspace, "commit", "-m", f"Checkpoint {attempt_id} Executor build")
+        _git(workspace, *_AUTHOR, "commit", "-m", f"Checkpoint {attempt_id} Executor build")
         return _git(workspace, "rev-parse", "HEAD")
 
     def _next_attempt_id(self, run_id: str) -> str:
@@ -276,6 +410,7 @@ class LocalInteractiveService:
             if not isinstance(criteria, list) or not criteria or any(not isinstance(item, str) or not item.strip() for item in criteria):
                 raise InteractionError("approved_criteria must be a non-empty string list", 422)
             criteria = [item.strip() for item in criteria]
+            checks = _validated_checks(body["checks"]) if "checks" in body else []
             source_repo = self._source_repo(str(body.get("source_repo") or ""))
             if _git(source_repo, "status", "--porcelain"):
                 raise InteractionError("source repository has ambiguous uncommitted state", 422)
@@ -284,9 +419,10 @@ class LocalInteractiveService:
             attempt_id = "attempt-001"
             attempt_dir = run_dir / "attempts" / attempt_id
             attempt_dir.mkdir(parents=True)
+            self._written[attempt_dir / "control" / "events.jsonl"] = []
             now = time.time()
             spec_revision = _digest({"task": task, "criteria": criteria})
-            rubric_revision = _digest(criteria)
+            rubric_revision = _rubric_digest(criteria, checks)
             binding = self._binding(
                 body=body,
                 principal=principal,
@@ -335,6 +471,7 @@ class LocalInteractiveService:
                 "workspace": str(workspace),
                 "task": task,
                 "approved_criteria": criteria,
+                "checks": checks,
                 "spec_revision": spec_revision,
                 "rubric_revision": rubric_revision,
                 "current_estimate_id": estimate["estimate_id"],
@@ -355,6 +492,14 @@ class LocalInteractiveService:
                 "idempotency_key": idempotency_key,
                 "request_digest": fingerprint,
             })
+            if checks:
+                original = attempt_dir / "tmp" / "check-original"
+                original.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    _clean_checkout(source_repo, source_commit, original)
+                    self._declared[run_id] = (_check_files(original), checks)
+                finally:
+                    shutil.rmtree(original, ignore_errors=True)
             self._event(run_id, attempt_id, "attempt_created", selected_stage="manager.plan", source_commit=source_commit)
             return self.projection(run_id)
 
@@ -514,7 +659,7 @@ class LocalInteractiveService:
                 "impact_analysis": str(body.get("impact_analysis") or f"Request adds criteria outside the approved boundary: {missing}"),
                 "effort": body.get("estimate") or {"unknown": True},
                 "spec_revision": _digest({"parent": status["spec_revision"], "request": request}),
-                "rubric_revision": _digest([*approved, *missing]),
+                "rubric_revision": _rubric_digest([*approved, *missing], status.get("checks") or []),
                 "created_at": time.time(),
                 "binding": self._binding(
                     body=body,
@@ -524,7 +669,7 @@ class LocalInteractiveService:
                     stage=selected,
                     source_commit=str(status["source_commit"]),
                     spec_revision=_digest({"parent": status["spec_revision"], "request": request}),
-                    rubric_revision=_digest([*approved, *missing]),
+                    rubric_revision=_rubric_digest([*approved, *missing], status.get("checks") or []),
                 ),
             }
             _append_jsonl(self._attempt_dir(run_id, attempt_id) / "control" / "estimates.jsonl", record)
@@ -627,7 +772,7 @@ class LocalInteractiveService:
 
     def _restart(self, run_id: str, attempt_id: str, estimate: dict[str, Any], decision: dict[str, Any], command: dict[str, Any] | None = None) -> dict[str, Any]:
         parent = self._attempt_status(run_id, attempt_id)
-        if parent.get("status") not in _TERMINAL | {"paused", "awaiting_decision"} or self._writer_alive(attempt_id) and parent.get("status") != "paused":
+        if parent.get("status") not in _TERMINAL | {"paused", "awaiting_decision"} or self._writer_alive(run_id, attempt_id) and parent.get("status") != "paused":
             raise InteractionError("cannot restart while an attempt writer is active")
         for record in _records(self._attempt_dir(run_id, attempt_id) / "control" / "restarts.jsonl"):
             if record.get("decision_id") == decision["decision_id"]:
@@ -661,6 +806,7 @@ class LocalInteractiveService:
             ControlBus(self._attempt_dir(run_id, attempt_id)).receipt(command, "accepted", result={"restart_id": restart_id, "attempt_id": new_attempt_id})
         new_dir = self._run_dir(run_id) / "attempts" / new_attempt_id
         new_dir.mkdir(parents=True)
+        self._written[new_dir / "control" / "events.jsonl"] = []
         source_repo = Path(str(parent["source_repo"]))
         new_workspace = self._prepare_worktree(source_repo, run_id, new_attempt_id, str(parent["source_commit"]))
         inherited = {
@@ -716,43 +862,47 @@ class LocalInteractiveService:
         conversation_id = str(body.get("conversation_id") or f"conversation:{run_id}:{attempt_id}:{role}")
         if len(conversation_id) > 256 or "\x00" in conversation_id:
             raise InteractionError("conversation_id is invalid", 422)
-        turn_id = f"turn-{uuid.uuid4().hex}"
-        context = body.get("context") if isinstance(body.get("context"), dict) else {}
-        payload = {
-            "turn_id": turn_id,
-            "conversation_id": conversation_id,
-            "role": role,
-            "channel": channel,
-            "text": text,
-            "context": context,
-        }
-        command = self._append_command(run_id, attempt_id, "role_turn", payload, command_id=command_id, principal=principal)
-        persisted = command.get("payload") or payload
-        turn_id = str(persisted.get("turn_id"))
-        existing = self._turn(run_id, attempt_id, turn_id)
-        if existing is None:
-            turn = {
-                "schema_version": 1,
-                **persisted,
-                "message_id": f"message-{uuid.uuid4().hex}",
-                "run_id": run_id,
-                "attempt_id": attempt_id,
-                "speaker": "customer",
-                "principal": principal,
-                "created_at": time.time(),
-                "command_id": command["command_id"],
+        with self._lock:
+            # A resend of the same command must carry the turn id it was stored with.
+            stored = next((item for item in ControlBus(self._attempt_dir(run_id, attempt_id)).commands() if command_id and item.get("command_id") == command_id.strip() and item.get("kind") == "role_turn"), {})
+            turn_id = str((stored.get("payload") or {}).get("turn_id") or f"turn-{uuid.uuid4().hex}")
+            context = body.get("context") if isinstance(body.get("context"), dict) else {}
+            payload = {
+                "turn_id": turn_id,
+                "conversation_id": conversation_id,
+                "role": role,
+                "channel": channel,
+                "text": text,
+                "context": context,
             }
-            _append_jsonl(self._attempt_dir(run_id, attempt_id) / "control" / "turns.jsonl", turn)
-            ControlBus(self._attempt_dir(run_id, attempt_id)).receipt(command, "accepted", result={"turn_id": turn_id})
-        busy = self._writer_alive(attempt_id) and self._attempt_status(run_id, attempt_id).get("status") == "running"
-        self._wake(run_id, attempt_id)
-        return {
-            "turn_id": turn_id,
-            "conversation_id": persisted["conversation_id"],
-            "status": "deferred" if busy else "accepted",
-            "busy": busy,
-            "idempotent": bool(command.get("_idempotent_replay")),
-        }
+            command = self._append_command(run_id, attempt_id, "role_turn", payload, command_id=command_id, principal=principal)
+            persisted = command.get("payload") or payload
+            turn_id = str(persisted.get("turn_id"))
+            existing = self._turn(run_id, attempt_id, turn_id)
+            if existing is None:
+                turn = {
+                    "schema_version": 1,
+                    **persisted,
+                    "message_id": f"message-{uuid.uuid4().hex}",
+                    "run_id": run_id,
+                    "attempt_id": attempt_id,
+                    "speaker": "customer",
+                    "principal": principal,
+                    "created_at": time.time(),
+                    "command_id": command["command_id"],
+                }
+                _append_jsonl(self._attempt_dir(run_id, attempt_id) / "control" / "turns.jsonl", turn)
+                self._event(run_id, attempt_id, "role_turn_received", role=role, turn_id=turn_id)
+                ControlBus(self._attempt_dir(run_id, attempt_id)).receipt(command, "accepted", result={"turn_id": turn_id})
+            busy = self._writer_alive(run_id, attempt_id) and self._attempt_status(run_id, attempt_id).get("status") == "running"
+            self._wake(run_id, attempt_id)
+            return {
+                "turn_id": turn_id,
+                "conversation_id": persisted["conversation_id"],
+                "status": "deferred" if busy else "accepted",
+                "busy": busy,
+                "idempotent": bool(command.get("_idempotent_replay")),
+            }
 
     def _turn(self, run_id: str, attempt_id: str, turn_id: str) -> dict[str, Any] | None:
         return next((item for item in _records(self._attempt_dir(run_id, attempt_id) / "control" / "turns.jsonl") if item.get("turn_id") == turn_id), None)
@@ -821,7 +971,7 @@ class LocalInteractiveService:
         for attempt in lineage:
             attempt_id = str(attempt["attempt_id"])
             control = self._attempt_dir(run_id, attempt_id) / "control"
-            events.extend(_records(control / "events.jsonl"))
+            events.extend(self._events(run_id, attempt_id))
             estimates.extend(_records(control / "estimates.jsonl"))
             decisions.extend(_records(control / "decisions.jsonl"))
             directives.extend(_records(control / "directives.jsonl"))
@@ -955,29 +1105,29 @@ class LocalInteractiveService:
             raise InteractionError("workspace file is too large", 413)
         return {"path": name, "revision": _git(workspace, "rev-parse", "HEAD"), "content": raw.decode("utf-8", errors="replace")}
 
-    def _writer_alive(self, attempt_id: str) -> bool:
-        thread = self._threads.get(attempt_id)
+    def _writer_alive(self, run_id: str, attempt_id: str) -> bool:
+        thread = self._threads.get((run_id, attempt_id))
         return bool(thread and thread.is_alive())
 
     def _start(self, run_id: str, attempt_id: str, stage: str) -> None:
         self._validate_stage(stage)
         with self._lock:
-            for other_id, thread in self._threads.items():
-                if other_id == attempt_id or not thread.is_alive():
+            for (other_run, other_id), thread in self._threads.items():
+                if other_run != run_id or other_id == attempt_id or not thread.is_alive():
                     continue
                 other_status = self._attempt_status(run_id, other_id)
                 if other_status.get("status") != "superseded":
                     raise InteractionError("another attempt writer is active")
-            if self._writer_alive(attempt_id):
+            if self._writer_alive(run_id, attempt_id):
                 return
             self._update_attempt(run_id, attempt_id, lambda current: {**current, "writer_active": True, "selected_stage": stage})
-            thread = threading.Thread(target=self._thread_main, args=(run_id, attempt_id, stage), name=f"interactive-{attempt_id}", daemon=True)
-            self._threads[attempt_id] = thread
+            thread = threading.Thread(target=self._thread_main, args=(run_id, attempt_id, stage), name=f"interactive-{run_id}-{attempt_id}", daemon=True)
+            self._threads[(run_id, attempt_id)] = thread
             thread.start()
 
     def _wake(self, run_id: str, attempt_id: str) -> None:
         status = self._attempt_status(run_id, attempt_id)
-        if status.get("status") == "running" and not self._writer_alive(attempt_id):
+        if status.get("status") == "running" and not self._writer_alive(run_id, attempt_id):
             self._start(run_id, attempt_id, str(status.get("current_stage") or status.get("selected_stage") or "manager.plan"))
 
     def wait_for_idle(self, run_id: str, timeout: float = 20.0) -> dict[str, Any]:
@@ -985,10 +1135,10 @@ class LocalInteractiveService:
         while time.monotonic() < deadline:
             run = self._run_status(run_id)
             attempt_id = str(run.get("current_attempt_id") or "")
-            thread = self._threads.get(attempt_id)
+            thread = self._threads.get((run_id, attempt_id))
             if thread is not None:
                 thread.join(timeout=min(0.05, max(0.0, deadline - time.monotonic())))
-            if not self._writer_alive(attempt_id):
+            if not self._writer_alive(run_id, attempt_id):
                 return self.projection(run_id)
         raise TimeoutError("interactive attempt did not become idle")
 
@@ -1027,14 +1177,112 @@ class LocalInteractiveService:
             except Exception:
                 pass
 
+    async def _run_checks(self, run_id: str, attempt_id: str, phase: str) -> dict[str, Any]:
+        """Run every declared check on its own throwaway checkout of the committed work.
+
+        A separate checkout keeps files written by a check out of the attempt
+        workspace and away from the next check, and ties the results to one
+        exact commit.
+        """
+        status = self._attempt_status(run_id, attempt_id)
+        checks = self._declared[run_id][1] if run_id in self._declared else status.get("checks") or []
+        if not checks:
+            return {"commit": None, "events": []}
+        workspace = Path(str(status["workspace"]))
+        commit = _git(workspace, "rev-parse", "HEAD")
+        tmp_dir = self._attempt_dir(run_id, attempt_id) / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        for leftover in tmp_dir.glob("check-*"):  # from a process that died mid-check
+            shutil.rmtree(leftover, ignore_errors=True)
+        original = self._declared[run_id][0] if run_id in self._declared else None
+        events: list[dict[str, Any]] = []
+        changed: set[str] = set()
+        for check in checks:
+            checkout = tmp_dir / f"check-{uuid.uuid4().hex}"
+            try:
+                _clean_checkout(workspace, commit, checkout)
+                if original is not None:
+                    present = _check_files(checkout)
+                    changed.update(name for name in original.keys() | present.keys() if original.get(name) != present.get(name))
+                env = _WorkspaceEnvironment(checkout, tmp_dir)
+                started_at = time.time()
+                exit_code: int | None = None
+                try:
+                    result = await env.exec(f"bash -c {shlex.quote(check['command'])}", timeout=check["timeout"])
+                except Exception:
+                    outcome = "error"
+                else:
+                    if result.termination_reason == "timeout":
+                        outcome = "timeout"
+                    else:
+                        exit_code = result.exit_code
+                        outcome = "passed" if exit_code == 0 else "failed"
+                events.append(self._event(
+                    run_id,
+                    attempt_id,
+                    "check_result",
+                    check_id=check["id"],
+                    commit=commit,
+                    command=check["command"],
+                    exit_code=exit_code,
+                    outcome=outcome,
+                    critical=check["critical"],
+                    phase=phase,
+                    round=status.get("round") or 1,
+                    started_at=started_at,
+                    ended_at=time.time(),
+                ))
+            finally:
+                shutil.rmtree(checkout, ignore_errors=True)  # never turns a finished check into a failed attempt
+        return {"commit": commit, "events": events, "changed": sorted(changed)}
+
+    def _refusals(self, run_id: str, attempt_id: str, workspace: Path, checked: dict[str, Any], audit_complete: bool) -> list[str]:
+        """Every reason not to verify; VERIFIED needs an empty list."""
+        reasons = []
+        if not audit_complete:
+            reasons.append("the audit is not complete, clean and aligned")
+        critical = [item for item in checked["events"] if item["critical"]]
+        if not critical:
+            reasons.append("no critical check ran")
+        failed = [item["check_id"] for item in critical if item["outcome"] != "passed"]
+        if failed:
+            reasons.append("critical checks did not pass: " + ", ".join(failed))
+        changed = checked.get("changed") or []
+        if changed:
+            more = f" and {len(changed) - 20} more" if len(changed) > 20 else ""
+            reasons.append("the acceptance tests or their configuration changed: " + ", ".join(changed[:20]) + more)
+        if critical and run_id not in self._declared:
+            reasons.append("the harness restarted, so the original tests and checks are not known")
+        # The verdict covers the commit that was checked, nothing written after it.
+        if checked["commit"] and self._work_differs(run_id, attempt_id, workspace, checked["commit"]):
+            reasons.append("the work is not the commit that was checked")
+        return reasons
+
+    def _work_differs(self, run_id: str, attempt_id: str, workspace: Path, commit: str) -> bool:
+        """Compare through a new index: flags in the workspace's own index can hide a change."""
+        if _git(workspace, "rev-parse", "HEAD") != commit:
+            return True
+        scratch = self._attempt_dir(run_id, attempt_id) / "tmp" / f"check-{uuid.uuid4().hex}"
+        try:
+            return bool(_clean_git(workspace, scratch, ["update-ref", "--no-deref", "HEAD", commit], ["read-tree", commit], ["status", "--porcelain", "--no-renames"], work_tree=workspace))
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
     async def _execute(self, run_id: str, attempt_id: str, selected_stage: str) -> None:
+        checked: dict[str, Any] | None = None
         index = INTERACTIVE_STAGES.index(selected_stage)
         while index < len(INTERACTIVE_STAGES):
             stage = INTERACTIVE_STAGES[index]
             await self._boundary(run_id, attempt_id, stage, "before_entry")
             if stage == "executor.build":
                 self._apply_directives(run_id, attempt_id)
+                await self._run_checks(run_id, attempt_id, "before_build")
+            elif stage != "manager.plan" and checked is None:
+                # Entered after the build (restart or recovery): check it afresh.
+                checked = await self._run_checks(run_id, attempt_id, "after_build")
             await self._run_stage(run_id, attempt_id, stage)
+            if stage == "executor.build":
+                checked = await self._run_checks(run_id, attempt_id, "after_build")
             await self._boundary(run_id, attempt_id, stage, "after_exit")
             if stage != "manager.plan" and self._pending_directives(run_id, attempt_id):
                 index = INTERACTIVE_STAGES.index("executor.build")
@@ -1045,8 +1293,25 @@ class LocalInteractiveService:
         audit_text = self._artifact_text(run_id, audit_ref) if audit_ref else ""
         audit = parse_audit_report(audit_text, 1, language="en")
         complete = audit.status == "complete" and audit.integrity_status == "clean" and audit.contract_audit_status == "aligned"
+        assert checked is not None  # every path to here passes a stage after the build
         final_status = "completed" if complete else "incomplete"
         self._update_attempt(run_id, attempt_id, lambda current: {**current, "status": final_status, "current_stage": None, "effective_stage": None, "completion_satisfied": complete})
+        refusals = self._refusals(run_id, attempt_id, Path(str(status["workspace"])), checked, complete)
+        with self._log_lock:  # nothing this process writes comes between the comparison and the stamp
+            damaged = self._log_refusal(run_id, attempt_id)
+            if damaged:
+                refusals.append(damaged)
+            self._event(
+                run_id,
+                attempt_id,
+                "verification",
+                verification_state="NOT_VERIFIED" if refusals else "VERIFIED",
+                authority="harness",
+                commit=checked["commit"],
+                refused_because=refusals,
+                basis=[item["event_id"] for item in checked["events"]],
+                round=status.get("round") or 1,
+            )
         self._event(run_id, attempt_id, "attempt_done", status=final_status, completion_satisfied=complete)
         self._event(run_id, attempt_id, "customer_review_requested", status="unconfirmed", choices=["DONE", "change_requested", "on_hold"])
 

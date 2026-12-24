@@ -265,16 +265,139 @@ def test_typed_and_stt_turns_share_canonical_idempotent_role_replies(tmp_path: P
     service.decide("run-1", "estimate-001", {"decision": "allowed"}, principal=_PRINCIPAL)
     assert blocking.entered.wait(5)
     typed = service.post_turn("run-1", "executor", {"text": "typed question", "channel": "typed"}, principal=_PRINCIPAL, command_id="typed-turn")
-    replay = service.post_turn("run-1", "executor", {"text": "different", "channel": "typed"}, principal=_PRINCIPAL, command_id="typed-turn") if False else typed
+    replay = service.post_turn("run-1", "executor", {"text": "typed question", "channel": "typed"}, principal=_PRINCIPAL, command_id="typed-turn")
     stt = service.post_turn("run-1", "executor", {"text": "speech question", "channel": "stt_finalized", "context": {"artifact_revision": "abc"}}, principal=_PRINCIPAL, command_id="stt-turn")
     assert typed["busy"] is True and typed["status"] == "deferred"
     assert replay["turn_id"] == typed["turn_id"]
+    assert replay["idempotent"] is True
+    assert typed["idempotent"] is False
     blocking.release.set()
     completed = service.wait_for_idle("run-1")
     turns = [item for item in completed["turns"] if item.get("conversation_id") == typed["conversation_id"]]
     assert {item.get("reply_to_turn_id") for item in turns} >= {typed["turn_id"], stt["turn_id"]}
     assert all(item["message_id"] and item["turn_id"] for item in turns)
     assert any(item.get("channel") == "stt_finalized" for item in turns)
+
+
+def _running_turn_service(tmp_path: Path, repo: Path, agents: dict[str, RoleAgent]) -> tuple[LocalInteractiveService, BlockingExecutor]:
+    blocking = BlockingExecutor()
+    agents["executor"] = blocking
+    service = _service(tmp_path, repo, agents)
+    service.create_run(_body(repo), principal=_PRINCIPAL)
+    service.decide("run-1", "estimate-001", {"decision": "allowed"}, principal=_PRINCIPAL)
+    assert blocking.entered.wait(5)
+    return service, blocking
+
+
+@pytest.mark.parametrize(
+    "role,body",
+    [
+        ("executor", {"text": "different", "channel": "typed"}),
+        ("manager", {"text": "typed question", "channel": "typed"}),
+        ("executor", {"text": "typed question", "channel": "stt_finalized"}),
+        ("executor", {"text": "typed question", "channel": "typed", "context": {"artifact_revision": "abc"}}),
+        ("executor", {"text": "typed question", "channel": "typed", "conversation_id": "conversation:other"}),
+    ],
+)
+def test_same_turn_command_id_with_different_fields_is_refused(
+    tmp_path: Path,
+    repo: Path,
+    agents: dict[str, RoleAgent],
+    role: str,
+    body: dict,
+) -> None:
+    service, blocking = _running_turn_service(tmp_path, repo, agents)
+    first = service.post_turn("run-1", "executor", {"text": "typed question", "channel": "typed"}, principal=_PRINCIPAL, command_id="typed-turn")
+    with pytest.raises(InteractionError, match="already used for a different command"):
+        service.post_turn("run-1", role, body, principal=_PRINCIPAL, command_id="typed-turn")
+    blocking.release.set()
+    completed = service.wait_for_idle("run-1")
+    customer = [item for item in completed["turns"] if item.get("speaker") == "customer"]
+    assert [item["turn_id"] for item in customer] == [first["turn_id"]]
+    assert [item["event"] for item in completed["events"] if item.get("event") == "role_turn_received"] == ["role_turn_received"]
+
+
+def test_concurrent_identical_turn_posts_create_one_turn(tmp_path: Path, repo: Path, agents: dict[str, RoleAgent]) -> None:
+    service, blocking = _running_turn_service(tmp_path, repo, agents)
+    barrier = threading.Barrier(2)
+    results: list[dict] = []
+    errors: list[BaseException] = []
+
+    def post() -> None:
+        try:
+            barrier.wait(5)
+            results.append(
+                service.post_turn(
+                    "run-1",
+                    "executor",
+                    {"text": "same question", "channel": "typed"},
+                    principal=_PRINCIPAL,
+                    command_id="concurrent-turn",
+                )
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=post) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(5)
+    blocking.release.set()
+    assert errors == []
+    assert len(results) == 2
+    assert results[0]["turn_id"] == results[1]["turn_id"]
+    assert sorted(item["idempotent"] for item in results) == [False, True]
+    completed = service.wait_for_idle("run-1")
+    customer = [item for item in completed["turns"] if item.get("command_id") == "concurrent-turn"]
+    assert len(customer) == 1
+    received = [item for item in completed["events"] if item.get("event") == "role_turn_received" and item.get("turn_id") == results[0]["turn_id"]]
+    assert len(received) == 1
+    replies = [item for item in completed["turns"] if item.get("reply_to_turn_id") == results[0]["turn_id"]]
+    assert len(replies) == 1
+
+
+def test_turns_without_command_id_remain_distinct(tmp_path: Path, repo: Path, agents: dict[str, RoleAgent]) -> None:
+    service, blocking = _running_turn_service(tmp_path, repo, agents)
+    first = service.post_turn("run-1", "executor", {"text": "typed question", "channel": "typed"}, principal=_PRINCIPAL)
+    second = service.post_turn("run-1", "executor", {"text": "typed question", "channel": "typed"}, principal=_PRINCIPAL)
+    blocking.release.set()
+    assert first["turn_id"] != second["turn_id"]
+    assert first["idempotent"] is False and second["idempotent"] is False
+    completed = service.wait_for_idle("run-1")
+    customer = [item for item in completed["turns"] if item.get("speaker") == "customer"]
+    assert {item["turn_id"] for item in customer} == {first["turn_id"], second["turn_id"]}
+
+
+def test_stored_random_turn_id_command_still_replays(tmp_path: Path, repo: Path, agents: dict[str, RoleAgent]) -> None:
+    service, blocking = _running_turn_service(tmp_path, repo, agents)
+    legacy_turn_id = "turn-" + ("ab" * 16)
+    payload = {
+        "turn_id": legacy_turn_id,
+        "conversation_id": "conversation:run-1:attempt-001:executor",
+        "role": "executor",
+        "channel": "typed",
+        "text": "legacy question",
+        "context": {},
+    }
+    ControlBus(service._attempt_dir("run-1", "attempt-001")).append(
+        "role_turn",
+        payload,
+        created_by=str(_PRINCIPAL["sub"]),
+        command_id="legacy-turn",
+    )
+    replay = service.post_turn("run-1", "executor", {"text": "legacy question", "channel": "typed"}, principal=_PRINCIPAL, command_id="legacy-turn")
+    again = service.post_turn("run-1", "executor", {"text": "legacy question", "channel": "typed"}, principal=_PRINCIPAL, command_id="legacy-turn")
+    blocking.release.set()
+    assert replay["turn_id"] == again["turn_id"] == legacy_turn_id
+    assert replay["idempotent"] is True and again["idempotent"] is True
+    completed = service.wait_for_idle("run-1")
+    customer = [item for item in completed["turns"] if item.get("speaker") == "customer"]
+    assert [item["turn_id"] for item in customer] == [legacy_turn_id]
+    received = [item for item in completed["events"] if item.get("event") == "role_turn_received"]
+    assert [item["turn_id"] for item in received] == [legacy_turn_id]
+    replies = [item for item in completed["turns"] if item.get("reply_to_turn_id") == legacy_turn_id]
+    assert len(replies) == 1
 
 
 def test_evidence_artifacts_usage_done_and_stars_are_independent(tmp_path: Path, repo: Path, agents: dict[str, RoleAgent]) -> None:
