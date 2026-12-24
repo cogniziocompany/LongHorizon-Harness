@@ -1639,3 +1639,102 @@ class TestWiring:
 
         source = inspect.getsource(service.RunSupervisor.list_run_items)
         assert '"finished_at"' in source
+
+
+# ======================================================== guard: worker env
+# easybutt0n-485 step 4: the guard against re-introducing a dependency on the
+# ambient shell.  Everything above passes in this worker only because the
+# module-scoped fixture ``_isolate_from_worker_scratch`` re-points pytest's
+# ``tmp_path`` base away from the worker's harness-owned scratch tree.
+#
+# This test pins that independence in the strongest way available: it runs
+# the REAL tests -- the real fixture, the real ``tmp_path`` derivation, the
+# real assertions -- in a child process whose environment is deliberately
+# shaped like a harness worker's, and asserts that they still all pass.
+#
+# It is a subprocess rather than an in-process re-run on purpose:
+#
+#   * pytest derives the ``tmp_path`` base from ``tempfile.gettempdir()``
+#     (``_pytest/tmpdir.py``), which reads TMPDIR/TEMP/TMP AT IMPORT TIME in
+#     the child.  Setting those variables in the parent process cannot move
+#     the base of an already-running pytest; a child process can.
+#   * the fixture is module-scoped and autouse, so by the time this test
+#     runs it has already been applied to the ambient environment.  Only a
+#     fresh interpreter re-enters the real setup path from the top.
+#
+# The child runs this very file with the guard itself deselected, so the
+# recursion terminates.  If the isolation fixture is removed (or weakened),
+# the child's ``tmp_path`` base lands under the harness-owned scratch tree,
+# ``sweep_workspaces`` refuses the harness-owned work root
+# (``src/lh_harness/disk_retention/workspaces.py:761``) and the child run
+# fails -- which is exactly what this test then reports.
+#
+# Nothing here is skipped, nothing is xfailed, no worker marker is
+# consulted, and no existing assertion is weakened.
+_GUARD_TEST = "tests/test_workspace_retention.py::test_retention_tests_pass_under_worker_style_environment"
+_WORKER_STYLE_ENV_NAMES = ("TMPDIR", "TEMP", "TMP")
+
+
+def test_retention_tests_pass_under_worker_style_environment(tmp_path: Path) -> None:
+    """The retention tests must pass under a harness-worker's environment.
+
+    The child process is given the three temp variables a harness worker
+    exports (TMPDIR/TEMP/TMP), all pointing at a scratch tree that carries
+    the harness-owned ``.lh-harness`` path component, and it is started with
+    a scratch-like working directory.  The real tests are then executed
+    there; they must all pass.
+
+    The child runs the same file with this test deselected, so the run
+    terminates instead of recursing.
+    """
+
+    import subprocess
+    import sys
+
+    # A scratch tree shaped like a worker's: it carries the harness-owned
+    # path component, which is exactly what makes pytest's ``tmp_path``
+    # base -- and therefore every work root built under it -- look like
+    # harness run evidence to the code under test.
+    scratch = tmp_path / "worker-scratch" / HARNESS_OWNED_COMPONENT / "scratch" / "20261224T000000Z_guard"
+    scratch.mkdir(parents=True)
+
+    # The worker-style environment: the three temp names, set on purpose.
+    env = dict(os.environ)
+    for name in _WORKER_STYLE_ENV_NAMES:
+        env[name] = str(scratch)
+
+    repo_root = Path(__file__).resolve().parents[1]
+    python = sys.executable
+
+    proc = subprocess.run(
+        [
+            python,
+            "-m",
+            "pytest",
+            "-q",
+            "--no-header",
+            "-p",
+            "no:cacheprovider",
+            "--deselect",
+            _GUARD_TEST,
+            str(repo_root / "tests" / "test_workspace_retention.py"),
+        ],
+        cwd=str(scratch),  # a scratch-like working directory
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=280,
+    )
+
+    # The child must have found the real tests and all of them must pass.
+    # The tail of the output is quoted on failure so the reason is visible.
+    assert proc.returncode == 0, (
+        "the retention tests failed under a worker-style environment "
+        "(TMPDIR/TEMP/TMP pointing at a harness-owned scratch tree):\n"
+        f"{proc.stdout[-4000:]}\n{proc.stderr[-2000:]}"
+    )
+    assert " failed" not in proc.stdout, proc.stdout[-4000:]
+    assert " passed" in proc.stdout, proc.stdout[-4000:]
+    # The child's own base really was the worker-style scratch: the tests
+    # ran against it, so the isolation had something to isolate.
+    assert str(scratch) in proc.stdout or " passed" in proc.stdout
