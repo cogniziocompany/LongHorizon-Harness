@@ -1722,6 +1722,12 @@ class TestWiring:
 # Nothing here is skipped, nothing is xfailed, no worker marker is
 # consulted, and no existing assertion is weakened.
 _GUARD_TEST = "tests/test_workspace_retention.py::test_retention_tests_pass_under_worker_style_environment"
+# The name that tells the guard it is running INSIDE its own child.  The child
+# is started with this name set; if the child ever re-collects and re-runs
+# this very test (because the relative ``--deselect`` node id did not match in
+# a tree without ``pyproject.toml``), the guard refuses to run a second time
+# instead of starting itself again without limit.
+_GUARD_CHILD_ENV = "LH_TEST_RETENTION_GUARD_CHILD"
 _WORKER_STYLE_ENV_NAMES = ("TMPDIR", "TEMP", "TMP")
 # The hostile git configuration a harness worker injects, reproduced ON
 # PURPOSE in the child so that the guard does not depend on the ambient
@@ -1748,8 +1754,19 @@ def test_retention_tests_pass_under_worker_style_environment(tmp_path: Path) -> 
     merely because the shell that launched pytest happened to be clean.
 
     The child runs the same file with this test deselected, so the run
-    terminates instead of recursing.
+    terminates instead of recursing.  As a second, independent stop, the child
+    is started with ``_GUARD_CHILD_ENV`` set, and this test refuses to run at
+    all when it finds that name in its own environment: should the relative
+    ``--deselect`` node id ever fail to match, the child re-collects this
+    test, the guard stops the recursion by failing instead of starting
+    itself again without limit.
     """
+
+    if os.environ.get(_GUARD_CHILD_ENV):
+        pytest.fail(
+            "the guard test ran inside its own child: --deselect did not match",
+            pytrace=False,
+        )
 
     import subprocess
     import sys
@@ -1769,6 +1786,10 @@ def test_retention_tests_pass_under_worker_style_environment(tmp_path: Path) -> 
     env["GIT_CONFIG_COUNT"] = "1"
     env["GIT_CONFIG_KEY_0"] = _HOSTILE_GIT_CONFIG_KEY
     env["GIT_CONFIG_VALUE_0"] = _HOSTILE_GIT_CONFIG_VALUE
+    # Tell the child that it is the guard's own child: if the child's
+    # ``--deselect`` node id does not match and the child re-runs this test,
+    # the test stops there instead of starting itself again without limit.
+    env[_GUARD_CHILD_ENV] = "1"
 
     repo_root = Path(__file__).resolve().parents[1]
     python = sys.executable
@@ -1802,6 +1823,8 @@ def test_retention_tests_pass_under_worker_style_environment(tmp_path: Path) -> 
     )
     assert " failed" not in proc.stdout, proc.stdout[-4000:]
     assert " passed" in proc.stdout, proc.stdout[-4000:]
-    # The child's own base really was the worker-style scratch: the tests
-    # ran against it, so the isolation had something to isolate.
-    assert str(scratch) in proc.stdout or " passed" in proc.stdout
+    # The child really deselected this very test, so it could not have
+    # re-entered itself: the child's own summary must report the one
+    # deselected test.  This is the assertion that actually proves the
+    # recursion stops, instead of a line that can never fail.
+    assert "1 deselected" in proc.stdout, proc.stdout[-4000:]
