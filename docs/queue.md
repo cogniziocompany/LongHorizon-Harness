@@ -608,6 +608,84 @@ proves behavioral forwarding end-to-end — two `POST /api/queue` calls with the
 same key yield one entry and a single pending count — but does not assert the
 key appears in any response or audit field.
 
+## Finishing without asking (`on_finish`, `result_files`, task easybutt0n-440)
+
+By default a finished run opens the "Task complete. Continue the run?" approval
+and waits for a person. A caller may instead ask for the run to close itself:
+
+| Field | Type | Default | Validation | Written by |
+|---|---|---|---|---|
+| `on_finish` | `str` | `"ask"` | one of `ask`, `end`; any other value is refused at enqueue (422) with the allowed values named | Caller, at enqueue |
+| `result_files` | `list[str]` | `[]` | 1–10 workspace-relative paths, ≤200 chars each; refused when absolute, when it contains `..`, when it is empty, or when it contains a doubled separator (`a\\b` or `a//b`). Required when `on_finish="end"`; allowed and ignored (dropped) when `on_finish="ask"` | Caller, at enqueue |
+
+A missing `on_finish` means `"ask"`, so today's behaviour is unchanged for every
+existing client. The values are stored on the queue entry and survive a
+requeue, a harness retry and a restart between the enqueue and the launch.
+
+### Who may use `"end"`
+
+`"end"` is not a general option: only the callers an owner names may use it.
+The names live in a table of their own, in the project config:
+
+```toml
+# config.toml
+[on_finish]
+end_allowed = ["rfp-connector", "billing-sync"]
+```
+
+The list is **empty by default, so nobody may use `"end"` until a name stands
+in it**. Opening `"end"` to another caller is the owner's decision, not a code
+change: add the name to `end_allowed`, give that caller a secret, and nothing
+else changes.
+
+An `"end"` enqueue must carry a **verified signature** from a listed name —
+the same HMAC-SHA256 scheme the task-174 `[callers]` table uses
+(`HMAC-SHA256(secret, "<caller>:<ts>")`, ±300 s window). The secret is read
+from `LH_HARNESS_CALLER_<NAME>_SECRET` in the environment (env `NAME` only),
+so the table works while `[callers]` scoping is off. The REST surface carries
+it in the `X-Harness-Caller` / `X-Harness-Timestamp` / `X-Harness-Signature`
+headers; the MCP tools carry it in the `caller` / `caller_ts` / `caller_sig`
+arguments.
+
+The authorized identity is the **verified** one — the name whose signature
+checks out, never the text of `requested_by` or `requester`. An `"end"` enqueue
+is refused at enqueue, with a message that names the problem, when: no
+signature was sent, the signature is wrong, the timestamp is old (outside the
+±300 s window), the name is not on the list, the name is on the list but has no
+secret in the environment, or the request came from the web form. It is never
+silently downgraded to `"ask"`. `"ask"` stays available to everybody with the
+plain bearer token.
+
+Note that this table is **not** the `[callers]` table: it has its own loader
+and never turns on `[callers]` scoping, so a config that carries only
+`[on_finish]` leaves the plain bearer behaviour of every other route intact.
+A deployment that does have a `[callers]` table still uses the same list to
+decide about `"end"`.
+
+### What an `"end"` run must prove
+
+When a run with `on_finish="end"` reaches a gate trigger, it ends **without
+creating an approval**. Each named result file must resolve to a regular file
+inside the workspace, with no symlink anywhere in the path, non-empty, at most
+20 MB, and a `.json` name must parse. If they are all good the run ends
+`done`; otherwise it ends `failed` with the reason `result_missing` or
+`result_invalid` and the offending file name.
+
+The other four gate triggers — `max_rounds`, `needs_input`, `needs_human` and
+`repeated_failure` — end the run `failed` with the trigger as the reason, with
+no extra round and no invented answer. Operator notes and a manual stop are
+unchanged.
+
+None of these six reasons is ever retried: a run that ended this way never
+creates a successor entry, even when a result file is named
+`rate_limit_429.json` or an older error text looks retryable. The
+pre-existing provider-limit retries are unaffected.
+
+The queue entry, the run report and the web run view all show the same one-line
+summary (`on_finish=end result_files=report.json`), and the run log carries
+exactly one `finished_without_asking` event with the trigger, the outcome and
+the reason.
+
 ## Postgres backend and migration order
 
 The file store (atomic JSON files under the runs root) is the default. Setting

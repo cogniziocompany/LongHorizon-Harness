@@ -283,6 +283,43 @@ def _reasoning_effort(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def _resolve_finish_policy(args: Any, workspace: Any) -> Any:
+    """Read the ``on_finish`` policy of the queue entry a run was launched from.
+
+    easybutt0n-440: the policy is read from the DURABLE queue entry, found by
+    the ``--queue-id`` the launcher passes on a queue-triggered launch.  That
+    makes it survive everything the contract asks it to survive: a requeue, a
+    retry by the harness, and a restart of the harness between the enqueue
+    and the launch -- the entry is the carrier, not any in-memory value.
+
+    A run that was NOT launched from the queue has no policy, and a queue
+    entry that cannot be read has none either.  Both get the default
+    ("ask"), which is today's behavior: the run opens the approval and waits
+    for a person.
+
+    The result files are resolved against the run's OWN workspace, so the
+    policy carries the workspace with it.
+    """
+    from .on_finish import FinishPolicy, finish_policy_for_queue_entry
+
+    queue_id = getattr(args, "queue_id", None)
+    if not queue_id:
+        return FinishPolicy()
+    try:
+        policy = finish_policy_for_queue_entry(
+            getattr(args, "runs_root", None), queue_id
+        )
+    except Exception:
+        return FinishPolicy()
+    if not policy.is_end:
+        return policy
+    return FinishPolicy(
+        mode=policy.mode,
+        result_files=policy.result_files,
+        workspace=str(workspace or ""),
+    )
+
+
 def _reserve_run_dir(runs_root: str | Path, requested_run_id: str | None) -> tuple[str, Path]:
     """Reserve an isolated run directory without ever reusing old state."""
 
@@ -2311,6 +2348,14 @@ def _run_command(args: argparse.Namespace) -> int:
     human_hook = None
     gate_state = None
     dashboard_supervisor = None
+    # easybutt0n-440: the finish policy of the queue entry this run was
+    # launched from.  It is read from the DURABLE queue entry (by its
+    # --queue-id), not from a value passed along in memory, so a run that is
+    # requeued, retried by the harness, or started after a harness restart
+    # between the enqueue and the launch reads exactly the same policy.  A
+    # run that was not launched from the queue has no policy, and the default
+    # ("ask") leaves today's behavior untouched.
+    finish_policy = _resolve_finish_policy(args, workspace)
     if getattr(args, "supervised", False):
         from .dashboard import make_human_hook
         from .dashboard.state import DashboardState
@@ -2319,7 +2364,7 @@ def _run_command(args: argparse.Namespace) -> int:
         # durable human gate adapter so a separate Supervisor/API process can
         # resolve approvals and queue instructions through the run control bus.
         worker_state = DashboardState(log_dir, task=task, control_enabled=True)
-        human_hook = make_human_hook(worker_state)
+        human_hook = make_human_hook(worker_state, finish_policy=finish_policy)
         gate_state = worker_state
     if getattr(args, "dashboard", False):
         from .dashboard import make_human_hook
@@ -2386,7 +2431,7 @@ def _run_command(args: argparse.Namespace) -> int:
             )
             print(f"Dashboard failed to start: {exc}", file=sys.stderr)
             return 2
-        human_hook = make_human_hook(dashboard_handle.state)
+        human_hook = make_human_hook(dashboard_handle.state, finish_policy=finish_policy)
         gate_state = dashboard_handle.state
         print(f"Dashboard live at {dashboard_handle.url} (log dir: {log_dir})")
         _write_dashboard_endpoint(run_dir / "dashboard.json", dashboard_handle, run_id=run_id, log_dir=log_dir)

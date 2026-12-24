@@ -103,14 +103,154 @@ def _classify(
     return None
 
 
+# The one run-log event a self-closing run writes (easybutt0n-440).  It says
+# which trigger ended the run, how the run ended, and why -- so a person
+# reading the log learns that the run did not ask, and what it did instead.
+FINISHED_WITHOUT_ASKING_EVENT = "finished_without_asking"
+
+
+def _policy_is_end(policy: Any) -> bool:
+    """True when the policy says the run finishes WITHOUT asking a person.
+
+    A missing policy, a policy that cannot be read, and the default "ask"
+    policy all answer False -- the run asks, exactly as before.
+    """
+    if policy is None:
+        return False
+    is_end = getattr(policy, "is_end", None)
+    if isinstance(is_end, bool):
+        return is_end
+    mode = getattr(policy, "mode", None)
+    return isinstance(mode, str) and mode.strip() == "end"
+
+
+def _policy_result_files(policy: Any) -> tuple[str, ...]:
+    """The result files a self-closing run promised to produce."""
+    files = getattr(policy, "result_files", ()) or ()
+    if isinstance(files, (list, tuple)):
+        return tuple(str(item) for item in files if str(item).strip())
+    return ()
+
+
+def _policy_workspace(policy: Any, context: dict[str, Any]) -> str:
+    """The workspace the result files are resolved against."""
+    workspace = getattr(policy, "workspace", None)
+    if isinstance(workspace, str) and workspace.strip():
+        return workspace
+    candidate = context.get("workspace")
+    if isinstance(candidate, str) and candidate.strip():
+        return candidate
+    return ""
+
+
+def _end_without_asking(
+    state: DashboardState,
+    *,
+    policy: Any,
+    trigger: str,
+    outcome: str,
+    context: dict[str, Any],
+    extra_message: str = "",
+) -> dict[str, Any]:
+    """End a run that was told to finish without asking (easybutt0n-440).
+
+    NO approval is created -- not for a completed run, not for a blocked one,
+    not for a question nobody is there to answer.  The run ends:
+
+    * ``completed`` -- the result files are checked.  All of them check out,
+      so the run ends DONE.  One of them does not, so the run ends FAILED
+      with ``result_missing`` or ``result_invalid`` and the file that failed.
+    * every other trigger (``max_rounds``, ``needs_input``, ``needs_human``,
+      ``repeated_failure``) -- the run ends FAILED with the TRIGGER as the
+      reason.  No extra round is granted and no answer is invented.
+
+    Exactly ONE run-log event is written: ``finished_without_asking`` with
+    the trigger, the outcome and the reason.
+    """
+    from ..on_finish import check_result_files
+
+    result_files = _policy_result_files(policy)
+    reason = ""
+    outcome_label = "done"
+
+    if trigger == "completed":
+        workspace = _policy_workspace(policy, context)
+        check = check_result_files(workspace, result_files)
+        if not check.ok:
+            reason = check.as_reason_text()
+            outcome_label = "failed"
+        else:
+            reason = ""
+            outcome_label = "done"
+    else:
+        # The trigger IS the reason.  The run did not finish; it stopped, and
+        # nobody was there to unstop it.
+        reason = trigger
+        outcome_label = "failed"
+
+    payload = {
+        "trigger": trigger,
+        "outcome": outcome_label,
+        "reason": reason,
+        "on_finish": "end",
+        "result_files": list(result_files),
+    }
+    _emit_finished_without_asking(state, payload)
+
+    decision: dict[str, Any] = {
+        # "stop" ends the run here: no extra round, no question, no approval.
+        "action": "stop",
+        "instructions": "",
+        "extra_rounds": 0,
+        "reason": reason,
+        # The two facts the manager needs to write the run's report: the run
+        # FAILED with this reason, or it finished successfully.
+        "finished_without_asking": True,
+        "end_outcome": outcome_label,
+        "end_reason": reason,
+    }
+    if outcome_label == "failed":
+        decision["failure_reason"] = reason
+    return decision
+
+
+def _emit_finished_without_asking(
+    state: DashboardState,
+    payload: dict[str, Any],
+) -> None:
+    """Write the ONE ``finished_without_asking`` event into the run log.
+
+    Best-effort: a run log that cannot be written must not keep the run from
+    ending.  The event goes to the same ``events.jsonl`` the dashboard writes
+    its approval and instruction events to, so the run log holds the whole
+    story of the run.
+    """
+    try:
+        events_path = state.role_dir / "events.jsonl"
+        from ..manager import _append_event
+
+        _append_event(events_path, FINISHED_WITHOUT_ASKING_EVENT, dict(payload))
+    except Exception:
+        # The run log is telemetry; the run's own outcome never depends on it.
+        pass
+
+
 def make_human_hook(
     state: DashboardState,
     *,
     rules: ApprovalRules | None = None,
     poll_interval: float = 0.5,
     default_extra_rounds: int = 0,
+    finish_policy: Any = None,
 ) -> HumanHook:
-    """Build the unified end-of-round human-in-the-loop hook for the dashboard."""
+    """Build the unified end-of-round human-in-the-loop hook for the dashboard.
+
+    ``finish_policy`` is the run's ``on_finish`` policy (easybutt0n-440).  It
+    is optional: without one -- and with the default policy -- the hook
+    behaves exactly as before and opens the approval for a person.  With the
+    "end" policy the hook NEVER opens an approval: the run closes itself,
+    and says in one run-log event why it did not ask.
+    """
     rules = rules or ApprovalRules()
 
     async def _wait_resolved(approval_id: str):
@@ -135,6 +275,20 @@ def make_human_hook(
             return {"action": "continue", "instructions": "\n".join(injections)}
 
         kind, extra_message = classified
+
+        # easybutt0n-440: a run told to finish without asking never opens the
+        # approval.  It ends here, on its own, and records ONE event that says
+        # which trigger ended it, how it ended, and why.
+        if _policy_is_end(finish_policy):
+            return _end_without_asking(
+                state,
+                policy=finish_policy,
+                trigger=kind,
+                outcome=outcome,
+                context=context,
+                extra_message=extra_message,
+            )
+
         spec = _TRIGGERS[kind]
         # For an "ask" gate, show the manager's actual question prominently
         # and offer its quick-answer choices (e.g. 是/否) as one-click buttons.

@@ -63,7 +63,7 @@ from . import mcp_jsonrpc as mcp_protocol
 from ..build_info import build_info
 from ..credential_mask import mask_credential_value, mask_credentials
 from ..model_catalog import discover_model_catalog
-from ..supervisor.service import IdempotencyConflict, RunSupervisor
+from ..supervisor.service import IdempotencyConflict, RunSupervisor, _finish_policy_line
 from ..supervisor.lifecycle import (
     ACTIVE_STATUSES,
     TERMINAL_STATUSES,
@@ -925,6 +925,12 @@ def _live_run_rows(runs_root: Any) -> list[dict[str, Any]]:
         work_origin = owner.get("work_origin")
         if isinstance(work_origin, dict):
             row["work_origin"] = work_origin
+        # easybutt0n-440: the one short line that says why the run will not
+        # ask when it finishes.  Built by the same helper the queue entry
+        # uses, so all three surfaces say exactly the same thing.
+        finish_line = _finish_policy_line(owner)
+        if finish_line is not None:
+            row["finish_policy"] = finish_line
         branch = owner.get("branch")
         if isinstance(branch, str) and branch.strip():
             row["branch"] = branch.strip()

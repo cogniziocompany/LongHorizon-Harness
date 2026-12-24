@@ -296,6 +296,40 @@ DEFAULT_ON_FINISH = "ask"
 RESULT_FILES_MIN = 1
 RESULT_FILES_MAX = 10
 RESULT_FILES_MAX_CHARS = 200
+# The six reasons a run that finished WITHOUT asking can fail with
+# (easybutt0n-440).  They are spelled out HERE rather than imported from
+# ``on_finish`` because that module imports this one: the queue store must be
+# able to recognise a non-retryable end reason without an import cycle.
+# ``on_finish.END_REASONS`` holds the same list and the tests assert that
+# the two agree.
+ON_FINISH_END_REASONS = (
+    "result_missing",
+    "result_invalid",
+    "max_rounds",
+    "needs_input",
+    "needs_human",
+    "repeated_failure",
+)
+
+
+def _end_reason_word(cause: Any) -> str:
+    """The end-reason word of a failure text, or "" when it is not one.
+
+    The six end reasons (easybutt0n-440) are the closed set of ways a run
+    that finished without asking can fail.  The text may carry the offending
+    FILE NAME after a colon (``result_missing: out/report.json``), so only
+    the leading word counts.
+    """
+    text = str(cause or "").strip().lower()
+    if not text:
+        return ""
+    word = text.split(":", 1)[0].strip()
+    return word if word in ON_FINISH_END_REASONS else ""
+
+
+def _is_end_reason(cause: Any) -> bool:
+    """True when a failure text is one of the six end reasons."""
+    return bool(_end_reason_word(cause))
 
 
 def validate_on_finish(value: Any) -> str:
@@ -603,6 +637,14 @@ class QueueEntry:
         data["created_at"] = self.created_at
         data["updated_at"] = self.updated_at
         data["launched_at"] = self.launched_at
+        # easybutt0n-440: the ONE short line that says why a run will not ask
+        # when it finishes.  It travels with the entry, so the queue view, the
+        # run snapshot and the web run view all show the same thing without
+        # each of them rebuilding it.  The import is lazy: ``on_finish``
+        # imports this module, so a module-level import would be a cycle.
+        from .on_finish import finish_policy_from_entry
+
+        data["finish_policy"] = finish_policy_from_entry(self).summary()
         return data
 
     @classmethod
@@ -2083,6 +2125,21 @@ class QueueStore:
 
         if entry.status != "failed":
             raise ValueError("can only requeue failed entries")
+
+        # easybutt0n-440: a run that ended WITHOUT asking (on_finish="end")
+        # and did not succeed is never retried.  The refusal lives HERE, in
+        # the store, so it holds no matter who asks for the successor: the
+        # launcher's own classification, the Postgres backend's requeue and
+        # any future caller all go through this one place.
+        #
+        # The reason may carry the offending FILE NAME after a colon
+        # ("result_missing: rate_limit_429.json").  Only the leading word
+        # counts, so a file that happens to be named like a provider rate
+        # limit can never make this end look retryable.
+        if _is_end_reason(cause):
+            raise ValueError(
+                f"not retryable: the run ended without asking ({_end_reason_word(cause)})"
+            )
 
         # Create successor entry. The continuation opt-ins (branch /
         # continue_branch) carry over (task 233): a retried continuation

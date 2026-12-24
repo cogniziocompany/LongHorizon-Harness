@@ -365,6 +365,15 @@ def _classify_failure_cause(text: str) -> str | None:
     lowered = (text or "").lower()
     if not lowered:
         return None
+    # easybutt0n-440: a run that ended WITHOUT asking (on_finish="end") and
+    # did not succeed is never retried.  The check comes FIRST, before the
+    # retryable patterns, because the reason may carry a FILE NAME that
+    # looks retryable: "result_missing: rate_limit_429.json" contains "429"
+    # and "rate_limit" and would otherwise be read as a provider rate limit
+    # and silently requeued.  The end reason is the leading word of the
+    # reason text; the text after the colon is only detail.
+    if _is_end_reason(lowered):
+        return None
     if any(sig in lowered for sig in _NON_RETRYABLE_CAUSE_SIGNATURES):
         return None
     if any(sig in lowered for sig in _QUOTA_CAUSE_SIGNATURES):
@@ -375,6 +384,37 @@ def _classify_failure_cause(text: str) -> str | None:
                 "provider_stall" if "stall" in sig or "no_output" in sig else "episode_timeout"
             )
     return None
+
+
+def _is_end_reason(lowered_text: str) -> bool:
+    """True when a failure text starts with one of the six end reasons.
+
+    The six reasons are the closed set of ways a run that finished without
+    asking can fail.  Such a run has already said what it could not do, so a
+    successor entry would only repeat the same end -- there is no retry.
+
+    Only the LEADING word counts.  A reason may carry the offending file
+    name after a colon ("result_invalid: rate_limit_429.json"), and that
+    name must not be mistaken for the reason itself, nor for a provider
+    rate limit.
+    """
+    from .on_finish import END_REASONS
+
+    text = str(lowered_text or "").strip()
+    if not text:
+        return False
+    word = text.split(":", 1)[0].strip()
+    return word in END_REASONS
+
+
+def _is_retryable_cause(cause: str) -> bool:
+    """True when a failure cause should spawn a retry (successor entry).
+
+    The module-level twin of ``QueueLauncher._is_retryable_cause``: one
+    rule, one place, so a caller outside the launcher class (a test, an
+    operator tool) cannot see a different answer than the launcher does.
+    """
+    return _classify_failure_cause(cause) is not None
 
 
 # Provider reset hints inside a failure text.  Providers and gateways word it
@@ -2267,6 +2307,13 @@ class Launcher:
                 # its work came from.  RECORD-ONLY: nothing reads it to
                 # decide whether the run may proceed.
                 work_origin=entry.work_origin,
+                # easybutt0n-440: the finish policy of the queue entry.  It
+                # is copied from the DURABLE entry, so a requeued, retried or
+                # restarted run carries exactly the policy it was enqueued
+                # with, and the run record shows WHY the run did not ask when
+                # it finished.
+                on_finish=getattr(entry, "on_finish", None),
+                result_files=list(getattr(entry, "result_files", []) or []),
             )
             run_id = str(created.get("id") or "")
             # Pre-spawn agent refusal (easybutt0n-238 B): the supervisor
@@ -2563,7 +2610,7 @@ class Launcher:
         the non-retryable signatures first, so a transport message that merely
         wraps a validation error stays failed.
         """
-        return _classify_failure_cause(cause) is not None
+        return _is_retryable_cause(cause)
 
     def _reconcile_failure_cause(self, run_id: str, reason: str) -> str:
         """Build the cause text for a terminated run from its durable report.

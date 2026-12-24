@@ -572,6 +572,23 @@ def _read_json(path: Path) -> dict[str, Any]:
     return _read_json_file(path, max_bytes=8 * 1024 * 1024)
 
 
+def _finish_policy_line(owner: dict[str, Any] | None) -> str | None:
+    """The one short line that says why a run will not ask when it finishes.
+
+    easybutt0n-440: the line is built by the SAME helper the queue entry
+    uses, so the queue entry, the run snapshot and the web run view all show
+    exactly the same thing.  ``None`` when the run carries no policy at all
+    (a direct launch, or a run record written before the fields existed).
+    """
+    if not isinstance(owner, dict):
+        return None
+    if "on_finish" not in owner and "result_files" not in owner:
+        return None
+    from ..on_finish import finish_policy_from_entry
+
+    return finish_policy_from_entry(owner).summary()
+
+
 def _run_component_name(value: str) -> str | None:
     """Validate one run-directory component without touching the filesystem.
 
@@ -2157,6 +2174,14 @@ class RunSupervisor:
             # carried, never consulted to decide anything.
             if "work_origin" in owner:
                 item["work_origin"] = owner["work_origin"]
+            # easybutt0n-440: the finish policy travels with the run row, so
+            # the run snapshot and the web run view can show WHY the run did
+            # not ask when it finished.  The one short line is built by the
+            # same helper the queue entry uses, so all three surfaces say
+            # exactly the same thing.
+            finish_line = _finish_policy_line(owner)
+            if finish_line is not None:
+                item["finish_policy"] = finish_line
             items.append(item)
             # TASK 260: parking is triggered by the same poll that observes
             # the terminal lifecycle, so a run whose workspace must be parked
@@ -2294,6 +2319,13 @@ class RunSupervisor:
         # easybutt0n-450: the queue entry's attempt, forwarded to the worker
         # as ``--attempt``.  Direct launches leave it at 1.
         attempt: int = 1,
+        # easybutt0n-440: the queue entry's finish policy.  ``on_finish`` is
+        # "ask" (today's behaviour) or "end"; ``result_files`` names the
+        # artifacts the run must leave behind when it ends without asking.
+        # Both are recorded in the durable owner record so a later launch,
+        # retry or restart sees the same values.
+        on_finish: str | None = None,
+        result_files: list[str] | None = None,
     ) -> dict[str, Any]:
         """Create one worker, replaying a durable result for request retries."""
 
@@ -2319,6 +2351,8 @@ class RunSupervisor:
                 trio=trio,
                 work_origin=work_origin,
                 attempt=attempt,
+                on_finish=on_finish,
+                result_files=result_files,
             )
         request = {
             "task": task,
@@ -2417,6 +2451,8 @@ class RunSupervisor:
                 queue_id=queue_id,
                 trio=trio,
                 attempt=attempt,
+                on_finish=on_finish,
+                result_files=result_files,
             )
             self._write_idempotency(
                 path,
@@ -2463,6 +2499,8 @@ class RunSupervisor:
         trio: str | None = None,
         work_origin: dict[str, Any] | None = None,
         attempt: int = 1,
+        on_finish: str | None = None,
+        result_files: list[str] | None = None,
     ) -> dict[str, Any]:
         if self.attached_only:
             raise ValueError("this API is attached to an existing worker and cannot create runs")
@@ -2520,6 +2558,8 @@ class RunSupervisor:
                 trio=trio,
                 work_origin=work_origin,
                 attempt=attempt,
+                on_finish=on_finish,
+                result_files=result_files,
             )
 
     def _create_run_once_reserved(
@@ -2551,6 +2591,8 @@ class RunSupervisor:
         trio: str | None = None,
         work_origin: dict[str, Any] | None = None,
         attempt: int = 1,
+        on_finish: str | None = None,
+        result_files: list[str] | None = None,
     ) -> dict[str, Any]:
         workspace_path.mkdir(parents=True, exist_ok=True)
         # Re-resolve after mkdir: a pre-existing symlink or a concurrently
@@ -2666,6 +2708,16 @@ class RunSupervisor:
         # holds the same shape the queue entry does.
         if isinstance(work_origin, dict) and work_origin:
             reservation["work_origin"] = dict(work_origin)
+        # easybutt0n-440: the finish policy of the queue entry travels onto the
+        # run record, so the run snapshot and the web run view can show WHY
+        # the run did not ask when it finished.  It is copied from the durable
+        # queue entry, so it survives a requeue, a retry and a restart of the
+        # harness between the enqueue and the launch.  Omitted when unset (a
+        # direct launch).
+        if isinstance(on_finish, str) and on_finish.strip():
+            reservation["on_finish"] = on_finish.strip()
+        if isinstance(result_files, (list, tuple)) and result_files:
+            reservation["result_files"] = [str(item) for item in result_files]
         # Pre-spawn agent check (easybutt0n-238 B): a role whose agent has no
         # worker installed on THIS node cannot be driven here at all.  The
         # worker used to start anyway, fail to spawn the agent, and die with a

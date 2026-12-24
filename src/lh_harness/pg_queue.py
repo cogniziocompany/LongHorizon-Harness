@@ -943,6 +943,19 @@ class PgQueueStore:
         if entry.status != "failed":
             raise ValueError("can only requeue failed entries")
 
+        # easybutt0n-440: a run that ended WITHOUT asking (on_finish="end")
+        # and did not succeed is never retried.  The same refusal the file
+        # store makes, on the same rule: only the LEADING word of the reason
+        # counts, so a file name that looks like a provider rate limit
+        # ("result_missing: rate_limit_429.json") cannot make this end look
+        # retryable.
+        from .queue import _is_end_reason, _end_reason_word
+
+        if _is_end_reason(cause):
+            raise ValueError(
+                f"not retryable: the run ended without asking ({_end_reason_word(cause)})"
+            )
+
         # Create successor entry
         from .queue import QueueEntry  # lazy: see TYPE_CHECKING note
 
