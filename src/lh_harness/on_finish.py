@@ -542,70 +542,6 @@ def check_result_files(
         )
 
 
-def _observation_guard(path: Path) -> tuple[list[int], bool]:
-    """Prepare the observation of the result file's path.
-
-    Returns ``(guards, is_regular)``.  The guards are descriptors that keep
-    the path from blocking a reader: a FIFO opened ``O_RDWR`` has a writer,
-    so a reader does not wait for one that never comes.  ``is_regular`` says
-    whether the path is a regular file right now.
-
-    Nothing here decides anything about the run; it only makes the
-    observation that follows safe to perform.  The caller closes the
-    guards.
-    """
-    guards: list[int] = []
-    try:
-        fd = os.open(
-            str(path),
-            os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
-        )
-    except OSError:
-        return guards, False
-    try:
-        metadata = os.fstat(fd)
-    except OSError:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        return guards, False
-    if stat.S_ISREG(metadata.st_mode):
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        # The path is a regular file.  It still gets a read-write guard when
-        # it has one: if it is replaced by a FIFO between here and the
-        # observation, the FIFO has a writer of its own and a reader does
-        # not wait for one that never comes.  A read-only file has no
-        # read-write guard and simply goes without it.
-        try:
-            guards.append(
-                os.open(
-                    str(path),
-                    os.O_RDWR | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
-                )
-            )
-        except OSError:
-            pass
-        return guards, True
-    # Not a regular file.  Keep it open as a guard, and open it read-write
-    # as well: a FIFO opened read-write has a writer, so a reader does not
-    # wait for one that never comes.
-    guards.append(fd)
-    try:
-        guards.append(
-            os.open(
-                str(path),
-                os.O_RDWR | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
-            )
-        )
-    except OSError:
-        pass
-    return guards, False
-
-
 def _open_result_file(path: Path, root: Path) -> tuple[int | None, str]:
     """Open a result file ONCE, without following any symlink.
 
@@ -625,10 +561,11 @@ def _open_result_file(path: Path, root: Path) -> tuple[int | None, str]:
     the workspace, which refuses a symlinked PARENT FOLDER that leads
     outside even though its final component is a plain file.
 
-    The check's own observation of the file happens after the open, and the
-    descriptor is then re-checked against the path: a file swapped for a
-    symlink after the open is caught there, because the descriptor and the
-    path no longer name the same file.
+    There is EXACTLY ONE open of the result file in this function, and it
+    is this one.  Nothing else in the check opens the path again: a second
+    open -- with or without ``O_NOFOLLOW``, read-only or read-write --
+    would be a second chance for a swap to be followed, so the decision
+    rests on the single descriptor below and on nothing else.
 
     Nothing is read from the descriptor here; the caller reads from it, and
     only when this returned a descriptor.
@@ -649,6 +586,10 @@ def _open_result_file(path: Path, root: Path) -> tuple[int | None, str]:
     except FileNotFoundError:
         return None, "missing"
     except OSError as exc:
+        # ``O_NOFOLLOW`` answers a symlink at the final component with
+        # ``ELOOP``; the refusal says so in the reason.
+        if exc.errno == getattr(os, "ELOOP", None):
+            return None, "the file is a symlink"
         return None, f"the file could not be opened: {exc.strerror or exc}"
     # The descriptor belongs to this function until it is handed over to
     # the caller, so every refusal below closes it exactly once.
@@ -657,27 +598,22 @@ def _open_result_file(path: Path, root: Path) -> tuple[int | None, str]:
         metadata = os.fstat(fd)
         if not stat.S_ISREG(metadata.st_mode):
             return None, "the file is not a regular file"
-        # The check's own observation of the file.  It reads nothing and
-        # decides nothing; it is where a worker that owns the workspace
-        # swaps the file for a symlink.  The guard makes it safe to
-        # perform: a FIFO in place of the file cannot make the
-        # observation wait for a writer that never comes.
-        guards, is_regular = _observation_guard(path)
+        # The real path OF THE DESCRIPTOR.  It is what the check actually
+        # holds open, so it -- and not the path that was asked for -- is
+        # what must lie inside the workspace.
         try:
-            if is_regular:
-                try:
-                    with path.open("rb"):
-                        pass
-                except OSError:
-                    pass
-        finally:
-            for guard in guards:
-                try:
-                    os.close(guard)
-                except OSError:
-                    pass
-        # The descriptor must STILL be the file at that path.  A swap that
-        # landed after the open left the two naming different files.
+            real = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            real = ""
+        if not real:
+            return None, "the opened file could not be resolved"
+        inside = os.path.realpath(str(root))
+        if real != inside and not real.startswith(inside + os.sep):
+            return None, "the opened file lies outside the workspace"
+        # The descriptor must STILL be the file the check was asked about.
+        # A swap that landed after the open left the two naming different
+        # files, and the file at the path is now a symlink or another
+        # file; that is refused here.
         try:
             listed = os.lstat(str(path))
         except OSError:
@@ -688,15 +624,6 @@ def _open_result_file(path: Path, root: Path) -> tuple[int | None, str]:
             return None, "the file was replaced by a symlink while it was being checked"
         if (metadata.st_dev, metadata.st_ino) != (listed.st_dev, listed.st_ino):
             return None, "the file was replaced while it was being checked"
-        try:
-            real = os.readlink(f"/proc/self/fd/{fd}")
-        except OSError:
-            real = ""
-        if not real:
-            return None, "the opened file could not be resolved"
-        inside = os.path.realpath(str(root))
-        if real != inside and not real.startswith(inside + os.sep):
-            return None, "the opened file lies outside the workspace"
         owned = False
         return fd, ""
     except OSError as exc:
@@ -743,7 +670,15 @@ def _check_result_files(workspace: Any, result_files: Any) -> ResultCheck:
                 try:
                     os.lseek(fd, 0, os.SEEK_SET)
                     payload = os.read(fd, RESULT_FILE_MAX_BYTES + 1)
-                    json.loads(payload.decode("utf-8", errors="replace"))
+                    # The payload is parsed from the BYTES that were read, not
+                    # from a lossy text rendering of them.  Decoding first with
+                    # ``errors="replace"`` would turn undecodable bytes into
+                    # U+FFFD and let a corrupt file through; it would also
+                    # refuse a UTF-8 BOM and a UTF-16 payload, which are
+                    # ordinary JSON encodings.  ``json.loads`` on the bytes
+                    # accepts what JSON accepts -- UTF-8, UTF-16 and UTF-32,
+                    # with or without a BOM -- and refuses everything else.
+                    json.loads(payload)
                 except (OSError, ValueError):
                     return ResultCheck(ok=False, reason="result_invalid", filename=name)
         finally:

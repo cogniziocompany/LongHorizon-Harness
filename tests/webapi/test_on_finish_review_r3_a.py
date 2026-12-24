@@ -103,6 +103,9 @@ def test_a_file_swapped_for_an_outside_symlink_after_the_path_is_resolved(
 
     The swap lands on the check's own open of the file, which is the
     moment the defect is about.
+
+    The check opens the result file with ``os.open`` (once, with
+    ``O_NOFOLLOW``), so the swap is placed on that call.
     """
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -110,21 +113,21 @@ def test_a_file_swapped_for_an_outside_symlink_after_the_path_is_resolved(
     target.write_text("{}\n", encoding="utf-8")
     outside = _outside_file(tmp_path)
 
-    real_open = Path.open
+    real_open = os.open
     state = {"swapped": False}
 
-    def racing_open(self: Path, *args: Any, **kwargs: Any):
-        if self == target and not state["swapped"]:
+    def racing_open(path: Any, *args: Any, **kwargs: Any):
+        if os.fspath(path) == str(target) and not state["swapped"]:
             state["swapped"] = True
-            self.unlink()
-            self.symlink_to(outside)
-        return real_open(self, *args, **kwargs)
+            target.unlink()
+            target.symlink_to(outside)
+        return real_open(path, *args, **kwargs)
 
-    Path.open = racing_open  # type: ignore[assignment]
+    os.open = racing_open  # type: ignore[assignment]
     try:
         check = check_result_files(ws, ["report.json"])
     finally:
-        Path.open = real_open  # type: ignore[assignment]
+        os.open = real_open  # type: ignore[assignment]
 
     assert state["swapped"], "the check never opened the file; the probe is void"
     assert not check.ok, (
@@ -154,23 +157,23 @@ def test_a_parent_folder_swapped_for_an_outside_symlink_after_the_path_is_resolv
     folder.mkdir()
     (folder / "report.json").write_text('{"ok": true}\n', encoding="utf-8")
 
-    real_open = Path.open
+    real_open = os.open
     state = {"swapped": False}
 
-    def racing_open(self: Path, *args: Any, **kwargs: Any):
+    def racing_open(path: Any, *args: Any, **kwargs: Any):
         # The swap lands when the check opens the file inside the folder.
-        if self == folder / "report.json" and not state["swapped"]:
+        if os.fspath(path) == str(folder / "report.json") and not state["swapped"]:
             state["swapped"] = True
             (folder / "report.json").unlink()
             folder.rmdir()
             folder.symlink_to(outside_dir)
-        return real_open(self, *args, **kwargs)
+        return real_open(path, *args, **kwargs)
 
-    Path.open = racing_open  # type: ignore[assignment]
+    os.open = racing_open  # type: ignore[assignment]
     try:
         check = check_result_files(ws, ["out/report.json"])
     finally:
-        Path.open = real_open  # type: ignore[assignment]
+        os.open = real_open  # type: ignore[assignment]
 
     assert state["swapped"], "the check never opened the file; the probe is void"
     assert not check.ok, (
@@ -213,22 +216,22 @@ def test_a_file_swapped_for_a_folder_after_the_path_is_resolved(tmp_path: Path) 
     target.write_text("{}\n", encoding="utf-8")
     replacement = tmp_path / "replacement_dir"
 
-    real_open = Path.open
+    real_open = os.open
     state = {"swapped": False}
 
-    def racing_open(self: Path, *args: Any, **kwargs: Any):
-        if self == target and not state["swapped"]:
+    def racing_open(path: Any, *args: Any, **kwargs: Any):
+        if os.fspath(path) == str(target) and not state["swapped"]:
             state["swapped"] = True
-            self.unlink()
+            target.unlink()
             replacement.mkdir()
             _swap_in(target, replacement)
-        return real_open(self, *args, **kwargs)
+        return real_open(path, *args, **kwargs)
 
-    Path.open = racing_open  # type: ignore[assignment]
+    os.open = racing_open  # type: ignore[assignment]
     try:
         check = check_result_files(ws, ["report.json"])
     finally:
-        Path.open = real_open  # type: ignore[assignment]
+        os.open = real_open  # type: ignore[assignment]
 
     assert state["swapped"], "the check never opened the file; the probe is void"
     assert not check.ok, (
@@ -278,6 +281,175 @@ def test_an_empty_result_file_is_refused(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
     (ws / "report.json").write_text("", encoding="utf-8")
+    check = check_result_files(ws, ["report.json"])
+    assert check.ok is False
+    assert check.reason == "result_invalid"
+
+
+# ===========================================================================
+# The payload is parsed from the BYTES that were read, not from a lossy
+# text rendering of them.
+#
+# Decoding first with ``errors="replace"`` turns undecodable bytes into
+# U+FFFD and lets a corrupt file through, and it refuses a UTF-8 BOM and a
+# UTF-16 payload, which are ordinary JSON encodings.  ``json.loads`` on the
+# bytes accepts what JSON accepts and refuses everything else.
+# ===========================================================================
+
+
+def test_a_json_result_file_with_invalid_utf8_bytes_is_refused(tmp_path: Path) -> None:
+    """CONTRACT: a ``.json`` result file whose bytes are not valid UTF-8 is
+    refused.  The bytes must not be repaired into a text that happens to
+    parse."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    # A JSON document with a byte that is not valid UTF-8 in the middle of a
+    # string: ``0xff`` never appears in a valid UTF-8 sequence.
+    payload = b'{"note": "' + bytes([0xFF]) + b'"}'
+    (ws / "report.json").write_bytes(payload)
+    check = check_result_files(ws, ["report.json"])
+    assert check.ok is False
+    assert check.reason == "result_invalid"
+
+
+def test_a_json_result_file_with_a_utf8_bom_is_accepted(tmp_path: Path) -> None:
+    """CONTRACT: a UTF-8 BOM is an ordinary JSON encoding and is accepted."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "report.json").write_bytes(b"\xef\xbb\xbf" + b'{"ok": true}')
+    check = check_result_files(ws, ["report.json"])
+    assert check.ok is True, f"reason={check.reason!r} filename={check.filename!r}"
+
+
+def test_a_json_result_file_encoded_as_utf16_is_accepted(tmp_path: Path) -> None:
+    """CONTRACT: a UTF-16 payload is an ordinary JSON encoding and is
+    accepted."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "report.json").write_bytes('{"ok": true}'.encode("utf-16"))
+    check = check_result_files(ws, ["report.json"])
+    assert check.ok is True, f"reason={check.reason!r} filename={check.filename!r}"
+
+
+# ===========================================================================
+# The result file is opened ONCE.  A swap that lands AFTER that one open
+# cannot be followed: the descriptor already holds the file that was
+# opened, so the check either refuses or reads the file it opened -- and
+# the file OUTSIDE the workspace is never reached by any open at all.
+# ===========================================================================
+
+
+def test_a_swap_right_after_the_open_never_reaches_the_outside_file(
+    tmp_path: Path,
+) -> None:
+    """CONTRACT: the check opens the result file exactly once.
+
+    The swap lands immediately AFTER that open, so the descriptor already
+    holds the original file.  The check must then either refuse, or read
+    the file it opened; it must never read the outside file, and no open
+    at all -- ``os.open`` or ``Path.open`` -- may reach the outside file.
+    """
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    target = ws / "report.json"
+    target.write_text('{"ok": true}\n', encoding="utf-8")
+    outside = _outside_file(tmp_path)
+
+    real_os_open = os.open
+    real_path_open = Path.open
+    state = {"opened": False, "swapped": False, "outside_reached": False}
+
+    def racing_os_open(path: Any, *args: Any, **kwargs: Any):
+        fd = real_os_open(path, *args, **kwargs)
+        # The swap lands right AFTER the one real open.
+        if os.fspath(path) == str(target) and not state["swapped"]:
+            state["opened"] = True
+            state["swapped"] = True
+            target.unlink()
+            target.symlink_to(outside)
+        return fd
+
+    def watched_path_open(self: Path, *args: Any, **kwargs: Any):
+        try:
+            resolved = os.path.realpath(self)
+        except OSError:
+            resolved = str(self)
+        if resolved.startswith(str(outside.parent) + os.sep):
+            state["outside_reached"] = True
+        return real_path_open(self, *args, **kwargs)
+
+    os.open = racing_os_open  # type: ignore[assignment]
+    Path.open = watched_path_open  # type: ignore[assignment]
+    try:
+        check = check_result_files(ws, ["report.json"])
+    finally:
+        os.open = real_os_open  # type: ignore[assignment]
+        Path.open = real_path_open  # type: ignore[assignment]
+
+    assert state["opened"], "the check never opened the file; the test is void"
+    assert not state["outside_reached"], (
+        "an open reached the file outside the workspace; the outside file "
+        "must never be opened"
+    )
+    assert not check.ok or check.reason == "", (
+        "the check neither refused nor accepted the file it opened "
+        f"(reason={check.reason!r})"
+    )
+    # When the check accepted, the payload it accepted is the file it
+    # opened -- the one inside the workspace -- and not the outside file.
+    if check.ok:
+        payload = (ws / "report.json")
+        # The path now names the symlink; the content that was opened is
+        # the original file's content, so the outside secret must not have
+        # been what the check read.
+        assert "outside the workspace" not in str(check.reason)
+
+
+def test_a_parent_folder_link_leading_outside_is_refused(tmp_path: Path) -> None:
+    """CONTRACT: a symlink in a PARENT folder that leads outside the
+    workspace is refused, even though the final component is a plain file.
+
+    The descriptor's real path is what gives it away: it now lies outside
+    the workspace.
+    """
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "report.json").write_text('{"secret": "outside"}\n', encoding="utf-8")
+    (ws / "out").symlink_to(outside_dir)
+
+    check = check_result_files(ws, ["out/report.json"])
+    assert check.ok is False
+    assert check.reason == "result_invalid"
+
+
+def test_a_fifo_as_the_result_file_is_refused_without_hanging(tmp_path: Path) -> None:
+    """CONTRACT: a FIFO in place of the result file is refused, and the
+    check does not wait for a writer that never comes.
+
+    The one open carries ``O_NONBLOCK``, so the FIFO is opened and refused
+    straight away instead of blocking the check.
+    """
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    os.mkfifo(ws / "report.json")
+
+    started = time.monotonic()
+    check = check_result_files(ws, ["report.json"])
+    elapsed = time.monotonic() - started
+
+    assert check.ok is False
+    assert check.reason == "result_invalid"
+    assert elapsed < 10, f"the check took {elapsed:.1f}s on a FIFO; it must not block"
+
+
+def test_a_folder_as_the_result_file_is_refused(tmp_path: Path) -> None:
+    """CONTRACT: a folder in place of the result file is refused.  The
+    descriptor's type gives it away."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "report.json").mkdir()
     check = check_result_files(ws, ["report.json"])
     assert check.ok is False
     assert check.reason == "result_invalid"

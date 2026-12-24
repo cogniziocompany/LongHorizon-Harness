@@ -143,7 +143,7 @@ def _secret():
 
 
 def test_f8_symlink_swapped_in_after_the_lstat_is_not_read_through(tmp_path: Path) -> None:
-    """CONTRACT: "no symlink anywhere in its path". ``Path.open`` is wrapped
+    """CONTRACT: "no symlink anywhere in its path". ``os.open`` is wrapped
     once so that, between the check's own lstat and its own open, the checked
     file becomes a symlink to a file OUTSIDE the workspace. The check must
     then say invalid, not ok."""
@@ -154,21 +154,21 @@ def test_f8_symlink_swapped_in_after_the_lstat_is_not_read_through(tmp_path: Pat
     outside = tmp_path / "outside.json"
     outside.write_text('{"secret": "outside the workspace"}\n', encoding="utf-8")
 
-    real_open = Path.open
+    real_open = os.open
     state = {"swapped": False}
 
-    def racing_open(self: Path, *args: Any, **kwargs: Any):
-        if self == target and not state["swapped"]:
+    def racing_open(path: Any, *args: Any, **kwargs: Any):
+        if os.fspath(path) == str(target) and not state["swapped"]:
             state["swapped"] = True
-            self.unlink()
-            self.symlink_to(outside)
-        return real_open(self, *args, **kwargs)
+            target.unlink()
+            target.symlink_to(outside)
+        return real_open(path, *args, **kwargs)
 
-    Path.open = racing_open  # type: ignore[assignment]
+    os.open = racing_open  # type: ignore[assignment]
     try:
         check = check_result_files(ws, ["report.json"])
     finally:
-        Path.open = real_open  # type: ignore[assignment]
+        os.open = real_open  # type: ignore[assignment]
     assert state["swapped"], "the check never opened the file; probe is void"
     assert not check.ok, (
         "check_result_files said ok for a file that was, at open time, a symlink "
