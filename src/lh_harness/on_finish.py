@@ -666,7 +666,15 @@ def _check_result_files(workspace: Any, result_files: Any) -> ResultCheck:
                 return ResultCheck(ok=False, reason="result_invalid", filename=name)
             if size > RESULT_FILE_MAX_BYTES:
                 return ResultCheck(ok=False, reason="result_invalid", filename=name)
-            if name.endswith(".json"):
+            # easybutt0n-440, review round 3 (comment 8045791959, finding 7):
+            # the suffix is compared CASE-INSENSITIVELY.  It used to be
+            # ``name.endswith(".json")``, which is case-sensitive, so a
+            # result file named ``report.JSON`` was never parsed at all:
+            # broken content in it passed the check and the run ended as a
+            # SUCCESS on a file that is not valid JSON.  The case of a
+            # suffix is not a documented exception -- the contract is "a
+            # .json name must parse", and ``report.JSON`` IS a .json name.
+            if name.lower().endswith(".json"):
                 try:
                     os.lseek(fd, 0, os.SEEK_SET)
                     payload = os.read(fd, RESULT_FILE_MAX_BYTES + 1)

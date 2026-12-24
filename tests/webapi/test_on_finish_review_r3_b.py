@@ -716,3 +716,65 @@ def test_part_b_control_a_damaged_owner_record_still_stops_unreadable(
     )
     assert policy.is_unreadable, policy
     assert policy.read_error.startswith(f"{POLICY_UNREADABLE}: "), policy.read_error
+
+
+# ===========================================================================
+# PART C: the ".json must parse" check is case-sensitive
+# ===========================================================================
+
+
+def test_part_c_finding_an_uppercase_json_suffix_with_broken_content_is_invalid(tmp_path: Path) -> None:
+    """FINDING (RED before the change): the suffix check was CASE-SENSITIVE.
+
+    ``on_finish._check_result_files`` parses a result file whose name ends
+    in ``.json`` -- and it compared the suffix with ``str.endswith(".json")``,
+    which is case-sensitive.  So ``report.JSON`` was never parsed: broken
+    content in it passed the check, and the run ended as a SUCCESS on a file
+    that is not valid JSON.  The review (comment 8045791959, finding 7)
+    calls it exactly that: "report.JSON with broken content -> ok=True".
+
+    The case of a suffix is not a documented exception anywhere: the
+    contract is "a .json name must parse", and a file named ``report.JSON``
+    IS a .json name.
+
+    CONTRACT: the suffix is compared case-INSENSITIVELY, so a broken
+    ``report.JSON`` is ``result_invalid`` -- exactly like a broken
+    ``report.json``.
+    """
+
+    from lh_harness.on_finish import check_result_files
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "report.JSON").write_text('{"broken": ', encoding="utf-8")
+    check = check_result_files(workspace, ["report.JSON"])
+    assert not check.ok, "a file that does not parse passed because of a capital suffix"
+    assert check.reason == "result_invalid", check
+
+
+def test_part_c_control_a_lowercase_json_suffix_with_broken_content_is_invalid(tmp_path: Path) -> None:
+    """CONTROL: the lowercase case is unchanged -- it was already invalid."""
+
+    from lh_harness.on_finish import check_result_files
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "report.json").write_text('{"broken": ', encoding="utf-8")
+    check = check_result_files(workspace, ["report.json"])
+    assert not check.ok and check.reason == "result_invalid", check
+
+
+def test_part_c_control_an_uppercase_json_suffix_that_parses_is_ok(tmp_path: Path) -> None:
+    """CONTROL: an uppercase suffix that DOES parse is a success.
+
+    The fix must not turn a good file into a failure: only the CASE of the
+    suffix is compared differently, nothing else.
+    """
+
+    from lh_harness.on_finish import check_result_files
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "report.JSON").write_text("[1, 2]", encoding="utf-8")
+    check = check_result_files(workspace, ["report.JSON"])
+    assert check.ok, check
