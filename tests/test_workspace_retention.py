@@ -150,6 +150,13 @@ def _isolate_from_worker_scratch(tmp_path_factory: pytest.TempPathFactory) -> An
     this module spawns (``git``): a child that inherits the worker's scratch
     tree would otherwise resolve ``git``'s own temp files inside harness-owned
     territory.  The names are cleared, never valued.
+
+    EVERY piece of ambient state this fixture touches is restored in the
+    ``finally`` block below -- the three temp variables (with their previous
+    values, or their previous absence) and pytest's ``_basetemp`` -- so the
+    isolation cannot leak into the modules that run after this one.  The
+    temporary base is per-PID, so two runs of this suite on the same machine
+    cannot collide on the same directory.
     """
 
     import tempfile
@@ -157,24 +164,39 @@ def _isolate_from_worker_scratch(tmp_path_factory: pytest.TempPathFactory) -> An
     ambient = Path(tempfile.gettempdir())
     if not _harness_owned(ambient):
         # Clean shell: pytest's own base is already outside harness-owned
-        # territory.  Nothing to isolate.
+        # territory.  Nothing to isolate, nothing to restore.
         yield
         return
 
-    base = _neutral_temp_parent() / "lh-harness-retention-tests"
+    # Per-PID base directory: two concurrent or repeated runs of this suite
+    # on one machine must never share a base directory.
+    base = _neutral_temp_parent() / f"lh-harness-retention-tests-{os.getpid()}"
     base.mkdir(parents=True, exist_ok=True)
     # ``_basetemp`` is the lazily-resolved base pytest's TempPathFactory
     # caches; setting it before the first ``tmp_path`` in this module is
     # created moves every per-test directory under ``base``.
+    previous_basetemp = tmp_path_factory._basetemp  # noqa: SLF001
     tmp_path_factory._basetemp = base  # noqa: SLF001
 
     # Children (the git probes) must not inherit the worker's scratch tree.
-    for name in ("TMPDIR", "TEMP", "TMP"):
+    # Remember each name's previous value (or its absence) so it can be put
+    # back exactly as it was.
+    temp_names = ("TMPDIR", "TEMP", "TMP")
+    previous_env = {name: os.environ.get(name) for name in temp_names}
+    for name in temp_names:
         os.environ.pop(name, None)
 
     try:
         yield
     finally:
+        # Restore every piece of ambient state this fixture touched, so the
+        # isolation cannot leak into the modules that run after this one.
+        for name, value in previous_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        tmp_path_factory._basetemp = previous_basetemp  # noqa: SLF001
         # Leave nothing of ours behind in the shared temp location.
         shutil.rmtree(base, ignore_errors=True)
 
