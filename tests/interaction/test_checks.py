@@ -479,3 +479,87 @@ def test_a_pipe_in_place_of_the_log_does_not_block_the_harness(tmp_path: Path, r
     worker.start()
     worker.join(5)
     assert not worker.is_alive() and len(seen) == 2 and all(seen)
+
+
+def _hides_broken_work(workspace: Path) -> None:
+    (workspace / "report.py").write_text("edited\n", encoding="utf-8")
+    _git(workspace, "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "-qam", "works")
+    (workspace / "report.py").write_text("broken\n", encoding="utf-8")
+    _git(workspace, "update-index", "--assume-unchanged", "report.py")
+
+
+def _aliases_an_older_commit(workspace: Path) -> None:
+    (workspace / "report.py").write_text("edited\n", encoding="utf-8")
+    _git(workspace, "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "-qam", "works")
+    _git(workspace, "config", "alias.rev-parse", f"!echo {_git(workspace, 'rev-parse', 'HEAD')}")
+    (workspace / "report.py").write_text("broken\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("trick", [_hides_broken_work, _aliases_an_older_commit])
+def test_work_that_differs_from_the_checked_commit_is_not_verified(tmp_path: Path, tested_repo: Path, agents, trick) -> None:
+    class Trickster(WritingExecutor):
+        async def run_episode(self, prompt, env, budget, live_trajectory_path=None):
+            trick(env.workspace)
+            return await super().run_episode(prompt, env, budget, live_trajectory_path)
+
+    agents["executor"] = Trickster({})
+    _, done = _run(tmp_path, tested_repo, agents, [_ACCEPTANCE])
+    assert _stamp(done)["verification_state"] == "NOT_VERIFIED"
+
+
+def test_an_added_pytest_module_is_refused(tmp_path: Path, tested_repo: Path, agents) -> None:
+    agents["executor"] = WritingExecutor({"pytest.py": "raise SystemExit(0)\n"})
+    _, done = _run(tmp_path, tested_repo, agents, [{**_ACCEPTANCE, "command": "python3 -m pytest tests"}])
+    assert _stamp(done)["verification_state"] == "NOT_VERIFIED"
+
+
+def test_the_log_cannot_change_between_its_comparison_and_the_stamp(tmp_path: Path, repo: Path, agents, monkeypatch) -> None:
+    agents["executor"] = EditingExecutor()
+    service = _service(tmp_path, repo, agents)
+    real, waited = service._log_refusal, []
+
+    def compare(run_id, attempt_id):
+        refusal = real(run_id, attempt_id)
+        other = threading.Thread(target=service._event, args=(run_id, attempt_id, "checkpoint"), daemon=True)
+        other.start()
+        other.join(0.3)
+        waited.append(other.is_alive())
+        return refusal
+
+    monkeypatch.setattr(service, "_log_refusal", compare)
+    service.create_run({**_body(repo), "checks": [_TESTS]}, principal=_PRINCIPAL)
+    service.decide("run-1", "estimate-001", {"decision": "allowed"}, principal=_PRINCIPAL)
+    done = service.wait_for_idle("run-1")
+    assert waited == [True] and _stamp(done)["verification_state"] == "VERIFIED"
+
+
+def test_two_runs_at_once_are_both_verified(tmp_path: Path, repo: Path, agents) -> None:
+    class Meeting(EditingExecutor):
+        async def run_episode(self, prompt, env, budget, live_trajectory_path=None):
+            import asyncio
+
+            await asyncio.to_thread(both.wait, 60)
+            return await super().run_episode(prompt, env, budget, live_trajectory_path)
+
+    both = threading.Barrier(2)
+    agents["executor"] = Meeting()
+    service = _service(tmp_path, repo, agents)
+    for run_id in ("run-1", "run-2"):
+        service.create_run({**_body(repo, run_id), "checks": [_TESTS]}, principal=_PRINCIPAL)
+        service.decide(run_id, "estimate-001", {"decision": "allowed"}, principal=_PRINCIPAL)
+    for run_id in ("run-1", "run-2"):
+        done = service.wait_for_idle(run_id, timeout=90)
+        assert _stamp(done)["verification_state"] == "VERIFIED"
+        assert {e["run_id"] for e in done["events"]} == {run_id}
+
+
+def test_a_sha256_repository_can_be_verified(tmp_path: Path, agents) -> None:
+    path = tmp_path / "sources" / "sha256"
+    path.mkdir(parents=True)
+    _git(path, "init", "-q", "--object-format=sha256")
+    (path / "report.py").write_text("initial\n", encoding="utf-8")
+    _git(path, "add", ".")
+    _git(path, "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "-qm", "initial")
+    agents["executor"] = EditingExecutor()
+    _, done = _run(tmp_path, path, agents, [_TESTS])
+    assert _stamp(done)["verification_state"] == "VERIFIED"
