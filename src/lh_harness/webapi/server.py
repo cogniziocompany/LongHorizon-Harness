@@ -46,6 +46,7 @@ from ..caller_auth import (
     caller_configs_or_defaults,
     captured_secret,
     compute_signature,
+    emit_caller_audit,
     emit_refusal_audit,
     enqueue_rate_violation,
     header_names,
@@ -2263,6 +2264,11 @@ def create_app(
         a refusal still raises, and an authorized end returns the name that
         checked out.  ``None`` means "this enqueue does not ask for an end",
         so nothing is stamped.
+
+        easybutt0n-440 (finding 5): a REFUSED "end" leaves a denied audit
+        record, so an operator can see who tried to use "end" and was turned
+        away.  The event carries the caller, the tool and the decision only
+        -- never the task text and never a secret.
         """
         from ..on_finish import OnFinishError, authorize_end_headers
 
@@ -2285,11 +2291,47 @@ def create_app(
         except OnFinishError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
         if verified is None:
+            # easybutt0n-440 (finding 5): the refusal is audited BEFORE the
+            # 403 is raised, so the record exists even though the request
+            # ends in an error.  The caller is the VERIFIED name -- "anon"
+            # when the request carried no verifiable identity at all, since
+            # an unverified claim is not an identity.
+            emit_refusal_audit(
+                runs_root,
+                caller=ANON_CALLER,
+                tool="harness_enqueue_task",
+                run_id=None,
+            )
             raise HTTPException(
                 status_code=403,
                 detail=f"on_finish='end' refused: {reason}",
             )
         return verified
+
+    def _audit_authorized_end(queue_id: str, verified: str | None) -> None:
+        """Record an AUTHORIZED ``on_finish = "end"`` enqueue (finding 5).
+
+        An operator must be able to see WHO used "end", so an authorized
+        end leaves one audit record naming the verified caller, the tool and
+        the queue id it created.  The event carries the identity, the tool
+        and the decision only -- never the task text and never a secret.
+
+        The record is emitted AFTER the entry is created, because the queue
+        id is the store's to assign.  An enqueue that does not ask for an
+        "end" has no verified name and leaves no record at all.
+        """
+        if verified is None:
+            return
+        emit_caller_audit(
+            runs_root,
+            {
+                "caller": verified,
+                "tool": "harness_enqueue_task",
+                "run_id": queue_id,
+                "queue_id": queue_id,
+                "decision": "authorized",
+            },
+        )
 
     def _run_control_caller(request: Request) -> str | None:
         """401/403 gate for the overseer-only REST run-control routes.
@@ -2720,6 +2762,9 @@ def create_app(
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
+            # easybutt0n-440 (finding 5): an authorized "end" is audited once,
+            # after the store assigned the queue id.
+            _audit_authorized_end(entry.queue_id, end_verified)
             return {"ok": True, "queue_id": entry.queue_id, "requested_by": caller}
         # Scoping OFF (no [callers] configured): the store's own contract
         # (task 233) validates the client-supplied requested_by.  No verified
@@ -2767,6 +2812,11 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        # easybutt0n-440 (finding 5): an authorized "end" is audited once,
+        # after the store assigned the queue id.  The scoping-OFF branch is
+        # the one that matters here: with no [callers] table the "end" list
+        # is the only identity there is, and it is verified.
+        _audit_authorized_end(entry.queue_id, end_verified)
         return {"ok": True, "queue_id": entry.queue_id}
 
     @app.post("/api/queue/drain")

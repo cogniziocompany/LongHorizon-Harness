@@ -1,5 +1,5 @@
-"""easybutt0n-440: the executor's own tests for Part A (finding 8) and
-Part B (finding 4).
+"""easybutt0n-440: the executor's own tests for Part A (finding 8),
+Part B (finding 4) and Part C (finding 5).
 
 The reviewer's probes live in ``test_on_finish_review_r3_probes_a.py`` and
 are never edited.  This file holds the tests the fix job wrote for itself.
@@ -24,10 +24,16 @@ the reviewer's controls, and they are covered by the project's own
 Each test runs under a timeout mark and each file carries its own SIGALRM
 guard, so a hung test fails instead of hanging, with or without the
 pytest-timeout plugin.
+
+Part C (finding 5) adds the audit-event tests: an authorized "end" and a
+refused "end" each leave EXACTLY ONE record, on the REST and on the MCP
+path, and the record carries the verified name, the queue id and the
+decision -- never a secret and never the task text.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import signal
@@ -729,3 +735,228 @@ def test_b_mcp_client_cannot_assert_the_claimed_field(tmp_path: Path) -> None:
     assert out.get("ok") is False, out
     assert out.get("code") == 400, out
     assert "requested_by_claimed" in out["error"]
+
+
+# ===========================================================================
+# Part C -- finding 5: NO audit event was written for an authorized end or
+# for a refused one, so no operator could see who used "end".
+#
+# The reviewer's probes cover the REST pair (an authorized end leaves a
+# record naming the verified caller; a refused end leaves a denied record).
+# These tests add the halves around them: the EXACT count is one (not zero
+# and not two), the record carries the queue id and the decision, the MCP
+# path is audited too, and the event carries no secret and no task text.
+# ===========================================================================
+
+
+def _audit_records(runs_root: Path) -> list[dict[str, Any]]:
+    """The audit sink: ``<runs_root>/queue/caller_audit.jsonl``."""
+    path = runs_root / "queue" / "caller_audit.jsonl"
+    if not path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        raw = raw.strip()
+        if raw:
+            try:
+                out.append(json.loads(raw))
+            except ValueError:
+                pass
+    return out
+
+
+def test_c_rest_authorized_end_leaves_exactly_one_audit_record(tmp_path: Path) -> None:
+    """CONTRACT: an authorized "end" leaves EXACTLY ONE audit record -- one,
+    so an operator can count the uses of "end" -- and it names the verified
+    caller, the tool, the queue id it created and the decision."""
+    client = _client(tmp_path)
+    resp = client.post(
+        "/api/queue",
+        json=_payload(),
+        headers={**_sig(), "Authorization": f"Bearer {BEARER}"},
+    )
+    assert resp.status_code == 200, resp.text
+    queue_id = resp.json()["queue_id"]
+    records = _audit_records(_runs_root(tmp_path))
+    assert len(records) == 1, (
+        f"an authorized 'end' left {len(records)} audit records, expected exactly 1: "
+        f"{records!r}"
+    )
+    record = records[0]
+    assert record.get("caller") == CONNECTOR, record
+    assert record.get("tool") == "harness_enqueue_task", record
+    assert record.get("queue_id") == queue_id, record
+    assert record.get("run_id") == queue_id, record
+    assert record.get("decision") == "authorized", record
+
+
+def test_c_rest_refused_end_leaves_exactly_one_denied_record(tmp_path: Path) -> None:
+    """CONTRACT: a refused "end" leaves EXACTLY ONE denied record, and it
+    names the tool and the decision."""
+    client = _client(tmp_path)
+    resp = client.post(
+        "/api/queue",
+        json=_payload(),
+        headers={"Authorization": f"Bearer {BEARER}"},
+    )
+    assert resp.status_code == 403, resp.text
+    records = _audit_records(_runs_root(tmp_path))
+    assert len(records) == 1, (
+        f"a refused 'end' left {len(records)} audit records, expected exactly 1: "
+        f"{records!r}"
+    )
+    record = records[0]
+    assert record.get("decision") == "denied", record
+    assert record.get("tool") == "harness_enqueue_task", record
+
+
+def test_c_rest_refused_end_names_the_unverified_caller_as_anon(tmp_path: Path) -> None:
+    """CONTRACT: the refused record names the VERIFIED identity.  A request
+    that carried no verifiable identity has none, so the record says "anon"
+    -- an unverified claim is never recorded as if it were an identity."""
+    client = _client(tmp_path)
+    resp = client.post(
+        "/api/queue",
+        json=_payload(),
+        headers={"Authorization": f"Bearer {BEARER}"},
+    )
+    assert resp.status_code == 403, resp.text
+    records = _audit_records(_runs_root(tmp_path))
+    assert [r.get("caller") for r in records] == ["anon"], records
+
+
+def test_c_rest_audit_event_carries_no_secret_and_no_task_text(tmp_path: Path) -> None:
+    """CONTRACT: the event names who and what -- never the secret that
+    proved it and never the text of the task."""
+    secret = os.environ[_caller_secret_env(CONNECTOR)]
+    client = _client(tmp_path)
+    resp = client.post(
+        "/api/queue",
+        json=_payload(task="THE SECRET TASK TEXT"),
+        headers={**_sig(), "Authorization": f"Bearer {BEARER}"},
+    )
+    assert resp.status_code == 200, resp.text
+    records = _audit_records(_runs_root(tmp_path))
+    assert len(records) == 1, records
+    blob = json.dumps(records[0], sort_keys=True)
+    assert secret not in blob, f"the audit event carries the caller's secret: {blob}"
+    assert "THE SECRET TASK TEXT" not in blob, f"the audit event carries the task text: {blob}"
+
+
+def test_c_mcp_authorized_end_leaves_exactly_one_audit_record(tmp_path: Path) -> None:
+    """CONTRACT: the same, through the MCP tool -- one record, naming the
+    verified caller and the queue id it created."""
+    root = _runs_root(tmp_path)
+    _write_config(root, CONFIG)
+    store = QueueStore(root)
+    ts = str(int(time.time()))
+    secret = os.environ[_caller_secret_env(CONNECTOR)]
+    out = dispatch(
+        "harness_enqueue_task",
+        {
+            "name": "r3-part-c-mcp",
+            "task": "do the work",
+            "workspace": "./workspace",
+            "requested_by": "whoever",
+            "requester": {
+                "kind": "service",
+                "name": "probe",
+                "host": "probe.local",
+                "session_id": "s-r3c",
+                "cwd": "/tmp",
+            },
+            "on_finish": "end",
+            "result_files": ["report.json"],
+            "caller": CONNECTOR,
+            "caller_ts": ts,
+            "caller_sig": compute_signature(CONNECTOR, ts, secret),
+        },
+        queue_store=store,
+        registry=None,
+        supervisor=None,
+        auth_token=None,
+        request_token=None,
+    )
+    assert out.get("ok"), out
+    records = _audit_records(root)
+    assert len(records) == 1, (
+        f"an authorized MCP 'end' left {len(records)} audit records, "
+        f"expected exactly 1: {records!r}"
+    )
+    record = records[0]
+    assert record.get("caller") == CONNECTOR, record
+    assert record.get("tool") == "harness_enqueue_task", record
+    assert record.get("queue_id") == out["queue_id"], record
+    assert record.get("decision") == "authorized", record
+
+
+def test_c_mcp_refused_end_leaves_exactly_one_denied_record(tmp_path: Path) -> None:
+    """CONTRACT: a refused MCP "end" leaves EXACTLY ONE denied record."""
+    root = _runs_root(tmp_path)
+    _write_config(root, CONFIG)
+    store = QueueStore(root)
+    out = dispatch(
+        "harness_enqueue_task",
+        {
+            "name": "r3-part-c-mcp-refused",
+            "task": "do the work",
+            "workspace": "./workspace",
+            "requested_by": "whoever",
+            "requester": {
+                "kind": "service",
+                "name": "probe",
+                "host": "probe.local",
+                "session_id": "s-r3c",
+                "cwd": "/tmp",
+            },
+            "on_finish": "end",
+            "result_files": ["report.json"],
+        },
+        queue_store=store,
+        registry=None,
+        supervisor=None,
+        auth_token=None,
+        request_token=None,
+    )
+    assert out.get("ok") is False, out
+    assert out.get("code") == 403, out
+    records = _audit_records(root)
+    assert len(records) == 1, (
+        f"a refused MCP 'end' left {len(records)} audit records, "
+        f"expected exactly 1: {records!r}"
+    )
+    assert records[0].get("decision") == "denied", records[0]
+    assert records[0].get("tool") == "harness_enqueue_task", records[0]
+
+
+def test_c_an_enqueue_without_an_end_leaves_no_audit_record(tmp_path: Path) -> None:
+    """CONTRACT: only an "end" is audited.  An ordinary enqueue has no
+    verified end identity and leaves the audit file exactly as it was."""
+    client = _client(tmp_path)
+    resp = client.post(
+        "/api/queue",
+        json=_payload(on_finish="ask", name="r3-part-c-plain"),
+        headers={"Authorization": f"Bearer {BEARER}"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert _audit_records(_runs_root(tmp_path)) == [], (
+        "an enqueue without an 'end' left an audit record"
+    )
+
+
+def test_c_a_refused_end_records_the_refusal_only_once(tmp_path: Path) -> None:
+    """CONTRACT: one refused end is ONE record.  The refusal is audited at
+    the point of refusal, not again by the caller or the route."""
+    client = _client(tmp_path)
+    for index in range(2):
+        resp = client.post(
+            "/api/queue",
+            json=_payload(name=f"r3-part-c-twice-{index}"),
+            headers={"Authorization": f"Bearer {BEARER}"},
+        )
+        assert resp.status_code == 403, resp.text
+    records = _audit_records(_runs_root(tmp_path))
+    assert len(records) == 2, (
+        f"two refused ends left {len(records)} audit records, expected 2: {records!r}"
+    )
+    assert all(r.get("decision") == "denied" for r in records), records

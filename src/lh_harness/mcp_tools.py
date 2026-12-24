@@ -1492,6 +1492,11 @@ def _check_end_authorization(
     ``requested_by`` instead of the client's own text.  The verified name is
     never dropped: a refusal still returns its envelope, and an authorized
     end returns the name that checked out.
+
+    easybutt0n-440 (finding 5): a REFUSED "end" leaves a denied audit
+    record, so an operator can see who tried to use "end" and was turned
+    away.  The event carries the caller, the tool and the decision only --
+    never the task text and never a secret.
     """
     from .on_finish import OnFinishError, authorize_end
 
@@ -1517,6 +1522,17 @@ def _check_end_authorization(
     except OnFinishError as exc:
         return {"ok": False, "error": str(exc), "code": 422}, None
     if verified is None:
+        # easybutt0n-440 (finding 5): the refusal is audited BEFORE the
+        # refusal envelope is returned, so the record exists even though the
+        # request ends in an error.  The caller is the VERIFIED name --
+        # "anon" when the request carried no verifiable identity at all,
+        # since an unverified claim is not an identity.
+        emit_refusal_audit(
+            runs_root,
+            caller=ANON_CALLER,
+            tool="harness_enqueue_task",
+            run_id=None,
+        )
         return {
             "ok": False,
             "error": f"on_finish='end' refused: {reason}",
@@ -1674,6 +1690,24 @@ def _enqueue(
         return {"ok": False, "error": exc.detail, "code": exc.status_code}
     except ValueError as exc:
         return {"ok": False, "error": str(exc), "code": 422}
+    # easybutt0n-440 (finding 5): an authorized "end" leaves ONE audit record
+    # naming the verified caller and the queue id it created, so an operator
+    # can see who used "end".  The event carries the identity, the tool and
+    # the decision only -- never the task text and never a secret.  An
+    # enqueue that does not ask for an "end" has no verified name and leaves
+    # no record at all.  The record is emitted after the store assigned the
+    # queue id.
+    if end_verified is not None:
+        emit_caller_audit(
+            getattr(queue_store, "runs_root", None),
+            {
+                "caller": end_verified,
+                "tool": "harness_enqueue_task",
+                "run_id": entry.queue_id,
+                "queue_id": entry.queue_id,
+                "decision": "authorized",
+            },
+        )
     result: dict[str, Any] = {"ok": True, "queue_id": entry.queue_id, "status": entry.status}
     warnings = _contention_warnings(
         entry.workspace,
