@@ -221,6 +221,7 @@ def _end_without_asking(
     outcome: str,
     context: dict[str, Any],
     extra_message: str = "",
+    note: str = "",
 ) -> dict[str, Any]:
     """End a run that was told to finish without asking (easybutt0n-440).
 
@@ -236,6 +237,13 @@ def _end_without_asking(
 
     Exactly ONE run-log event is written: ``finished_without_asking`` with
     the trigger, the outcome and the reason.
+
+    ``note`` is the operator note the hook drained at its top.  The hook
+    drains the notes before it knows which way the run will end, so on this
+    path the note used to be taken off the bus and delivered to NOBODY: the
+    decision carried a literal empty ``instructions`` and the event carried
+    nothing about it (review round 3, comment 8045791959, finding 9).  The
+    note now reaches the decision's instructions and the event.
     """
     from ..on_finish import check_result_files
 
@@ -264,13 +272,19 @@ def _end_without_asking(
         "reason": reason,
         "on_finish": "end",
         "result_files": list(result_files),
+        # The operator note the hook drained: it is not delivered to a
+        # person here, so the run log is where it is kept.
+        "note": note,
     }
     _emit_finished_without_asking(state, payload)
 
     decision: dict[str, Any] = {
         # "stop" ends the run here: no extra round, no question, no approval.
         "action": "stop",
-        "instructions": "",
+        # The drained operator note reaches the decision instead of being
+        # dropped on the floor (review round 3, finding 9).  It is empty
+        # when no note was pending, exactly as before.
+        "instructions": note,
         "extra_rounds": 0,
         "reason": reason,
         # The two facts the manager needs to write the run's report: the run
@@ -371,6 +385,12 @@ def make_human_hook(
                 outcome=outcome,
                 context=context,
                 extra_message=extra_message,
+                # The operator notes this hook drained at its top are handed
+                # to the decision and to the event: on this path there is no
+                # approval for a person to read them in, so dropping them
+                # would lose what the operator typed (review round 3,
+                # comment 8045791959, finding 9).
+                note="\n".join(injections),
             )
 
         spec = _TRIGGERS[kind]

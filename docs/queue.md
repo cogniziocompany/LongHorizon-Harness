@@ -673,8 +673,9 @@ inside the workspace, with no symlink anywhere in the path, non-empty, at most
 
 The other four gate triggers — `max_rounds`, `needs_input`, `needs_human` and
 `repeated_failure` — end the run `failed` with the trigger as the reason, with
-no extra round and no invented answer. Operator notes and a manual stop are
-unchanged.
+no extra round and no invented answer. A manual stop is unchanged, and an
+operator note typed before the end reaches the run's decision and its
+`finished_without_asking` event instead of being dropped.
 
 None of these seven reasons is ever retried: a run that ended this way never
 creates a successor entry, even when a result file is named

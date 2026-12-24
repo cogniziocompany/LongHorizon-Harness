@@ -858,3 +858,214 @@ def test_part_d_control_an_empty_segment_is_still_refused() -> None:
 
     with pytest.raises(ValueError):
         validate_result_files(["a//b"])
+
+
+# ===========================================================================
+# PART E: the operator note is drained at the top of the hook and then
+# reaches nobody on the "end" path
+# ===========================================================================
+
+
+def _part_e_state(tmp_path: Path):
+    """A dashboard state whose control bus can carry an operator note."""
+
+    from lh_harness.dashboard.state import DashboardState
+
+    log_dir = tmp_path / "lh_harness"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    return DashboardState(log_dir, task="t", control_enabled=True)
+
+
+def _part_e_context(outcome: str = "completed") -> dict[str, Any]:
+    return {
+        "outcome": outcome,
+        "reached_max": False,
+        "round_index": 1,
+        "rounds": [],
+    }
+
+
+def _part_e_end_hook(state, workspace: Path):
+    """A hook over an ``on_finish="end"`` policy with one good result file."""
+
+    from lh_harness.dashboard.gate import make_human_hook
+    from lh_harness.on_finish import FinishPolicy
+
+    (workspace / "out").mkdir(parents=True, exist_ok=True)
+    (workspace / "out" / "report.json").write_text("{}", encoding="utf-8")
+    return make_human_hook(
+        state,
+        poll_interval=0.01,
+        finish_policy=FinishPolicy(
+            mode="end",
+            result_files=("out/report.json",),
+            workspace=str(workspace),
+        ),
+    )
+
+
+def _part_e_events(state) -> list[dict[str, Any]]:
+    """The run-log events the dashboard wrote."""
+
+    from lh_harness.dashboard.gate import FINISHED_WITHOUT_ASKING_EVENT
+
+    path = state.role_dir / "events.jsonl"
+    if not path.exists():
+        return []
+    records: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            parsed = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            records.append(parsed)
+    return [
+        record
+        for record in records
+        if record.get("event") == FINISHED_WITHOUT_ASKING_EVENT
+        or record.get("type") == FINISHED_WITHOUT_ASKING_EVENT
+    ]
+
+
+def test_part_e_finding_the_end_path_hands_the_operator_note_to_the_decision(
+    tmp_path: Path,
+) -> None:
+    """FINDING (RED before the change): a note typed before the end reached
+    NOBODY.
+
+    ``make_human_hook`` drains the queued operator notes at the top of the
+    hook -- ``state.drain_injections()`` -- and then, on the "end" branch,
+    builds its decision through ``_end_without_asking``, which set
+    ``instructions`` to a literal empty string.  The note was taken off the
+    bus and delivered to no one: the run ended and the note was gone.
+
+    The review (comment 8045791959, finding 9) says exactly that: "operator
+    notes are drained at the top of the hook and both end branches build
+    their decision with empty instructions, so a note typed before the end
+    reaches nobody and is recorded nowhere".
+
+    CONTRACT: on the "end" path the drained note reaches the decision's
+    ``instructions``.
+    """
+
+    import asyncio
+
+    state = _part_e_state(tmp_path)
+    note = "Paxton: ship it, but mention the migration."
+    assert state.add_injection(note) is True
+    hook = _part_e_end_hook(state, tmp_path / "ws")
+
+    decision = asyncio.run(hook(_part_e_context(outcome="completed")))
+
+    assert decision["action"] == "stop", decision
+    assert note in (decision.get("instructions") or ""), (
+        "the operator note was drained and not delivered: "
+        f"instructions={decision.get('instructions')!r}"
+    )
+
+
+def test_part_e_finding_the_end_path_records_the_operator_note(tmp_path: Path) -> None:
+    """FINDING (RED before the change): the note was recorded NOWHERE.
+
+    A note that is not delivered is at least recorded.  The one event the
+    end path writes -- ``finished_without_asking`` -- held the trigger, the
+    outcome, the reason and the result files, and nothing about the note.
+
+    CONTRACT: the ``finished_without_asking`` event carries the note.
+    """
+
+    import asyncio
+
+    state = _part_e_state(tmp_path)
+    note = "Paxton: ship it, but mention the migration."
+    state.add_injection(note)
+    hook = _part_e_end_hook(state, tmp_path / "ws")
+
+    asyncio.run(hook(_part_e_context(outcome="completed")))
+
+    events = _part_e_events(state)
+    assert len(events) == 1, events
+    payload = events[0].get("payload") or events[0]
+    assert note in str(payload.get("note") or ""), (
+        "the operator note is recorded nowhere on the end path: " f"{payload!r}"
+    )
+
+
+def test_part_e_control_the_end_path_still_ends_the_run(tmp_path: Path) -> None:
+    """CONTROL: the fix does not turn the end path into an ask.
+
+    The run still ends: the action is "stop", the outcome is "done" (the
+    result file checks out), no extra round is granted and no approval is
+    opened -- the note is delivered, and the run still ends.
+    """
+
+    import asyncio
+
+    state = _part_e_state(tmp_path)
+    state.add_injection("a note")
+    hook = _part_e_end_hook(state, tmp_path / "ws")
+
+    decision = asyncio.run(hook(_part_e_context(outcome="completed")))
+
+    assert decision["action"] == "stop", decision
+    assert decision["extra_rounds"] == 0, decision
+    assert decision["finished_without_asking"] is True, decision
+    assert decision["end_outcome"] == "done", decision
+    assert state.list_approvals() == []
+
+
+def test_part_e_control_the_end_path_with_no_note_is_unchanged(tmp_path: Path) -> None:
+    """CONTROL: with no note pending the end path is exactly as before --
+    empty instructions, one event, and the run ends done."""
+
+    import asyncio
+
+    state = _part_e_state(tmp_path)
+    hook = _part_e_end_hook(state, tmp_path / "ws")
+
+    decision = asyncio.run(hook(_part_e_context(outcome="completed")))
+
+    assert decision["action"] == "stop", decision
+    assert decision["instructions"] == "", decision
+    assert decision["end_outcome"] == "done", decision
+    events = _part_e_events(state)
+    assert len(events) == 1, events
+    payload = events[0].get("payload") or events[0]
+    assert payload["trigger"] == "completed", payload
+    assert payload["outcome"] == "done", payload
+    assert payload["on_finish"] == "end", payload
+    assert payload["result_files"] == ["out/report.json"], payload
+
+
+def test_part_e_control_the_ask_path_carries_the_note(tmp_path: Path) -> None:
+    """CONTROL: the ask path is unchanged -- it asks, and the note is
+    delivered in the decision's instructions, exactly as before."""
+
+    import asyncio
+
+    from lh_harness.dashboard.gate import make_human_hook
+
+    state = _part_e_state(tmp_path)
+    note = "Paxton: ship it, but mention the migration."
+    assert state.add_injection(note) is True
+    hook = make_human_hook(state, poll_interval=0.01)  # the default asks
+
+    async def _drive() -> dict[str, Any]:
+        task = asyncio.ensure_future(hook(_part_e_context(outcome="blocked")))
+        approvals: list[dict[str, Any]] = []
+        for _ in range(500):
+            await asyncio.sleep(0.01)
+            approvals = [a for a in state.list_approvals() if a.get("status") == "pending"]
+            if approvals:
+                break
+        assert approvals, "the ask path never opened an approval"
+        assert state.resolve_approval(str(approvals[0]["approval_id"]), action="stop") is True
+        return await asyncio.wait_for(task, 5)
+
+    decision = asyncio.run(_drive())
+    assert decision["action"] == "stop", decision
+    assert note in (decision.get("instructions") or ""), decision
