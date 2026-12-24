@@ -324,14 +324,24 @@ def test_the_pg_store_finds_the_end_reason_in_each_part(
     assert "not retryable" in str(excinfo.value)
 
 
+@pytest.mark.parametrize(
+    "text",
+    [STALLED_MAX_ROUNDS, RATE_LIMIT_MAX_ROUNDS, RESULT_MISSING_429],
+)
 def test_the_pg_store_writes_no_successor_for_a_joined_end_reason(
-    tmp_path: Path,
+    tmp_path: Path, text: str
 ) -> None:
-    """No INSERT of a successor entry happens for a joined end reason."""
+    """No INSERT of a successor entry happens for a joined end reason.
+
+    ALL THREE of the reviewer's texts: the Postgres store's requeue guard
+    refuses the successor for each of them, so the store creates NO successor
+    row.  The third one names a file that reads like a provider rate limit
+    (``rate_limit_429.json``), which must not make the end look retryable.
+    """
 
     pg, conn, failed = _pg_store_with_entry(tmp_path)
     with pytest.raises(ValueError):
-        pg.requeue(failed.queue_id, STALLED_MAX_ROUNDS)
+        pg.requeue(failed.queue_id, text)
     statements = [sql for cur in conn.cursors for sql in cur.statements]
     assert not any("INSERT" in sql.upper() for sql in statements)
 
@@ -431,10 +441,34 @@ def _write_report(root: Path, run_id: str, report: dict[str, Any]) -> None:
     path.write_text(json.dumps(report), encoding="utf-8")
 
 
+#: The report the launcher reads for each of the three texts.  The launcher
+#: BUILDS the joined cause out of the report's own fields
+#: (``abort_reason | failure_reason | <runtime signals> | run <status>``),
+#: so these are the reports whose joined cause is the reviewer's text.
+_LAUNCHER_REPORTS: dict[str, dict[str, Any]] = {
+    STALLED_MAX_ROUNDS: {
+        "abort_reason": "max_rounds",
+        "failure_reason": "max_rounds",
+        "runtime_signals": [{"signal": "NO_OUTPUT_STALL"}],
+    },
+    RATE_LIMIT_MAX_ROUNDS: {
+        "abort_reason": "max_rounds",
+        "failure_reason": "max_rounds",
+        "runtime_signals": [{"signal": "provider_rate_limit"}],
+    },
+    RESULT_MISSING_429: {
+        "abort_reason": RESULT_MISSING_429,
+        "failure_reason": "",
+        "runtime_signals": [],
+    },
+}
+
+
+@pytest.mark.parametrize("text", list(_LAUNCHER_REPORTS))
 def test_the_launcher_creates_no_successor_for_a_joined_end_reason(
-    tmp_path: Path,
+    tmp_path: Path, text: str
 ) -> None:
-    """The whole chain: a stalled max_rounds run gets NO successor.
+    """The whole chain: a joined end reason gets NO successor.
 
     The report carries the joined cause the launcher builds
     (``abort_reason | failure_reason | <runtime signals> | run <status>``),
@@ -442,6 +476,12 @@ def test_the_launcher_creates_no_successor_for_a_joined_end_reason(
     classify the run as an end reason, mark the entry failed and create NO
     successor -- the contract says a run that ended without asking is never
     retried.
+
+    ALL THREE of the reviewer's texts go through this chain, not only the
+    stalled one: the second one carries a provider rate limit and the third
+    one names a file that reads like a rate limit, and each of them must be
+    recognised as an end reason or the launcher would create a successor for
+    a run that already said it could not do anything more.
     """
 
     from lh_harness.launcher import Launcher
@@ -453,21 +493,13 @@ def test_the_launcher_creates_no_successor_for_a_joined_end_reason(
     supervisor = _FakeSupervisor(root)
     launcher = Launcher(supervisor, store, queue_config=default_queue_config())
 
-    run_id = "run-stalled-max-rounds"
+    run_id = "run-" + text[:16].replace(" ", "_").replace("|", "_").replace(":", "_")
     supervisor.add_run(run_id, "./workspace", status="failed")
     entry = _launched_entry(store, tmp_path, run_id)
 
-    _write_report(
-        root,
-        run_id,
-        {
-            "status": "failed",
-            "completion_satisfied": False,
-            "abort_reason": "max_rounds",
-            "failure_reason": "max_rounds",
-            "runtime_signals": [{"signal": "NO_OUTPUT_STALL"}],
-        },
-    )
+    report = {"status": "failed", "completion_satisfied": False}
+    report.update(_LAUNCHER_REPORTS[text])
+    _write_report(root, run_id, report)
 
     launcher._update_launched_entries({})
 
@@ -481,7 +513,7 @@ def test_the_launcher_creates_no_successor_for_a_joined_end_reason(
         "a run that ended without asking must not get a successor"
     )
     # The durable entry carries the end reason, not the joined text.
-    assert marked.failure_cause == "max_rounds"
+    assert marked.failure_cause == _end_reason_word(text)
 
 
 def test_the_launcher_still_retries_a_plain_provider_stall(tmp_path: Path) -> None:
