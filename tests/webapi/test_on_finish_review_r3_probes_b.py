@@ -677,10 +677,11 @@ def test_f10_control_doubled_separator_is_still_refused() -> None:
 
 
 def test_f10_control_a_trailing_separator_fails_at_run_time(tmp_path: Path) -> None:
-    """CONTROL, and it makes the finding concrete: 'out/' is ACCEPTED at
-    enqueue, and only the run-time check, after the paid rounds, turns it
-    into a failure."""
-    assert validate_result_files(["out/"]) == ["out/"]
+    """CONTROL, and it makes the finding concrete: 'out/' is REFUSED at
+    enqueue (finding 10), and only the run-time check, after the paid rounds,
+    turns it into a failure."""
+    with pytest.raises(ValueError):
+        validate_result_files(["out/"])
     ws = tmp_path / "ws"
     (ws / "out").mkdir(parents=True)
     check = check_result_files(ws, ["out/"])
