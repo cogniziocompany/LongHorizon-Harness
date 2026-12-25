@@ -146,6 +146,8 @@ KNOWN_REQUEST_KEYS = frozenset(
         "time_limit_minutes",
         "gtm_manager",
         "work_origin",
+        "on_finish",
+        "result_files",
     }
 )
 
@@ -282,6 +284,196 @@ def validate_time_limit_minutes(value: Any) -> int | None:
     return value
 
 
+# ------------------------------------------------------------- on_finish --
+# easybutt0n-440: what happens when a run finishes.  "ask" (the default, and
+# the value a missing field takes) opens the "Task complete. Continue the
+# run?" approval and waits for a person -- today's behavior, unchanged.
+# "end" closes the run itself, without an approval.
+ON_FINISH_VALUES = ("ask", "end")
+DEFAULT_ON_FINISH = "ask"
+# result_files: a list of 1..10 workspace-relative paths the run must have
+# produced when it finishes with "end".
+RESULT_FILES_MIN = 1
+RESULT_FILES_MAX = 10
+RESULT_FILES_MAX_CHARS = 200
+# The reasons a run that finished WITHOUT asking can fail with
+# (easybutt0n-440).  They are spelled out HERE rather than imported from
+# ``on_finish`` because that module imports this one: the queue store must be
+# able to recognise a non-retryable end reason without an import cycle.
+# ``on_finish.END_REASONS`` holds the same list and the tests assert that
+# the two agree.
+#
+# ``policy_unreadable`` is the FIXED WORD of a finish policy that could not
+# be read (the store was down, the record was broken, or the entry was
+# gone).  The text that explains it travels AFTER a colon, so the classifier
+# reads the word and never the text -- a free-text reason that said
+# "timeout" or carried a queue id with a "429" in it used to be classified
+# as a RETRYABLE provider fault, and the finished run was queued again as a
+# second paid run.
+ON_FINISH_END_REASONS = (
+    "result_missing",
+    "result_invalid",
+    "max_rounds",
+    "needs_input",
+    "needs_human",
+    "repeated_failure",
+    "policy_unreadable",
+)
+
+
+def _end_reason_word(cause: Any) -> str:
+    """The end-reason word of a failure text, or "" when it is not one.
+
+    The end reasons (easybutt0n-440) are the closed set of ways a run
+    that finished without asking can fail.  The text may carry the offending
+    FILE NAME after a colon (``result_missing: out/report.json``), so the
+    word of a segment must be matched EXACTLY -- a file name that happens to
+    read like a reason (``max_rounds.json``) is not one.
+
+    The text may also be the JOINED text the launcher builds out of the
+    reasons a failed run carries (``abort_reason | failure_reason |
+    <runtime signals> | run <status>``, see
+    ``launcher.py::_reconcile_failure_cause``).  In that text the end reason
+    is in ONE of the pipe-separated parts, not in the first one: a run that
+    stalled once and then ran out of rounds ends with ``max_rounds |
+    max_rounds | NO_OUTPUT_STALL | run failed``, and the end reason must
+    still be found there -- otherwise the run looks like a provider stall
+    and gets retried, which the contract forbids.
+
+    So the text is split on the PIPE sign, and each part is then split on
+    the COLON: every segment of every part is a candidate.  That also
+    covers a text that carries a prefix of its own (``run failed:
+    result_missing: rate_limit_429.json``), where the end reason is the
+    SECOND colon-segment of the FIRST pipe-part.
+    """
+    text = str(cause or "").strip().lower()
+    if not text:
+        return ""
+    for part in text.split("|"):
+        for segment in part.split(":"):
+            word = segment.strip()
+            if word in ON_FINISH_END_REASONS:
+                return word
+    return ""
+
+
+def _is_end_reason(cause: Any) -> bool:
+    """True when a failure text is one of the end reasons."""
+    return bool(_end_reason_word(cause))
+
+
+def validate_on_finish(value: Any) -> str:
+    """``"ask"`` or ``"end"``; a missing field means ``"ask"``.
+
+    Any other value raises ``ValueError`` so the enqueue path's existing 422
+    mapping refuses it -- an unknown value is never stored, and the message
+    names the allowed values.
+    """
+
+    if value is None:
+        return DEFAULT_ON_FINISH
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(
+            "on_finish must be one of: " + ", ".join(ON_FINISH_VALUES)
+        )
+    text = value.strip()
+    if text not in ON_FINISH_VALUES:
+        raise ValueError(
+            "on_finish must be one of: " + ", ".join(ON_FINISH_VALUES)
+        )
+    return text
+
+
+def validate_result_files(value: Any) -> list[str]:
+    """Validate the optional ``result_files`` list.
+
+    ``None`` means the field was not supplied.  A supplied list holds 1..10
+    workspace-RELATIVE paths, each at most 200 characters.  An absolute
+    path, a path containing ``..``, an empty path, a doubled separator (of
+    either kind: ``a//b`` and ``a\\b``), a path that names a FOLDER rather
+    than a file (a trailing separator, ``.``, ``./`` or a ``.`` segment),
+    a too-long path, a too-long list or a non-string entry is refused with
+    a message that names the problem -- never silently dropped.
+
+    The list is REQUIRED when ``on_finish`` is ``"end"``; that check lives in
+    :func:`_normalize_request`, where both fields are visible together.
+    """
+
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("result_files must be a list of workspace-relative paths")
+    if not value:
+        raise ValueError(
+            "result_files must hold between "
+            f"{RESULT_FILES_MIN} and {RESULT_FILES_MAX} paths"
+        )
+    if len(value) > RESULT_FILES_MAX:
+        raise ValueError(
+            f"result_files holds at most {RESULT_FILES_MAX} paths, got {len(value)}"
+        )
+    result: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise ValueError("result_files entries must be strings")
+        text = item.strip()
+        if not text:
+            raise ValueError("result_files entries must not be empty")
+        if len(text) > RESULT_FILES_MAX_CHARS:
+            raise ValueError(
+                f"result_files entries must be at most {RESULT_FILES_MAX_CHARS} characters"
+            )
+        if text.startswith("/") or text.startswith("\\") or os.path.isabs(text):
+            raise ValueError(
+                f"result_files entry {text!r} must be relative to the workspace"
+            )
+        if len(text) > 1 and text[1] == ":":
+            # A Windows drive letter ("C:\\out") is absolute too.
+            raise ValueError(
+                f"result_files entry {text!r} must be relative to the workspace"
+            )
+        parts = text.replace("\\", "/").split("/")
+        if any(part == ".." for part in parts):
+            raise ValueError(
+                f"result_files entry {text!r} must not contain '..'"
+            )
+        # A DOUBLED separator of EITHER kind is refused: "a//b" and "a\\b"
+        # both name an empty path segment, and an empty segment is a path
+        # that resolves ambiguously (the workspace guard would then have to
+        # guess which directory was meant).  Checking the raw text for both
+        # separators -- not only the normalized one -- is what makes a
+        # doubled BACKSLASH visible here.
+        if "//" in text or "\\\\" in text:
+            raise ValueError(
+                f"result_files entry {text!r} must not contain an empty path segment "
+                "(a doubled path separator)"
+            )
+        # A result_files entry names a FILE.  A path that ends in a path
+        # separator ("out/", "a/b/") can only name a FOLDER, and a path that
+        # is "." or "./" -- or that holds a "." segment ("a/./b", "out/.") --
+        # names no file at all.  Such a path used to be accepted here and to
+        # fail only at RUN time, after the paid rounds: the run-time check
+        # finds no file and ends the run "result_invalid", so the rounds were
+        # paid for and the answer was lost.  A shape error is refused at
+        # enqueue, like every other shape error.
+        #
+        # "parts" was built above from the text with BOTH separators folded
+        # to "/", so a trailing separator of either kind leaves an empty
+        # LAST segment, and a "." segment is visible as it is.
+        if parts[-1] == "":
+            raise ValueError(
+                f"result_files entry {text!r} must name a file, not a folder "
+                "(a trailing path separator)"
+            )
+        if any(part == "." for part in parts):
+            raise ValueError(
+                f"result_files entry {text!r} must name a file, not a folder "
+                "(a '.' path segment)"
+            )
+        result.append(text)
+    return result
+
+
 class UnknownQueueFieldError(ValueError):
     """An enqueue body carried keys outside ``KNOWN_REQUEST_KEYS``.
 
@@ -404,6 +596,16 @@ class QueueEntry:
     trio: str
     priority: int
     requested_by: str
+    # easybutt0n-440: the CLIENT's own ``requested_by`` text, kept when the
+    # server stamped a VERIFIED identity into ``requested_by`` instead.  It
+    # happens for exactly one case: an enqueue with ``on_finish = "end"``
+    # whose signature verified as a caller listed in
+    # ``[on_finish].end_allowed``.  ``requested_by`` then holds the VERIFIED
+    # name (the ownership proof) and this field holds what the client
+    # claimed, so the claim is still visible but can never be mistaken for
+    # the proof.  Empty on every other entry, including every entry without
+    # an ``on_finish`` end.
+    requested_by_claimed: str = ""
     # Workspace-guard continuation opt-in (task 201).  ``branch`` names a
     # specific branch to use as-is; ``continue_branch`` accepts whatever branch
     # the workspace currently has checked out.  When either is set the
@@ -480,12 +682,32 @@ class QueueEntry:
     # the column).  RECORD-ONLY: it says where the work came from; it never
     # decides whether the work may run.
     work_origin: dict[str, Any] | None = None
+    # What happens when the run finishes (easybutt0n-440).  ``"ask"`` (the
+    # default, and the value a missing field takes) opens the "Task complete.
+    # Continue the run?" approval and waits for a person -- today's behavior,
+    # unchanged.  ``"end"`` closes the run itself, without an approval.
+    # A legacy entry (an old JSON file written before the field existed, or a
+    # Postgres row written before the column) reads back as ``"ask"``.
+    on_finish: str = DEFAULT_ON_FINISH
+    # The result files the run must have produced when it finishes with
+    # ``on_finish = "end"`` (easybutt0n-440): workspace-relative paths, 1..10
+    # of them, each at most 200 characters.  Empty on every entry that does
+    # not use "end" (and on every legacy entry).
+    result_files: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["created_at"] = self.created_at
         data["updated_at"] = self.updated_at
         data["launched_at"] = self.launched_at
+        # easybutt0n-440: the ONE short line that says why a run will not ask
+        # when it finishes.  It travels with the entry, so the queue view, the
+        # run snapshot and the web run view all show the same thing without
+        # each of them rebuilding it.  The import is lazy: ``on_finish``
+        # imports this module, so a module-level import would be a cycle.
+        from .on_finish import finish_policy_from_entry
+
+        data["finish_policy"] = finish_policy_from_entry(self).summary()
         return data
 
     @classmethod
@@ -500,6 +722,7 @@ class QueueEntry:
             "trio",
             "priority",
             "requested_by",
+            "requested_by_claimed",
             "branch",
             "continue_branch",
             "base_check",
@@ -526,6 +749,8 @@ class QueueEntry:
             "roles",
             "gtm_manager",
             "work_origin",
+            "on_finish",
+            "result_files",
         ):
             if key in data:
                 kwargs[key] = data[key]
@@ -534,6 +759,19 @@ class QueueEntry:
         # back as the default manager, never as "nobody".
         if kwargs.get("gtm_manager") is None:
             kwargs["gtm_manager"] = DEFAULT_GTM_MANAGER
+        # Same for the finish policy (easybutt0n-440): an entry written before
+        # the field existed reads back as "ask" -- today's behavior -- never
+        # as "end" and never as a value that ends the run by accident.
+        if kwargs.get("on_finish") is None:
+            kwargs["on_finish"] = DEFAULT_ON_FINISH
+        if kwargs.get("result_files") is None:
+            kwargs["result_files"] = []
+        # Same for the client's own claimed text (easybutt0n-440): an entry
+        # written before the field existed (old JSON without the key) or a
+        # Postgres row written before the column reads back as "no claim was
+        # kept", never as None.
+        if kwargs.get("requested_by_claimed") is None:
+            kwargs["requested_by_claimed"] = ""
         return cls(**kwargs)
 
 
@@ -894,6 +1132,23 @@ def _validate_requested_by(value: Any) -> str:
     return text
 
 
+def _validate_claimed_requested_by(value: Any) -> str:
+    """Bound the CLIENT's own ``requested_by`` text (easybutt0n-440).
+
+    Unlike ``requested_by`` this field is OPTIONAL and may be empty: it
+    holds what a client claimed, and a client that claimed nothing leaves
+    it empty.  It is bounded by the same 256 characters as the name it
+    shadows, so the stored claim can never be bigger than the field it
+    was moved out of.
+    """
+    if isinstance(value, bool) or not isinstance(value, str):
+        raise ValueError("requested_by_claimed must be a string")
+    text = value.strip()
+    if len(text) > 256:
+        raise ValueError("requested_by_claimed is too long")
+    return text
+
+
 def _bounded(value: Any, *, field: str, max_chars: int, required: bool = False) -> str:
     """Bound a string field to ``max_chars`` (mcp_tools-style, local copy).
 
@@ -1120,7 +1375,12 @@ def _queue_requester_mode() -> str:
     return raw
 
 
-def _normalize_request(body: dict[str, Any], *, settings_runtime: Any = None) -> dict[str, Any]:
+def _normalize_request(
+    body: dict[str, Any],
+    *,
+    settings_runtime: Any = None,
+    requested_by_claimed: str = "",
+) -> dict[str, Any]:
     """Convert a POST /api/queue body into validated launch parameters.
 
     Unknown body keys are rejected (task 233) with an error naming every
@@ -1136,6 +1396,13 @@ def _normalize_request(body: dict[str, Any], *, settings_runtime: Any = None) ->
 
     ``requested_by`` stays required and its caller stamp wins over the block --
     the two are independent proofs.
+
+    ``requested_by_claimed`` (easybutt0n-440, finding 4) is the CLIENT's own
+    ``requested_by`` text, kept aside when the server stamped the VERIFIED
+    identity into ``requested_by`` (an ``on_finish = "end"`` enqueue).  It
+    arrives as a PARAMETER, not as a body key, so a client can never assert
+    it -- the same store-set-only rule ``observed_addr`` and
+    ``verified_caller`` follow.
 
     LHH-QUEUE-HOTRELOAD (R6): ``roles`` as a string keeps its exact legacy
     trio-alias behaviour; a dict form is a per-role configuration validated
@@ -1217,6 +1484,36 @@ def _normalize_request(body: dict[str, Any], *, settings_runtime: Any = None) ->
     else:
         requested_by = _validate_requested_by(requested_by_value)
 
+    # easybutt0n-440: the CLIENT's own ``requested_by`` text, kept aside when
+    # the server stamped the VERIFIED identity into ``requested_by`` (an
+    # ``on_finish = "end"`` enqueue).  Server-set like ``requested_by``
+    # itself, so a client may not assert it: it arrives as a PARAMETER, not
+    # as a body key, and only the layer that stamped the verified name fills
+    # it.  Empty means "no claim was kept" -- the common case, and the case
+    # for every entry without an ``on_finish`` end.
+    claimed_text = _validate_claimed_requested_by(requested_by_claimed)
+
+    # easybutt0n-440: the finish policy.  A missing ``on_finish`` means "ask"
+    # (today's behavior, unchanged); any value other than "ask"/"end" is
+    # refused by ``validate_on_finish`` with the allowed values named.
+    on_finish = validate_on_finish(body.get("on_finish"))
+    result_files = validate_result_files(body.get("result_files"))
+    # "end" is the one mode that needs the result files: a run that closes
+    # itself has to say WHAT it produced, otherwise "finished" would be
+    # unfalsifiable.  The list is REQUIRED here and refused with a message
+    # that names the field -- never stored as an empty list.
+    if on_finish == "end" and not result_files:
+        raise ValueError(
+            "result_files is required when on_finish is 'end' "
+            "(1-10 workspace-relative paths)"
+        )
+    # With "ask" the list is ALLOWED and IGNORED: it is validated (so a
+    # client learns about a bad path either way) and then dropped, so the
+    # stored entry says exactly what will happen -- an "ask" run never looks
+    # at result files.
+    if on_finish != "end":
+        result_files = []
+
     return {
         "name": _validate_name(body.get("name")),
         "task": task_text,
@@ -1230,6 +1527,9 @@ def _normalize_request(body: dict[str, Any], *, settings_runtime: Any = None) ->
         "continue_branch": continue_branch,
         "base_check": _validate_base_check(body.get("base_check")),
         "requested_by": requested_by,
+        # easybutt0n-440: the client's own text, kept aside when the server
+        # stamped the VERIFIED identity into ``requested_by`` above.
+        "requested_by_claimed": claimed_text,
         "dedup_key": _validate_dedup_key(body.get("dedup_key")),
         "requester": requester_block,
         "time_limit_minutes": validate_time_limit_minutes(body.get("time_limit_minutes")),
@@ -1244,6 +1544,11 @@ def _normalize_request(body: dict[str, Any], *, settings_runtime: Any = None) ->
         # validated by ``validate_work_origin``.  It is STORED and PROJECTED
         # only -- no gate, no store, no write path reads it.
         "work_origin": validate_work_origin(body.get("work_origin")),
+        # easybutt0n-440: the finish policy and the files it must produce.
+        # "ask" (the default) keeps today's approval-and-wait behavior;
+        # "end" closes the run itself.
+        "on_finish": on_finish,
+        "result_files": result_files,
     }
 
 
@@ -1599,6 +1904,7 @@ class QueueStore:
         *,
         observed_addr: str | None = None,
         verified_caller: str | None = None,
+        requested_by_claimed: str = "",
         model_fetch: Any = None,
         settings_runtime: Any = None,
     ) -> QueueEntry:
@@ -1635,6 +1941,13 @@ class QueueStore:
         supply them, so the block they land in is never the caller's own
         assertion.
 
+        ``requested_by_claimed`` (easybutt0n-440, finding 4) is the CLIENT's own
+        ``requested_by`` text, kept aside when the server stamped the VERIFIED
+        identity into ``requested_by`` (an ``on_finish = "end"`` enqueue).  It
+        is store/API-set only, exactly like the two above: a caller may not
+        supply it, so the claim it holds is never the caller's own assertion
+        about the proof.
+
         The requester-block rollout mode (strict vs legacy) is read from
         ``LH_HARNESS_QUEUE_REQUESTER`` at call time (``_queue_requester_mode``),
         so a deploy behind the legacy flag synthesizes the block until the
@@ -1647,7 +1960,11 @@ class QueueStore:
         single-orchestrator guarantee against that window is the lease proposed
         as new work in the migration plan (section 4), not implemented here.
         """
-        params = _normalize_request(body, settings_runtime=settings_runtime)
+        params = _normalize_request(
+            body,
+            settings_runtime=settings_runtime,
+            requested_by_claimed=requested_by_claimed,
+        )
         requester = params.get("requester")
         if requester is not None:
             requester = _stamp_requester(requester, observed_addr=observed_addr, verified_caller=verified_caller)
@@ -1932,6 +2249,28 @@ class QueueStore:
         if entry.status != "failed":
             raise ValueError("can only requeue failed entries")
 
+        # easybutt0n-440: a run that ended WITHOUT asking (on_finish="end")
+        # and did not succeed is never retried.  The refusal lives HERE, in
+        # the store, so it holds no matter who asks for the successor: the
+        # launcher's own classification, the Postgres backend's requeue and
+        # any future caller all go through this one place.
+        #
+        # The reason may carry the offending FILE NAME after a colon
+        # ("result_missing: rate_limit_429.json").  Only the leading word
+        # of a part counts, so a file that happens to be named like a
+        # provider rate limit can never make this end look retryable.
+        #
+        # The reason the launcher hands over is the JOINED text
+        # ("abort_reason | failure_reason | <signals> | run <status>"), so
+        # the end reason sits in ONE of the pipe-separated parts, not
+        # necessarily in the first one: a run that stalled once and then
+        # ran out of rounds ends with "max_rounds | max_rounds |
+        # NO_OUTPUT_STALL | run failed" and must not get a successor.
+        if _is_end_reason(cause):
+            raise ValueError(
+                f"not retryable: the run ended without asking ({_end_reason_word(cause)})"
+            )
+
         # Create successor entry. The continuation opt-ins (branch /
         # continue_branch) carry over (task 233): a retried continuation
         # task stays a continuation task, not a fresh one.  The R6 per-task
@@ -1946,6 +2285,10 @@ class QueueStore:
             trio=fallback_trio or entry.trio,
             priority=entry.priority,
             requested_by=entry.requested_by,
+            # easybutt0n-440 (finding 4): the client's own claimed text
+            # carries over like the verified name it sits beside -- a retry
+            # of an "end" task keeps both halves of who asked.
+            requested_by_claimed=entry.requested_by_claimed,
             branch=entry.branch,
             continue_branch=(
                 entry.continue_branch if continue_branch is None else bool(continue_branch)
@@ -1972,6 +2315,12 @@ class QueueStore:
             # view must still see it (task easybutt0n-17).  Copied, not
             # shared, so a later edit of one never mutates the other.
             work_origin=copy.deepcopy(entry.work_origin),
+            # The finish policy carries over (easybutt0n-440): a retry of a
+            # run that was told to finish without asking must not fall back
+            # to the approval-and-wait behavior, and a retry must not lose the
+            # result files it has to produce.  Copied, not shared.
+            on_finish=entry.on_finish,
+            result_files=list(entry.result_files),
             not_before=float(not_before) if not_before is not None else None,
             wait_reason=str(wait_reason)[:64] if (not_before is not None and wait_reason) else None,
         )

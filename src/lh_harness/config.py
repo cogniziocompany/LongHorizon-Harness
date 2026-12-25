@@ -113,8 +113,9 @@ _RUN_KEYS = {
 # instance's optional MSCE level-3 override (read by lh_harness.experience.seed,
 # NOT a run default — it never lands on HarnessConfig and never changes the
 # run flow); [run] and [queue] drive run defaults; [callers] carries the
-# per-caller tool scoping and budget ceilings (task 174).
-_TOP_LEVEL_KEYS = {"run", "queue", "experience", "callers", "asks"}
+# per-caller tool scoping and budget ceilings (task 174); [on_finish] carries
+# the "end" authorization list (easybutt0n-440).
+_TOP_LEVEL_KEYS = {"run", "queue", "experience", "callers", "asks", "on_finish"}
 _QUEUE_TRIOS = {"kimi", "qwen"}
 # Trios a config MAY define but that are never filled in by default.
 _OPTIONAL_QUEUE_TRIOS = {"glm", "zai", "zaiq", "minimax"}
@@ -544,6 +545,18 @@ tool_output_truncation_chars = 500
 # [asks.grants]
 # "fleet-admin" = ["overseer:write"]
 # overseer = ["overseer", "overseer:apply"]
+
+# Who may enqueue a run that FINISHES without asking a person (easybutt0n-440).
+# A run with on_finish = "end" closes itself when it finishes; every other run
+# opens the "Task complete. Continue the run?" approval and waits for a human.
+# The list is EMPTY by default, so nobody may use "end" until a name stands in
+# it.  Opening "end" to another caller is the owner's decision, not a code
+# change.  This table has its OWN loader and does NOT turn on [callers]
+# scoping: a config that carries only [on_finish] leaves the plain bearer
+# behavior of every other route unchanged.  Each allowed caller signs with
+# LH_HARNESS_CALLER_<NAME>_SECRET (env NAME only).
+# [on_finish]
+# end_allowed = ["rfp-connector"]
 """
 
 
@@ -646,6 +659,58 @@ def load_ask_grants(path: str | Path = PROJECT_CONFIG_PATH) -> dict[str, list[st
     if not isinstance(payload, dict):
         raise ProjectConfigError(f"{source} must contain a TOML table")
     return _flatten_asks_table(payload.get("asks", {}), source)
+
+
+def _flatten_on_finish_table(on_finish: Any, source: Path) -> list[str]:
+    """Validate ``[on_finish]`` (easybutt0n-440) and return the allowed names.
+
+    Only ``[on_finish] end_allowed`` is accepted.  The list is the callers
+    that may enqueue a run with ``on_finish = "end"`` (a run that finishes
+    without opening an approval for a person).  It is EMPTY by default, so a
+    deployment that says nothing about it lets nobody use "end".
+
+    Defining ``[on_finish]`` does NOT turn on task-174 ``[callers]`` scoping:
+    this table has its own loader and is never consulted by
+    ``config_defines_callers``.  A config that carries ONLY ``[on_finish]``
+    therefore leaves the plain bearer behavior of every other route intact.
+    """
+    if not isinstance(on_finish, dict):
+        raise ProjectConfigError(f"[on_finish] in {source} must be a TOML table")
+    unknown = set(on_finish) - {"end_allowed"}
+    if unknown:
+        raise ProjectConfigError(f"unknown [on_finish] key(s): {_names(unknown)}")
+    allowed = on_finish.get("end_allowed", [])
+    if not isinstance(allowed, list) or not all(isinstance(name, str) for name in allowed):
+        raise ProjectConfigError("[on_finish].end_allowed must be an array of caller names")
+    names: list[str] = []
+    for name in allowed:
+        if name == _RESERVED_CALLER or not _CALLER_NAME_RE.fullmatch(name):
+            raise ProjectConfigError(f"[on_finish].end_allowed caller name {name!r} is not allowed")
+        if name not in names:
+            names.append(name)
+    return names
+
+
+def load_on_finish_end_allowed(path: str | Path = PROJECT_CONFIG_PATH) -> list[str]:
+    """Return the ``[on_finish].end_allowed`` names of one TOML file, or ``[]``.
+
+    Its own loader (like ``load_ask_grants``): only the ``[on_finish]`` table
+    is read, so a typo in it can only refuse "end" enqueues -- it can never
+    break run defaults and never flips the task-174 ``[callers]`` scoping on.
+    Raises ProjectConfigError on a malformed table; the enqueue path turns
+    that into a clear refusal, never a crash and never a silent downgrade.
+    """
+    source = Path(path)
+    if not source.is_file():
+        return []
+    try:
+        with source.open("rb") as fh:
+            payload = tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ProjectConfigError(f"could not read {source}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ProjectConfigError(f"{source} must contain a TOML table")
+    return _flatten_on_finish_table(payload.get("on_finish", {}), source)
 
 
 def config_defines_callers(path: str | Path) -> bool:

@@ -85,6 +85,20 @@ _COLUMN_NEEDS_REVIEW = "needs_review"
 # shape; a row written before the column reads back NULL, exactly how the
 # file store loads an entry written before the field existed.
 _COLUMN_WORK_ORIGIN = "work_origin"
+# The finish policy (easybutt0n-440): ``on_finish`` is "ask" (the default, and
+# the value a row written before the column reads back as) or "end";
+# ``result_files`` is the JSONB list of workspace-relative paths a run with
+# "end" must produce.  Both mirror the file store's persistence of
+# QueueEntry.on_finish / QueueEntry.result_files (queue.py).
+_COLUMN_ON_FINISH = "on_finish"
+_COLUMN_RESULT_FILES = "result_files"
+# easybutt0n-440: the CLIENT's own ``requested_by`` text, kept aside when the
+# server stamped the VERIFIED identity into ``requested_by`` (an
+# ``on_finish = "end"`` enqueue).  Mirrors the file store's persistence of
+# QueueEntry.requested_by_claimed (queue.py); a row written before the column
+# reads back empty, exactly how the file store loads an entry written before
+# the field existed.
+_COLUMN_REQUESTED_BY_CLAIMED = "requested_by_claimed"
 # ``requester`` (task 300) still has no column; see ``create``.
 _QUEUE_COLUMNS = (
     _COLUMN_QUEUE_ID,
@@ -120,6 +134,9 @@ _QUEUE_COLUMNS = (
     _COLUMN_SUCCESSOR,
     _COLUMN_NEEDS_REVIEW,
     _COLUMN_WORK_ORIGIN,
+    _COLUMN_ON_FINISH,
+    _COLUMN_RESULT_FILES,
+    _COLUMN_REQUESTED_BY_CLAIMED,
 )
 
 # LHH-QUEUE-HOTRELOAD R9: the two per-task override columns, applied in-code
@@ -173,6 +190,34 @@ ALTER TABLE harness.queue
     ADD COLUMN IF NOT EXISTS work_origin JSONB;
 """
 
+# easybutt0n-440: the finish-policy columns on the Postgres queue backend,
+# mirroring the file store's persistence of QueueEntry.on_finish and
+# QueueEntry.result_files (queue.py).  Same ADD COLUMN IF NOT EXISTS pattern:
+# a no-op once the columns exist; a row written before them reads back NULL
+# and NULL, exactly how the file store loads an entry written before the
+# fields existed ("ask" and an empty list).
+_MIGRATION_ON_FINISH_SQL = """\
+-- easybutt0n-440: the finish policy (on_finish) and the result files a run
+-- with on_finish='end' must produce, on the Postgres queue backend.
+ALTER TABLE harness.queue
+    ADD COLUMN IF NOT EXISTS on_finish VARCHAR(16),
+    ADD COLUMN IF NOT EXISTS result_files JSONB;
+"""
+
+# easybutt0n-440: the client's own ``requested_by`` text, kept aside when the
+# server stamped the VERIFIED identity into ``requested_by`` (an
+# ``on_finish = "end"`` enqueue).  Mirrors the file store's persistence of
+# QueueEntry.requested_by_claimed (queue.py).  Same ADD COLUMN IF NOT EXISTS
+# pattern: a no-op once the column exists; a row written before it reads back
+# empty, exactly how the file store loads an entry written before the field
+# existed.
+_MIGRATION_REQUESTED_BY_CLAIMED_SQL = """\
+-- easybutt0n-440: the client's own requested_by text, kept aside when the
+-- verified identity was stamped into requested_by (on_finish='end').
+ALTER TABLE harness.queue
+    ADD COLUMN IF NOT EXISTS requested_by_claimed VARCHAR(256);
+"""
+
 # Same bound the file store applies in ``QueueStore.requeue``.
 _MAX_WAIT_REASON_CHARS = 64
 
@@ -181,7 +226,12 @@ def _entry_values(entry: QueueEntry) -> list[Any]:
     """One row's values in ``_QUEUE_COLUMNS`` order (the single source for
     INSERT and UPDATE, so a new column cannot be written by one and not the
     other)."""
-    from .queue import DEFAULT_GTM_MANAGER, GTM_MANAGERS  # lazy: import cycle
+    from .queue import (  # lazy: import cycle
+        DEFAULT_GTM_MANAGER,
+        DEFAULT_ON_FINISH,
+        GTM_MANAGERS,
+        ON_FINISH_VALUES,
+    )
 
     not_before = entry.not_before
     if isinstance(not_before, bool) or not isinstance(not_before, (int, float)):
@@ -231,6 +281,22 @@ def _entry_values(entry: QueueEntry) -> list[Any]:
     # this only guards a hand-built entry).
     work_origin = getattr(entry, "work_origin", None)
     work_origin_json = json.dumps(work_origin) if isinstance(work_origin, dict) else None
+    # The finish policy (easybutt0n-440).  ``on_finish`` is stored as the two
+    # known values; anything else falls back to the default so the column is
+    # never NULL for a row the store wrote and never holds a value the
+    # enqueue path refused.  ``result_files`` is JSONB, the same shape as the
+    # file store's JSON.
+    on_finish = getattr(entry, "on_finish", None)
+    if not isinstance(on_finish, str) or on_finish.strip() not in ON_FINISH_VALUES:
+        on_finish = DEFAULT_ON_FINISH
+    else:
+        on_finish = on_finish.strip()
+    result_files = getattr(entry, "result_files", None)
+    result_files_json = (
+        json.dumps([str(item) for item in result_files])
+        if isinstance(result_files, (list, tuple)) and result_files
+        else None
+    )
     return [
         entry.queue_id,
         entry.name,
@@ -265,6 +331,9 @@ def _entry_values(entry: QueueEntry) -> list[Any]:
         getattr(entry, "successor", None),
         bool(getattr(entry, "needs_review", False)),
         work_origin_json,
+        on_finish,
+        result_files_json,
+        getattr(entry, "requested_by_claimed", None) or None,
     ]
 
 
@@ -355,6 +424,49 @@ def _resolve_connection_url(database_url: str) -> str:
     return database_url
 
 
+def _pg_end_reason_word(cause: Any) -> str:
+    """The end-reason word of a failure text, or "" when it is not one.
+
+    easybutt0n-440: a run that ended WITHOUT asking (``on_finish="end"``) and
+    did not succeed is never retried -- the file store refuses to create a
+    successor, and this store refuses it the same way.
+
+    The reason the launcher hands over is the JOINED text
+    (``abort_reason | failure_reason | <runtime signals> | run <status>``),
+    so the end reason sits in ONE of the pipe-separated parts, not
+    necessarily in the first one.  A run that stalled once and then ran out
+    of rounds ends with ``max_rounds | max_rounds | NO_OUTPUT_STALL | run
+    failed``: reading only the leading word of the whole text would miss
+    the end reason and let this store create a successor for a run that
+    already said it could not do anything more.
+
+    Only the word of a segment counts when it matches EXACTLY, so a file name
+    that looks like a provider rate limit (``result_missing:
+    rate_limit_429.json``) can never make this end look retryable.
+
+    The text is split on the PIPE sign and each part is then split on the
+    COLON, so every segment of every part is a candidate.  That also covers
+    a text that carries a prefix of its own (``run failed:
+    result_missing: rate_limit_429.json``), where the end reason is the
+    second colon-segment of the first pipe-part.
+
+    The rule is the file store's (``queue.py::_end_reason_word``); this
+    copy is the same rule, so the two stores cannot disagree about it.
+    """
+
+    from .queue import ON_FINISH_END_REASONS
+
+    text = str(cause or "").strip().lower()
+    if not text:
+        return ""
+    for part in text.split("|"):
+        for segment in part.split(":"):
+            word = segment.strip()
+            if word in ON_FINISH_END_REASONS:
+                return word
+    return ""
+
+
 class PgQueueStore:
     """Postgres-backed store for queue entries.
 
@@ -399,6 +511,12 @@ class PgQueueStore:
                 # easybutt0n-17: the record-only work-origin column, in the
                 # same single committed unit as the migrations above.
                 txn.execute(_MIGRATION_WORK_ORIGIN_SQL)
+                # easybutt0n-440: the finish-policy columns, in the same single
+                # committed unit as the migrations above.
+                txn.execute(_MIGRATION_ON_FINISH_SQL)
+                # easybutt0n-440: the claimed-requested_by column, in the same
+                # single committed unit as the migrations above.
+                txn.execute(_MIGRATION_REQUESTED_BY_CLAIMED_SQL)
                 txn.commit()
         except Exception as exc:
             raise OperationalError(f"migration failed: {exc}") from exc
@@ -462,6 +580,7 @@ class PgQueueStore:
         *,
         observed_addr: str | None = None,
         verified_caller: str | None = None,
+        requested_by_claimed: str = "",
         model_fetch: Any = None,
         settings_runtime: Any = None,
     ) -> QueueEntry:
@@ -497,7 +616,7 @@ class PgQueueStore:
             _validate_model_live,
         )
 
-        params = _normalize_request(body)
+        params = _normalize_request(body, requested_by_claimed=requested_by_claimed)
         if params.get("requester") is not None:
             params["requester"] = _stamp_requester(
                 params["requester"], observed_addr=observed_addr, verified_caller=verified_caller
@@ -673,6 +792,24 @@ class PgQueueStore:
                     return None
                 return parsed if isinstance(parsed, dict) else None
             return None
+        if column == "result_files":
+            # easybutt0n-440: the result files a run with on_finish='end' must
+            # produce.  psycopg decodes JSONB itself; a raw string is decoded
+            # explicitly.  Anything that is not a list of strings round-trips
+            # to an empty list -- the same "entry carries no result files"
+            # state a NULL column models.
+            if value is None:
+                return []
+            if isinstance(value, list):
+                return [str(item) for item in value]
+            if isinstance(value, str):
+                try:
+                    parsed = json.loads(value)
+                except (json.JSONDecodeError, TypeError):
+                    return []
+                if isinstance(parsed, list):
+                    return [str(item) for item in parsed]
+            return []
         if column == "skip_reasons":
             if value is None:
                 return []
@@ -876,6 +1013,20 @@ class PgQueueStore:
         if entry.status != "failed":
             raise ValueError("can only requeue failed entries")
 
+        # easybutt0n-440: a run that ended WITHOUT asking (on_finish="end")
+        # and did not succeed is never retried.  The same refusal the file
+        # store makes, on the same rule: the end reason is looked for in EACH
+        # pipe-separated part of the reason text, and only the LEADING word
+        # of a part counts, so a file name that looks like a provider rate
+        # limit ("result_missing: rate_limit_429.json") cannot make this end
+        # look retryable.
+        word = _pg_end_reason_word(cause)
+
+        if word:
+            raise ValueError(
+                f"not retryable: the run ended without asking ({word})"
+            )
+
         # Create successor entry
         from .queue import QueueEntry  # lazy: see TYPE_CHECKING note
 
@@ -888,6 +1039,9 @@ class PgQueueStore:
             trio=fallback_trio or entry.trio,
             priority=entry.priority,
             requested_by=entry.requested_by,
+            # easybutt0n-440 (finding 4): the client's own claimed text
+            # carries over like the verified name it sits beside.
+            requested_by_claimed=getattr(entry, "requested_by_claimed", "") or "",
             # Like the file store (task 233): a retried continuation task
             # stays a continuation task.
             branch=entry.branch,
@@ -913,6 +1067,11 @@ class PgQueueStore:
             # ticket's work (task easybutt0n-17).  Copied, not shared, so a
             # later edit of one never mutates the other.
             work_origin=copy.deepcopy(entry.work_origin),
+            # The finish policy carries over (easybutt0n-440), exactly like
+            # the file store's requeue: a retry must not fall back to the
+            # approval-and-wait behavior and must not lose its result files.
+            on_finish=entry.on_finish,
+            result_files=list(entry.result_files),
             not_before=float(not_before) if not_before is not None else None,
             wait_reason=(
                 str(wait_reason)[:_MAX_WAIT_REASON_CHARS]

@@ -34,6 +34,7 @@ from .queue import (
     DEFAULT_QUOTA_BACKOFF_MINUTES,
     QueueEntry,
     QueueStore,
+    _end_reason_word,
     acquire_lease,
     default_queue_config,
     normalize_quota_backoff_minutes,
@@ -365,6 +366,30 @@ def _classify_failure_cause(text: str) -> str | None:
     lowered = (text or "").lower()
     if not lowered:
         return None
+    # easybutt0n-440: an UNREADABLE finish policy is never retryable, and
+    # this check comes FIRST, before every other rule.
+    #
+    # The reason a policy could not be read used to be FREE TEXT, and the
+    # classifier reads the WORDS of a failure text: a store error that said
+    # "connection timeout expired" was read as an episode timeout, a queue
+    # id that contained "429" as a provider rate limit, and an earlier
+    # NO_OUTPUT_STALL as a provider stall -- all RETRYABLE, so finished work
+    # ended FAILED and was queued again as a SECOND PAID RUN.
+    #
+    # The reason is now the FIXED WORD ``policy_unreadable`` with the detail
+    # behind a colon.  Only the word is read: the detail after the colon is
+    # never classified, whatever it says.
+    if _is_policy_unreadable(lowered):
+        return None
+    # easybutt0n-440: a run that ended WITHOUT asking (on_finish="end") and
+    # did not succeed is never retried.  The check comes FIRST, before the
+    # retryable patterns, because the reason may carry a FILE NAME that
+    # looks retryable: "result_missing: rate_limit_429.json" contains "429"
+    # and "rate_limit" and would otherwise be read as a provider rate limit
+    # and silently requeued.  The end reason is the leading word of the
+    # reason text; the text after the colon is only detail.
+    if _is_end_reason(lowered):
+        return None
     if any(sig in lowered for sig in _NON_RETRYABLE_CAUSE_SIGNATURES):
         return None
     if any(sig in lowered for sig in _QUOTA_CAUSE_SIGNATURES):
@@ -375,6 +400,170 @@ def _classify_failure_cause(text: str) -> str | None:
                 "provider_stall" if "stall" in sig or "no_output" in sig else "episode_timeout"
             )
     return None
+
+
+def _is_policy_unreadable(lowered_text: str) -> bool:
+    """True when a failure text carries the ``policy_unreadable`` reason.
+
+    easybutt0n-440: the reason a finish policy could not be read is a FIXED
+    WORD, and the text that explains it travels after a colon::
+
+        policy_unreadable: the finish policy of queue entry q-x could not be read: ...
+
+    The word is matched EXACTLY, in the same way the other end reasons are
+    (see ``queue.py::_end_reason_word``): it is the segment in front of a
+    colon, never a word that merely appears somewhere in the text.  A queue
+    id that happens to contain the word is not a reason.
+
+    This check exists so the rule is READ as a rule and not as a side
+    effect of the end-reasons list: an unreadable policy must never cost a
+    second paid run, and the detail behind the colon must never be read as
+    a provider fault.
+    """
+    from .on_finish import POLICY_UNREADABLE
+
+    text = str(lowered_text or "").strip().lower()
+    if not text:
+        return False
+    for part in text.split("|"):
+        for segment in part.split(":"):
+            if segment.strip() == POLICY_UNREADABLE:
+                return True
+    return False
+
+
+def _policy_unreadable_stop(runs_root: str | Path, run_id: str) -> bool:
+    """True when the run STOPPED for an unreadable finish policy.
+
+    easybutt0n-440, review round 3, PART A: a run whose finish policy could
+    not be read ends BEFORE its first round, with the fixed reason
+    ``policy_unreadable`` and ``rounds_run`` 0.  Nothing was paid for it, so
+    it must never get a successor: a successor would be a SECOND PAID RUN for
+    a run that never spent anything.
+
+    The stop is normally on the disk as the run's report (which carries the
+    reason and ``rounds_run`` 0).  But the report can itself be LOST -- the
+    run's log folder may be unwritable -- and then the report says nothing.
+    Three durable signals are read instead, in this order:
+
+    1. the MARKER the worker leaves when the report could not be written:
+       a small JSON file in the run's control folder (beside ``owner.json``)
+       or, failing that, in the runs root;
+    2. a TERMINAL EVENT of the run's own event log that carries the
+       ``policy_unreadable`` reason;
+    3. the REPORT itself: ``rounds_run`` 0 together with that reason.
+
+    Every one of them is the SAME case -- a run that stopped before round one
+    -- and the answer does not depend on the worker's exit code, which is
+    unknown after a restart.
+    """
+
+    from .on_finish import POLICY_UNREADABLE
+
+    root = Path(runs_root)
+    run_dir = root / run_id
+
+    # 1. The marker the worker left when the report could not be written.
+    for marker in (
+        run_dir / "control" / "policy_unreadable.json",
+        root / f"{run_id}_policy_unreadable.json",
+    ):
+        try:
+            if not marker.is_file():
+                continue
+            raw = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(raw, dict) and (
+            raw.get("policy_unreadable")
+            or str(raw.get("marker") or "").strip().lower() == POLICY_UNREADABLE
+            or _is_policy_unreadable(str(raw.get("reason") or "").lower())
+        ):
+            return True
+
+    # 2. A terminal event of the run's own event log.
+    for events in (
+        run_dir / "lh_harness" / "role_orchestration" / "events.jsonl",
+        run_dir / "lh_harness" / "events.jsonl",
+    ):
+        try:
+            if not events.is_file():
+                continue
+            text = events.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("event") != "role_harness_failed":
+                continue
+            if _is_policy_unreadable(str(event.get("reason") or "").lower()):
+                return True
+
+    # 3. The report itself: no rounds run, and the reason.
+    for report_path in (
+        run_dir / "lh_harness" / "report.json",
+        run_dir / "lh_harness" / "role_orchestration" / "report.json",
+    ):
+        try:
+            if not report_path.is_file():
+                continue
+            raw = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        rounds_run = raw.get("rounds_run")
+        if isinstance(rounds_run, bool) or not isinstance(rounds_run, int) or rounds_run != 0:
+            continue
+        for key in ("failure_reason", "abort_reason", "error", "reason"):
+            if _is_policy_unreadable(str(raw.get(key) or "").lower()):
+                return True
+
+    return False
+
+
+def _is_end_reason(lowered_text: str) -> bool:
+    """True when a failure text carries one of the end reasons.
+
+    The end reasons are the closed set of ways a run that finished without
+    asking can fail.  Such a run has already said what it could not do, so a
+    successor entry would only repeat the same end -- there is no retry.
+
+    Only the word of a segment counts when it matches EXACTLY.  A reason
+    may carry the offending file name after a colon ("result_invalid:
+    rate_limit_429.json"), and that name must not be mistaken for the
+    reason itself, nor for a provider rate limit.
+
+    The text the launcher builds is the JOINED text
+    (``abort_reason | failure_reason | <runtime signals> | run <status>``,
+    ``_reconcile_failure_cause``), and in it the end reason sits in ONE of
+    the pipe-separated parts, not necessarily in the first one.  A run that
+    stalled once and then ran out of rounds ends with ``max_rounds |
+    max_rounds | NO_OUTPUT_STALL | run failed``: reading only the leading
+    word of the whole text would miss it, class the run as a provider stall
+    and retry a run that already said it could not do anything more.
+
+    The rule lives in ``queue.py::_end_reason_word`` so the launcher, the
+    file store and the Postgres store cannot disagree about it.
+    """
+    return bool(_end_reason_word(lowered_text))
+
+
+def _is_retryable_cause(cause: str) -> bool:
+    """True when a failure cause should spawn a retry (successor entry).
+
+    The module-level twin of ``QueueLauncher._is_retryable_cause``: one
+    rule, one place, so a caller outside the launcher class (a test, an
+    operator tool) cannot see a different answer than the launcher does.
+    """
+    return _classify_failure_cause(cause) is not None
 
 
 # Provider reset hints inside a failure text.  Providers and gateways word it
@@ -1325,9 +1514,26 @@ class Launcher:
                 # retry itself is the ordinary ``requeue`` path with
                 # ``retry_of`` set, so this extends the existing retry
                 # machinery instead of adding a parallel one.
-                interrupted = self._classify_interrupted_by_restart(run_id, status)
+                # easybutt0n-440, review round 3, PART A: a run that stopped
+                # for an UNREADABLE finish policy ended before its first
+                # round, so nothing was paid for it.  Its own failure cause is
+                # the fixed word ``policy_unreadable``, and it gets NO
+                # successor: a successor would be a second paid run.  The
+                # evidence is the durable marker / terminal event / zero-round
+                # report on the run's own disk -- never the worker's exit code,
+                # which is unknown after a restart.
+                runs_root = getattr(self.supervisor, "runs_root", None)
+                policy_stop = (
+                    runs_root is not None and _policy_unreadable_stop(runs_root, run_id)
+                )
+                interrupted = self._classify_interrupted_by_restart(
+                    run_id, status, policy_stop=policy_stop
+                )
                 if interrupted is not None:
                     cause = interrupted
+                elif policy_stop:
+                    from .on_finish import POLICY_UNREADABLE
+                    cause = POLICY_UNREADABLE
                 updated = self.queue_store.mark_failed(
                     entry.queue_id, reason=cause[:_MAX_REASON_LEN]
                 )
@@ -1338,6 +1544,29 @@ class Launcher:
                     # itself interrupted).
                     updated.failure_cause = interrupted
                     updated = self.queue_store.update(updated)
+                elif policy_stop and updated is not None:
+                    # The run stopped before it spent anything: record the
+                    # fixed word as the entry's own failure cause, so the
+                    # durable entry says why the run ended and never gets a
+                    # successor.
+                    from .on_finish import POLICY_UNREADABLE
+                    updated.failure_cause = POLICY_UNREADABLE
+                    updated = self.queue_store.update(updated)
+                elif updated is not None:
+                    # easybutt0n-440: a run that ended WITHOUT asking
+                    # (on_finish="end") and did not succeed records the END
+                    # REASON as the entry's own failure cause -- the durable
+                    # entry then says the same thing as the run report, which
+                    # is what the PR text promises.  The reason is looked for
+                    # in EACH pipe-separated part of the cause text, so a run
+                    # that stalled once and then ran out of rounds
+                    # ("max_rounds | max_rounds | NO_OUTPUT_STALL | run
+                    # failed") records "max_rounds" and not the whole joined
+                    # text.
+                    end_reason = _end_reason_word(cause)
+                    if end_reason:
+                        updated.failure_cause = end_reason
+                        updated = self.queue_store.update(updated)
                 self._emit_run_event(
                     run_id,
                     "queue.failed",
@@ -1384,6 +1613,8 @@ class Launcher:
         self,
         run_id: str,
         status: dict[str, Any],
+        *,
+        policy_stop: bool | None = None,
     ) -> str | None:
         """Return the ``interrupted_by_restart`` cause, or ``None``.
 
@@ -1394,10 +1625,34 @@ class Launcher:
         is what proves the service stopped.  A shutdown signal on its own is
         NOT enough -- a worker killed out of band dies on the same signal
         while the service keeps running.
+
+        easybutt0n-440, review round 3, PART A: a run that STOPPED for an
+        unreadable finish policy is NOT an interrupted run and must NOT get
+        a successor.  It stopped before its first round, so nothing was paid
+        for it, and a successor would be a SECOND PAID RUN.  Such a run is
+        recognised from the durable evidence on its own disk (the marker, the
+        terminal event, or the zero-round report) -- see
+        ``_policy_unreadable_stop``.  The worker's EXIT CODE is never read
+        here: after a real restart it is unknown.
+
+        ``policy_stop`` carries that answer in, so the disk is read once per
+        pass; it is computed here when the caller does not supply it.
         """
 
         epoch = self._service_epoch
         if epoch is None:
+            return None
+        if policy_stop is None:
+            runs_root = getattr(self.supervisor, "runs_root", None)
+            policy_stop = (
+                runs_root is not None and _policy_unreadable_stop(runs_root, run_id)
+            )
+        if policy_stop:
+            logger.info(
+                "run %s stopped for an unreadable finish policy: no restart "
+                "successor, the run never spent anything",
+                run_id,
+            )
             return None
         owner: dict[str, Any] = {}
         try:
@@ -2267,6 +2522,13 @@ class Launcher:
                 # its work came from.  RECORD-ONLY: nothing reads it to
                 # decide whether the run may proceed.
                 work_origin=entry.work_origin,
+                # easybutt0n-440: the finish policy of the queue entry.  It
+                # is copied from the DURABLE entry, so a requeued, retried or
+                # restarted run carries exactly the policy it was enqueued
+                # with, and the run record shows WHY the run did not ask when
+                # it finished.
+                on_finish=getattr(entry, "on_finish", None),
+                result_files=list(getattr(entry, "result_files", []) or []),
             )
             run_id = str(created.get("id") or "")
             # Pre-spawn agent refusal (easybutt0n-238 B): the supervisor
@@ -2563,7 +2825,7 @@ class Launcher:
         the non-retryable signatures first, so a transport message that merely
         wraps a validation error stays failed.
         """
-        return _classify_failure_cause(cause) is not None
+        return _is_retryable_cause(cause)
 
     def _reconcile_failure_cause(self, run_id: str, reason: str) -> str:
         """Build the cause text for a terminated run from its durable report.

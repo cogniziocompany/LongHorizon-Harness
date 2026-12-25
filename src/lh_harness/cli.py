@@ -283,6 +283,311 @@ def _reasoning_effort(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def _resolve_finish_policy(args: Any, workspace: Any) -> Any:
+    """Read the ``on_finish`` policy of the queue entry a run was launched from.
+
+    easybutt0n-440: the policy is read from the DURABLE queue entry, found by
+    the ``--queue-id`` the launcher passes on a queue-triggered launch.  That
+    makes it survive everything the contract asks it to survive: a requeue, a
+    retry by the harness, and a restart of the harness between the enqueue
+    and the launch -- the entry is the carrier, not any in-memory value.
+
+    The entry is read from the CONFIGURED queue store -- the same selection
+    the supervisor makes with ``queue._select_queue_store`` -- so a
+    Postgres-backed deployment reads the entry that is actually there.  The
+    file store is only the default, not the only store.
+
+    Three outcomes:
+
+    * A run that was NOT launched from the queue has no policy at all.  It
+      gets the default ("ask"), which is today's behavior, byte for byte:
+      the run opens the approval and waits for a person.
+    * A run launched from a queue entry that carries a policy reads that
+      policy.
+    * A run launched from a queue entry whose policy could NOT be read (the
+      store is down, the record is broken, the entry is gone) gets a policy
+      that carries the reason.  The run ends FAILED with that reason.  It is
+      NEVER silently downgraded to "ask": that downgrade is exactly what
+      hangs a run that was told to close itself.
+
+    The result files are resolved against the run's OWN workspace, so the
+    policy carries the workspace with it.
+    """
+    from .on_finish import (
+        FinishPolicy,
+        finish_policy_for_queue_entry,
+        policy_unreadable_reason,
+    )
+
+    queue_id = getattr(args, "queue_id", None)
+    if not queue_id:
+        # No queue id: no policy, and the run asks, exactly as before.
+        return FinishPolicy()
+    try:
+        policy = finish_policy_for_queue_entry(
+            getattr(args, "runs_root", None), queue_id
+        )
+    except Exception as exc:
+        # A crash while reading the policy must not hang the run either:
+        # the run ends FAILED and says why.  The reason is the FIXED WORD
+        # plus the detail after a colon (easybutt0n-440), so the classifier
+        # never reads the detail as a provider fault and requeues the run.
+        return FinishPolicy(
+            read_error=policy_unreadable_reason(
+                f"the finish policy of queue entry {queue_id} could not be read: {exc}"
+            )
+        )
+    if not policy.is_end:
+        # An unreadable policy keeps its reason; it is NOT turned into a
+        # plain "ask".
+        return FinishPolicy(
+            mode=policy.mode,
+            result_files=policy.result_files,
+            read_error=policy.read_error,
+        )
+    return FinishPolicy(
+        mode=policy.mode,
+        result_files=policy.result_files,
+        workspace=str(workspace or ""),
+    )
+
+
+#: easybutt0n-440: how many times the worker reads the finish policy of its
+#: queue entry before it gives up on the entry and falls back to the owner
+#: record.  Three reads, so a store that is briefly unavailable (a
+#: reconnecting database, a file store that is momentarily locked) does not
+#: cost the run its policy.
+FINISH_POLICY_READ_ATTEMPTS = 3
+
+#: The pause BETWEEN two policy reads, in seconds.  Short on purpose: the
+#: worker is about to spend real money on rounds, so it must not sit here for
+#: long, but long enough for a store that is reconnecting to come back.
+FINISH_POLICY_RETRY_PAUSE_SECONDS = 0.2
+
+#: easybutt0n-440, fix C: THE DECISION for a queue entry that could not be
+#: read.
+#:
+#: There are two cases, and they are NOT the same thing:
+#:
+#: * the entry was READ and it is KNOWN to carry no ``on_finish``.  Nothing
+#:   was lost -- the entry answered.  The run has no policy, so it asks,
+#:   byte for byte as before a1784e0e.  This is the ordinary run.
+#: * the entry could NOT be read: it is damaged, or it is gone.  The file
+#:   store answers ``None`` for both (``queue.py::QueueStore._read_path``),
+#:   so the store cannot tell them apart -- and neither can we.  The entry
+#:   may well have carried ``on_finish="end"``; we simply cannot prove it.
+#:
+#: The DECISION for the second case is to STOP BEFORE ROUND ONE, and this
+#: constant is where that decision is STATED, so it is read as a decision
+#: and not as a side effect of the order of the fallbacks.
+#:
+#: Why not ask, as before a1784e0e: asking is only safe when the run really
+#: has no policy.  A run that WAS told to close itself and cannot prove it
+#: would open the approval and wait for a person forever -- the exact
+#: silent downgrade a1784e0e was written to remove.  The cost of asking when
+#: we do not know is a run that hangs; the cost of stopping when we do not
+#: know is a run that ends without having spent anything.
+#:
+#: Why it is never FAILED after paid rounds: the run ends AT WORKER START,
+#: so ``rounds_run`` is 0.  Nothing was paid, and the reason is the FIXED
+#: WORD ``policy_unreadable``, so the classifier never reads the detail
+#: behind the colon and never requeues the run as a second paid attempt.
+FINISH_POLICY_UNREADABLE_DECISION = "stop_before_first_round"
+
+#: The decision for the case the entry was read and it is KNOWN to carry no
+#: ``on_finish``: the run asks, byte for byte as before a1784e0e.
+FINISH_POLICY_KNOWN_ABSENT_DECISION = "ask"
+
+
+def _read_owner_finish_policy(run_dir: Any) -> Any:
+    """Read the finish policy off the run's OWN owner record.
+
+    easybutt0n-440: the owner record the supervisor writes for a
+    queue-triggered launch already carries the queue entry's finish policy
+    (``on_finish`` and ``result_files``) -- see
+    ``supervisor/service.py``, where the reservation is stamped with both
+    before the worker is spawned.  It is the SECOND source of the same
+    promise, and it lives on the run's own disk.
+
+    So when the queue entry cannot be read at worker start, the worker
+    still knows what it was told to do, without asking anybody and without
+    spending a round.  The owner record is only a fallback: it is read when
+    the entry could not be read, and it is never read for a run that has no
+    queue id at all (an ordinary run has no policy, and it keeps asking,
+    byte for byte as before).
+
+    easybutt0n-440, review round 3 (comment 8045791959, PART 3): an owner
+    record that EXPLICITLY says ``on_finish="ask"`` is a COMPLETE answer and
+    it is taken.  It used to be thrown away, because "ask" with no result
+    files is also the shape an ordinary run's owner record has -- so the run
+    fell through to the fixed word ``policy_unreadable`` even though it had
+    been told, in writing, what to do.  The two are told apart by the
+    FIELD: a record that carries ``on_finish`` states the promise, and a
+    record without it states nothing at all.  The second case is unchanged:
+    nothing was promised, so the run still stops ``policy_unreadable``
+    before its first round.
+
+    Returns ``None`` when there is no owner record to read, or when it
+    carries no finish policy at all.
+    """
+    from .on_finish import finish_policy_from_entry
+
+    if not run_dir:
+        return None
+    try:
+        owner_path = Path(run_dir) / "control" / "owner.json"
+        if not owner_path.is_file():
+            return None
+        raw = json.loads(owner_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        # A damaged or missing owner record is not a crash: the caller
+        # decides what to do with "no fallback available".
+        return None
+    if not isinstance(raw, dict):
+        return None
+    if "on_finish" not in raw and "result_files" not in raw:
+        # The owner record carries no finish policy: this is an ordinary
+        # run, and it keeps asking.
+        return None
+    policy = finish_policy_from_entry(raw)
+    if not policy.is_end and not policy.result_files and "on_finish" not in raw:
+        # "ask" with no result files AND no stated ``on_finish``: the record
+        # does not say what to do, so it is not an answer.  This is the
+        # ordinary run's owner record, and the run keeps asking.
+        return None
+    return policy
+
+
+def _resolve_finish_policy_at_worker_start(
+    args: Any,
+    workspace: Any,
+    run_dir: Any = None,
+) -> Any:
+    """Read the finish policy at WORKER START, and never fail late.
+
+    easybutt0n-440, fix B: the policy used to be read once, and the ERROR it
+    carried only acted at the gate -- AFTER the paid rounds.  A run whose
+    policy could not be read therefore did all of its work, and only then
+    discovered that it had to fail.  That is the expensive way to find out:
+    the money was already spent.
+
+    So the read happens here, at worker start, BEFORE the first round, and
+    it is done in three steps:
+
+    1. Read the queue entry.  A transient failure (a store that is down for
+       a moment, a file that is momentarily locked) is not fatal: the read
+       is retried up to ``FINISH_POLICY_READ_ATTEMPTS`` times with a short
+       pause between the attempts.
+    2. If the entry still cannot be read, take the policy off the run's OWN
+       owner record -- the durable copy the supervisor wrote with
+       ``on_finish`` and ``result_files`` before it spawned this worker.
+       The run then knows what it was told to do, and it needs nothing
+       else.
+    3. Only if BOTH fail does the run end -- and it ends HERE, before the
+       first round, with the fixed reason ``policy_unreadable``.  Nothing is
+       paid for a run that never learned its policy.
+
+    A run with NO queue id is untouched: it has no policy, it asks, byte
+    for byte as before.
+
+    easybutt0n-440, fix C: the DECISION for the ordinary run, and it is
+    STATED here so it is read as a decision and not as a side effect of the
+    order of the fallbacks:
+
+    * An entry that was READ and is KNOWN to carry no ``on_finish`` keeps
+      ASKING, byte for byte as before a1784e0e.  Nothing was lost -- the
+      entry answered -- so the run really has no policy to end on.
+    * An entry that could NOT be read (damaged, or gone) STOPS BEFORE ROUND
+      ONE with the fixed reason ``policy_unreadable``.  The file store
+      answers ``None`` for both a damaged and a missing file, so the two are
+      the same case; and the entry may well have carried ``on_finish="end"``,
+      so asking could hang a self-closing run forever.
+
+    See ``FINISH_POLICY_UNREADABLE_DECISION`` and
+    ``FINISH_POLICY_KNOWN_ABSENT_DECISION``.
+    """
+    from .on_finish import (
+        FinishPolicy,
+        finish_policy_for_queue_entry,
+        policy_unreadable_reason,
+    )
+
+    queue_id = getattr(args, "queue_id", None)
+    if not queue_id:
+        # No queue id: no policy, and the run asks, exactly as before.
+        return FinishPolicy()
+
+    runs_root = getattr(args, "runs_root", None)
+    last_error: str = ""
+    for attempt in range(1, FINISH_POLICY_READ_ATTEMPTS + 1):
+        try:
+            policy = finish_policy_for_queue_entry(runs_root, queue_id)
+        except Exception as exc:
+            # A crash while reading the policy is not fatal on its own: the
+            # read is retried, and only the LAST failure is remembered.
+            last_error = f"{type(exc).__name__}: {exc}"
+        else:
+            if not policy.read_error:
+                # easybutt0n-440, fix C: the entry WAS READ.  There is
+                # nothing that was lost and nothing that has to be guessed.
+                #
+                # It may carry a policy ("end") or it may be KNOWN to carry
+                # none (the ordinary run).  Both are policies the run can
+                # act on, so both are taken as they are:
+                #
+                # * KNOWN to carry no ``on_finish`` -> the run ASKS, byte for
+                #   byte as before a1784e0e
+                #   (``FINISH_POLICY_KNOWN_ABSENT_DECISION``).  The entry
+                #   answered, so the run really has no policy to end on.
+                # * it carries ``on_finish="end"`` -> the run ends itself.
+                #
+                # The read is NOT retried here: the entry answered, so there
+                # is nothing to retry.
+                if not policy.is_end:
+                    return FinishPolicy(
+                        mode=policy.mode,
+                        result_files=policy.result_files,
+                    )
+                return FinishPolicy(
+                    mode=policy.mode,
+                    result_files=policy.result_files,
+                    workspace=str(workspace or ""),
+                )
+            # The entry could NOT be read: it is damaged, or it is gone.
+            # This is the UNREADABLE case, and it is NOT the ordinary run:
+            # we cannot prove the entry carried no ``on_finish``.
+            last_error = policy.read_error
+        if attempt < FINISH_POLICY_READ_ATTEMPTS:
+            # A SHORT pause between the attempts.  The worker is about to
+            # spend real money, so it must not wait long -- but long enough
+            # for a store that is reconnecting to come back.
+            time.sleep(FINISH_POLICY_RETRY_PAUSE_SECONDS)
+
+    # The entry could not be read.  The owner's own record still has the
+    # promise, so the run does not have to guess and does not have to ask.
+    fallback = _read_owner_finish_policy(run_dir)
+    if fallback is not None:
+        return FinishPolicy(
+            mode=fallback.mode,
+            result_files=fallback.result_files,
+            workspace=str(workspace or "") if fallback.is_end else "",
+        )
+
+    # Both sources failed.  easybutt0n-440, fix C: THE DECISION for an
+    # entry that could not be read is to STOP BEFORE ROUND ONE
+    # (``FINISH_POLICY_UNREADABLE_DECISION``).  The run ends HERE, at
+    # worker start, with the FIXED WORD as the reason, so the classifier can
+    # never read the detail behind the colon as a provider fault and
+    # requeue the run for a second paid attempt -- and ``rounds_run`` is 0,
+    # so nothing was paid for it.
+    detail = last_error or "the finish policy could not be read"
+    return FinishPolicy(
+        read_error=policy_unreadable_reason(
+            f"the finish policy of queue entry {queue_id} could not be read: {detail}"
+        )
+    )
+
+
 def _reserve_run_dir(runs_root: str | Path, requested_run_id: str | None) -> tuple[str, Path]:
     """Reserve an isolated run directory without ever reusing old state."""
 
@@ -2311,6 +2616,43 @@ def _run_command(args: argparse.Namespace) -> int:
     human_hook = None
     gate_state = None
     dashboard_supervisor = None
+    # easybutt0n-440: the finish policy of the queue entry this run was
+    # launched from.  It is read from the DURABLE queue entry (by its
+    # --queue-id), not from a value passed along in memory, so a run that is
+    # requeued, retried by the harness, or started after a harness restart
+    # between the enqueue and the launch reads exactly the same policy.  A
+    # run that was not launched from the queue has no policy, and the default
+    # ("ask") leaves today's behavior untouched.
+    #
+    # easybutt0n-440, fix B: the read happens HERE, at worker start, and it
+    # is retried and then falls back to the run's own owner record.  If BOTH
+    # fail, the run ends RIGHT HERE -- before the first round, before any
+    # money is spent -- with the fixed reason ``policy_unreadable``.  The
+    # old behaviour read the policy once and only acted on the error at the
+    # gate, after the paid rounds.
+    finish_policy = _resolve_finish_policy_at_worker_start(
+        args, workspace, run_dir=run_dir
+    )
+    if getattr(finish_policy, "is_unreadable", False):
+        # The policy could not be read at all.  The run ends HERE: no round
+        # is run, no agent is started, nothing is paid.
+        reason = str(finish_policy.read_error)
+        print(
+            f"Finish policy unreadable: {reason}\n"
+            "The run ends before its first round; nothing was spent on it.",
+            file=sys.stderr,
+        )
+        _end_run_before_first_round(
+            log_dir, task, reason, max_rounds=max_rounds
+        )
+        _finalize_embedded_supervisor(
+            dashboard_supervisor,
+            run_id,
+            report={"status": "failed"},
+            returncode=1,
+            reason=reason,
+        )
+        return 1
     if getattr(args, "supervised", False):
         from .dashboard import make_human_hook
         from .dashboard.state import DashboardState
@@ -2319,7 +2661,7 @@ def _run_command(args: argparse.Namespace) -> int:
         # durable human gate adapter so a separate Supervisor/API process can
         # resolve approvals and queue instructions through the run control bus.
         worker_state = DashboardState(log_dir, task=task, control_enabled=True)
-        human_hook = make_human_hook(worker_state)
+        human_hook = make_human_hook(worker_state, finish_policy=finish_policy)
         gate_state = worker_state
     if getattr(args, "dashboard", False):
         from .dashboard import make_human_hook
@@ -2386,7 +2728,7 @@ def _run_command(args: argparse.Namespace) -> int:
             )
             print(f"Dashboard failed to start: {exc}", file=sys.stderr)
             return 2
-        human_hook = make_human_hook(dashboard_handle.state)
+        human_hook = make_human_hook(dashboard_handle.state, finish_policy=finish_policy)
         gate_state = dashboard_handle.state
         print(f"Dashboard live at {dashboard_handle.url} (log dir: {log_dir})")
         _write_dashboard_endpoint(run_dir / "dashboard.json", dashboard_handle, run_id=run_id, log_dir=log_dir)
@@ -2938,6 +3280,158 @@ def _write_bootstrap_failure(log_dir: str, task: str, exc: BaseException, *, max
         }))
     except OSError:
         pass
+
+
+def _write_policy_unreadable_marker(log_dir: str, reason: str) -> str | None:
+    """Leave a DURABLE marker for a run whose report could not be written.
+
+    easybutt0n-440, review round 3, PART A: when the run's own log folder
+    cannot be written, the report AND the terminal event are both lost, and
+    the run leaves NOTHING on disk that says why it stopped.  After a service
+    restart the supervisor has no process handle and answers "worker
+    disappeared without a final report", which the restart classifier reads
+    as an ordinary interruption -- so the run gets a SUCCESSOR and the
+    ``policy_unreadable`` stop costs a SECOND PAID RUN.
+
+    So the stop leaves a MARKER: a small JSON file that carries the FIXED
+    WORD ``policy_unreadable`` and ``rounds_run`` 0.  The marker is the
+    durable proof that this run stopped before it spent anything, so the
+    restart classifier can refuse a successor for it.
+
+    The marker is written to the FIRST place that accepts it:
+
+    1. the run's own CONTROL folder, beside ``owner.json`` -- the folder the
+       supervisor already writes the run's durable state into, and the place
+       that survives a restart;
+    2. the RUNS ROOT, when the control folder cannot be written either.
+
+    Returns the path of the marker that was written, or ``None`` when no
+    place was writable -- the caller then says so on stderr, because that is
+    a KNOWN LIMIT and not something to paper over.
+    """
+
+    from .on_finish import POLICY_UNREADABLE
+
+    root = Path(log_dir)
+    # ``log_dir`` is ``<runs_root>/<run_id>/lh_harness``: the control folder
+    # is its sibling and the runs root is its grandparent.
+    run_dir = root.parent
+    runs_root = run_dir.parent
+    payload = {
+        "schema_version": 1,
+        "policy_unreadable": True,
+        "reason": str(reason),
+        "rounds_run": 0,
+        "status": "failed",
+        "marker": POLICY_UNREADABLE,
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    candidates = [
+        run_dir / "control" / "policy_unreadable.json",
+        runs_root / f"{run_dir.name}_policy_unreadable.json",
+    ]
+    for target in candidates:
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_bytes_write(target, encoded.encode("utf-8"))
+        except OSError:
+            continue
+        return str(target)
+    return None
+
+
+def _end_run_before_first_round(
+    log_dir: str,
+    task: str,
+    reason: str,
+    *,
+    max_rounds: int,
+) -> None:
+    """End a run BEFORE its first round, because its policy was unreadable.
+
+    easybutt0n-440, fix B: the worker used to learn that its finish policy
+    could not be read only at the gate -- AFTER the paid rounds.  The work
+    was done, the money was spent, and only then did the run discover that
+    it had to fail.  Worse, the failure text was free text, so a store
+    error that said "timeout" was classified as a RETRYABLE provider fault
+    and the finished run was queued again: a second paid run.
+
+    So the run ends HERE, before the first round.  ``rounds_run`` is 0, so
+    the run record says plainly that nothing was paid for it, and the
+    reason is the FIXED WORD ``policy_unreadable`` with the detail behind a
+    colon -- the classifier reads the word and never the detail, so the run
+    can never be requeued as a second paid attempt.
+
+    Exactly ONE run-log event is written (``role_harness_failed``), the
+    same event the bootstrap failure writes, so every consumer of the run
+    record reads this run like any other failed worker.
+    """
+    root = Path(log_dir)
+    role_dir = root / "role_orchestration"
+    report = {
+        "schema_version": 2,
+        "status": "failed",
+        "task": task,
+        "completion_satisfied": False,
+        "completion_authority": "manager_with_role_auditors",
+        # Zero rounds: the run was stopped before it spent anything.
+        "rounds_run": 0,
+        "max_rounds": max_rounds,
+        "abort_reason": reason,
+        "failure_reason": reason,
+        "error": reason,
+        "exception_type": "PolicyUnreadable",
+        "traceback_tail": "",
+        "supervisor_generated": False,
+    }
+    report = mask_credential_value(report)
+    encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    failed_paths: list[str] = []
+    for target in (root / "report.json", role_dir / "report.json"):
+        try:
+            _atomic_bytes_write(target, encoded.encode("utf-8"))
+        except OSError as exc:
+            failed_paths.append(f"{target} ({exc.__class__.__name__})")
+    events = role_dir / "events.jsonl"
+    try:
+        _append_jsonl_nofollow(events, mask_credential_value({
+            "schema_version": 1,
+            "event": "role_harness_failed",
+            "status": "failed",
+            "ts": time.time(),
+            "reason": reason,
+            "rounds_run": 0,
+        }))
+    except OSError as exc:
+        failed_paths.append(f"{events} ({exc.__class__.__name__})")
+
+    if failed_paths:
+        # The report and/or the event did not reach the disk, so the run
+        # leaves nothing that says WHY it stopped.  Leave a durable marker
+        # instead, so the restart classifier can see the ``policy_unreadable``
+        # stop and refuse the run a successor (a second paid run).
+        marker = _write_policy_unreadable_marker(log_dir, reason)
+        detail = "; ".join(failed_paths)
+        if marker is None:
+            # A KNOWN LIMIT: nothing on this machine would accept the marker.
+            # Say so loudly, on stderr, so it stands in worker.log.
+            print(
+                f"Finish policy unreadable: {reason}\n"
+                f"The report could not be written ({detail}), and NO marker "
+                "could be written either: the run's control folder and the "
+                "runs root are both unwritable.\n"
+                "This run leaves NOTHING on disk that says why it stopped, so "
+                "a service restart may give it a successor. KNOWN LIMIT.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"Finish policy unreadable: {reason}\n"
+                f"The report could not be written ({detail}).\n"
+                f"A marker was written to {marker}: the run stopped before "
+                "its first round, and it must not be paid for twice.",
+                file=sys.stderr,
+            )
 
 
 def _read_supervised_task(raw: str, *, run_dir: Path) -> str:

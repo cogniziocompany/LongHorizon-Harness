@@ -22,6 +22,7 @@ _PROVENANCE_FIELDS = (
     "mcp_profile",
     "mcp_profile_resolution",
     "work_origin",
+    "finish_policy",
 )
 _MAX_FINAL_RESPONSE_CHARS = 512 * 1024
 # Mirrors agent_registry's rule; owner records are untrusted input here.
@@ -32,6 +33,23 @@ _REASONING_EFFORT_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 # an agent-written owner record cannot inflate a summary response.
 _WORK_ORIGIN_KINDS = frozenset({"ticket", "goal", "ops"})
 _WORK_ORIGIN_MAX_ID_CHARS = 128
+
+
+def _safe_finish_policy(source: dict[str, Any] | None) -> str | None:
+    """The one short line that says why a run will not ask (easybutt0n-440).
+
+    Built by the SAME helper the queue entry uses, so the queue entry, the
+    run snapshot and the web run view all show exactly the same thing.
+    ``None`` when the source carries no policy at all -- a direct launch, or
+    a run record written before the fields existed.
+    """
+    if not isinstance(source, dict):
+        return None
+    if "on_finish" not in source and "result_files" not in source:
+        return None
+    from ..on_finish import finish_policy_from_entry
+
+    return finish_policy_from_entry(source).summary()
 
 
 def _safe_work_origin(value: object) -> dict[str, Any]:
@@ -97,7 +115,22 @@ def _provenance(*sources: dict[str, Any] | None) -> dict[str, Any]:
     limits = {"agent": 64, "model": 256, "workspace": 4096, "mcp_profile": 256}
     for field in _PROVENANCE_FIELDS:
         for source in sources:
-            if not isinstance(source, dict) or field not in source:
+            if not isinstance(source, dict):
+                continue
+            if field == "finish_policy":
+                # easybutt0n-440: the ONE short line that says why a run will
+                # not ask when it finishes.  It is BUILT here from the run
+                # record's own ``on_finish``/``result_files`` -- the durable
+                # owner record carries those two fields, not a pre-built
+                # line -- so the run snapshot and the web run view say
+                # exactly what the queue entry says.  A run with no policy
+                # carries no line.
+                cleaned = _safe_finish_policy(source)
+                if cleaned is not None:
+                    result[field] = cleaned
+                    break
+                continue
+            if field not in source:
                 continue
             value = source.get(field)
             if field == "role_configs":

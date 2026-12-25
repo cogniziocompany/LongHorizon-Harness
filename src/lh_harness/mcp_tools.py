@@ -595,6 +595,36 @@ def tools_manifest(*, caller_scoped: bool = True) -> list[dict[str, Any]]:
                 # goal-board item, an ops chore); it never decides whether
                 # the work may run.  The store validates it.
                 "work_origin": _work_origin_param(),
+                # easybutt0n-440: what happens when the run finishes.  "ask"
+                # (the default, and the value an omitted field takes) opens
+                # the "Task complete. Continue the run?" approval and waits
+                # for a person -- today's behavior.  "end" closes the run
+                # itself; only a caller named in [on_finish].end_allowed may
+                # ask for it, with a verified signature.
+                "on_finish": {
+                    "type": "string",
+                    "enum": ["ask", "end"],
+                    "description": (
+                        "What happens when the run finishes: 'ask' (the default, and the value an "
+                        "omitted field takes) opens the 'Task complete. Continue the run?' approval "
+                        "and waits for a person; 'end' closes the run itself without an approval. "
+                        "'end' requires a verified signature from a caller listed in "
+                        "[on_finish].end_allowed."
+                    ),
+                },
+                # easybutt0n-440: the files a run with on_finish='end' must
+                # have produced when it finishes.  Workspace-relative paths.
+                "result_files": {
+                    "type": "array",
+                    "items": {"type": "string", "maxLength": 200},
+                    "maxItems": 10,
+                    "minItems": 1,
+                    "description": (
+                        "Workspace-relative paths (1-10, each at most 200 characters) the run must "
+                        "have produced when it finishes. Required when on_finish is 'end'; ignored "
+                        "when on_finish is 'ask'."
+                    ),
+                },
             },
         ),
         _tool_spec(
@@ -937,6 +967,25 @@ def dispatch(
     if auth_token is not None and auth_token != (request_token or ""):
         return {"ok": False, "error": "invalid or missing bearer token", "code": 401}
 
+    # easybutt0n-440: an enqueue that asks for on_finish='end' needs a
+    # verified signature from a caller listed in [on_finish].end_allowed.
+    # This runs BEFORE the caller arguments are stripped (the signature
+    # lives in them) and BEFORE the scoping-ON/scoping-OFF split, because
+    # the "end" list is its own table and must work while the task-174
+    # [callers] scoping is off.  A refusal is a clear error, never a
+    # silent downgrade to "ask".
+    if tool_name == "harness_enqueue_task":
+        # Both audit records of an "end" -- denied and authorized -- go to
+        # this one folder.
+        end_audit_root = _runs_root(registry, supervisor) or getattr(queue_store, "runs_root", None)
+        end_refusal, end_verified = _check_end_authorization(
+            arguments,
+            runs_root=end_audit_root,
+            caller_configs=caller_configs,
+        )
+        if end_refusal is not None:
+            return end_refusal
+
     # A name that is not a tool at all stays 404 regardless of identity: the
     # allowlist decides refusal for tools that exist, and an unknown name has
     # nothing to authorize.  The known-tool set is the full dispatch surface
@@ -1015,10 +1064,18 @@ def dispatch(
     # REST routes' injected-table semantics.
     if caller_configs is None:
         if tool_name == "harness_enqueue_task":
+            # easybutt0n-440: the caller-identity fields are also the "end"
+            # signature fields, and they are checked by _check_end_authorization
+            # above (before this point).  They are NOT part of the enqueue
+            # body, so they are stripped here -- exactly as the scoping-ON
+            # branch strips them.  A client that sends them without asking
+            # for "end" is unaffected: the fields never reached the body.
             return _enqueue(
-                arguments,
+                strip_caller_arguments(arguments),
                 queue_store=queue_store,
                 caller=None,
+                end_verified=end_verified,
+                audit_root=end_audit_root,
                 model_fetch=model_fetch,
                 settings_runtime=settings_runtime,
             )
@@ -1074,6 +1131,8 @@ def dispatch(
             queue_store=queue_store,
             caller=caller,
             spec=specs.get(caller) if caller is not None else None,
+            end_verified=end_verified,
+            audit_root=end_audit_root,
             model_fetch=model_fetch,
             settings_runtime=settings_runtime,
         )
@@ -1370,12 +1429,136 @@ def _bounded(value: Any, *, field: str, max_chars: int = 4096, required: bool = 
     return text
 
 
+def _enqueue_requested_by(
+    arguments: dict[str, Any],
+    *,
+    caller: str | None,
+    end_verified: str | None,
+) -> str:
+    """The ``requested_by`` an enqueue stores (easybutt0n-440, finding 4).
+
+    Three cases, in order:
+
+    * an ``on_finish = "end"`` enqueue -- the VERIFIED identity, whether it
+      came from the [callers] scoping or from the [on_finish] end list;
+    * a scoping-ON enqueue without an "end" -- the verified scoping caller,
+      exactly as before;
+    * a scoping-OFF enqueue without an "end" -- the client's own text, which
+      the store still requires and still validates, exactly as before.
+    """
+    if end_verified is not None:
+        return end_verified
+    if caller is not None:
+        return caller
+    return _bounded(
+        arguments.get("requested_by"),
+        field="requested_by",
+        max_chars=256,
+        required=True,
+    )
+
+
+def _enqueue_requested_by_claimed(
+    arguments: dict[str, Any],
+    *,
+    end_verified: str | None,
+) -> str:
+    """The CLIENT's own ``requested_by`` text, kept aside (finding 4).
+
+    Only an ``on_finish = "end"`` enqueue keeps a claim: there the verified
+    identity took over ``requested_by``, and the client's text would
+    otherwise be lost.  Every other enqueue stores exactly what it stored
+    before, with no claim field at all.
+    """
+    if end_verified is None:
+        return ""
+    raw = arguments.get("requested_by")
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        return ""
+    return _bounded(raw, field="requested_by_claimed", max_chars=256)
+
+
+def _check_end_authorization(
+    arguments: dict[str, Any],
+    *,
+    runs_root: Any,
+    caller_configs: dict[str, dict[str, Any]] | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Refuse an ``on_finish = "end"`` enqueue that is not authorized.
+
+    Returns ``(refusal, verified_caller)``.  ``refusal`` is ``None`` when
+    the request may proceed (either it does not ask for "end", or it asks
+    for "end" with a verified signature from a listed caller), and an error
+    envelope when it may not.  The message always names the problem -- "end"
+    is never silently downgraded to "ask".
+
+    easybutt0n-440 (finding 4): an authorized "end" also hands back the
+    VERIFIED caller name, so the enqueue path can store THAT as
+    ``requested_by`` instead of the client's own text.  The verified name is
+    never dropped: a refusal still returns its envelope, and an authorized
+    end returns the name that checked out.
+
+    easybutt0n-440 (finding 5): a REFUSED "end" leaves a denied audit
+    record, so an operator can see who tried to use "end" and was turned
+    away.  The event carries the caller, the tool and the decision only --
+    never the task text and never a secret.
+    """
+    from .on_finish import OnFinishError, authorize_end, refused_end_caller
+
+    if not isinstance(arguments, dict):
+        return None, None
+    raw = arguments.get("on_finish")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        # No field (or an empty one) means "ask" -- today's behavior.
+        return None, None
+    if isinstance(raw, str) and raw.strip() == "ask":
+        # "ask" stays open to everybody with the plain bearer.
+        return None, None
+    if isinstance(raw, str) and raw.strip() != "end":
+        # A value that is neither "ask" nor "end" is a plain validation
+        # error; the store's own validator names the allowed values.
+        return None, None
+    try:
+        verified, reason = authorize_end(
+            arguments,
+            runs_root=runs_root,
+            caller_configs=caller_configs,
+        )
+    except OnFinishError as exc:
+        return {"ok": False, "error": str(exc), "code": 422}, None
+    if verified is None:
+        # easybutt0n-440 (finding 5): the refusal is audited BEFORE the
+        # refusal envelope is returned, so the record exists even though the
+        # request ends in an error.  The caller is the VERIFIED name, also
+        # when that caller is merely not in end_allowed -- and "anon" when
+        # the request carried no verifiable identity at all, since an
+        # unverified claim is not an identity.
+        emit_refusal_audit(
+            runs_root,
+            caller=refused_end_caller(
+                arguments,
+                runs_root=runs_root,
+                caller_configs=caller_configs,
+            ),
+            tool="harness_enqueue_task",
+            run_id=None,
+        )
+        return {
+            "ok": False,
+            "error": f"on_finish='end' refused: {reason}",
+            "code": 403,
+        }, None
+    return None, verified
+
+
 def _enqueue(
     arguments: dict[str, Any],
     *,
     queue_store: Any,
     caller: str | None = None,
     spec: dict[str, Any] | None = None,
+    end_verified: str | None = None,
+    audit_root: Any = None,
     model_fetch: Any = None,
     settings_runtime: Any = None,
 ) -> dict[str, Any]:
@@ -1429,13 +1612,17 @@ def _enqueue(
         # requested_by and dedup_key passes through to the store's own
         # validation.  When scoping is OFF (no [callers] table) the caller
         # argument is None and the client value is required instead.
-        "requested_by": caller
-        if caller is not None
-        else _bounded(
-            arguments.get("requested_by"),
-            field="requested_by",
-            max_chars=256,
-            required=True,
+        #
+        # easybutt0n-440 (finding 4): an "end" enqueue has a verified
+        # identity even while the [callers] scoping is off -- the "end" list
+        # is its own table.  There the VERIFIED name is stored as
+        # ``requested_by`` and the client's own text is kept aside in
+        # ``requested_by_claimed``.  Every enqueue without an "end" is stored
+        # exactly as today.
+        "requested_by": _enqueue_requested_by(
+            arguments,
+            caller=caller,
+            end_verified=end_verified,
         ),
         "dedup_key": _bounded(arguments.get("dedup_key"), field="dedup_key", max_chars=256),
         # fc-H2: validated by the store (int 1..1440 or omitted).
@@ -1484,11 +1671,26 @@ def _enqueue(
     raw_work_origin = arguments.get("work_origin")
     if raw_work_origin is not None:
         body["work_origin"] = raw_work_origin
+    # easybutt0n-440: the finish policy and the files it must produce.  Both
+    # are forwarded ONLY when actually supplied, so an enqueue without them
+    # produces the same body as before (the store's default is "ask", today's
+    # behavior).  The store validates the values; the authorization for
+    # "end" happened earlier in the dispatch (see _check_end_authorization).
+    raw_on_finish = arguments.get("on_finish")
+    if raw_on_finish is not None:
+        body["on_finish"] = raw_on_finish
+    raw_result_files = arguments.get("result_files")
+    if raw_result_files is not None:
+        body["result_files"] = raw_result_files
     from fastapi import HTTPException  # lazy: R6 503 carrier from the store
     try:
         entry = queue_store.create(
             body,
             verified_caller=caller,
+            requested_by_claimed=_enqueue_requested_by_claimed(
+                arguments,
+                end_verified=end_verified,
+            ),
             model_fetch=model_fetch,
             settings_runtime=settings_runtime,
         )
@@ -1499,6 +1701,26 @@ def _enqueue(
         return {"ok": False, "error": exc.detail, "code": exc.status_code}
     except ValueError as exc:
         return {"ok": False, "error": str(exc), "code": 422}
+    # easybutt0n-440 (finding 5): an authorized "end" leaves ONE audit record
+    # naming the verified caller and the queue id it created, so an operator
+    # can see who used "end".  The event carries the identity, the tool and
+    # the decision only -- never the task text and never a secret.  An
+    # enqueue that does not ask for an "end" has no verified name and leaves
+    # no record at all.  The record is emitted after the store assigned the
+    # queue id.
+    if end_verified is not None:
+        # The same folder as the denied record (see _check_end_authorization):
+        # the node's runs root first, the store's own only as a fallback.
+        emit_caller_audit(
+            audit_root or getattr(queue_store, "runs_root", None),
+            {
+                "caller": end_verified,
+                "tool": "harness_enqueue_task",
+                "run_id": entry.queue_id,
+                "queue_id": entry.queue_id,
+                "decision": "authorized",
+            },
+        )
     result: dict[str, Any] = {"ok": True, "queue_id": entry.queue_id, "status": entry.status}
     warnings = _contention_warnings(
         entry.workspace,
