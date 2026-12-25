@@ -2270,7 +2270,11 @@ def create_app(
         away.  The event carries the caller, the tool and the decision only
         -- never the task text and never a secret.
         """
-        from ..on_finish import OnFinishError, authorize_end_headers
+        from ..on_finish import (
+            OnFinishError,
+            authorize_end_headers,
+            refused_end_caller_headers,
+        )
 
         raw = body.get("on_finish")
         if raw is None or (isinstance(raw, str) and not raw.strip()):
@@ -2293,12 +2297,17 @@ def create_app(
         if verified is None:
             # easybutt0n-440 (finding 5): the refusal is audited BEFORE the
             # 403 is raised, so the record exists even though the request
-            # ends in an error.  The caller is the VERIFIED name -- "anon"
-            # when the request carried no verifiable identity at all, since
-            # an unverified claim is not an identity.
+            # ends in an error.  The caller is the VERIFIED name, also when
+            # that caller is merely not in end_allowed -- and "anon" when the
+            # request carried no verifiable identity at all, since an
+            # unverified claim is not an identity.
             emit_refusal_audit(
                 runs_root,
-                caller=ANON_CALLER,
+                caller=refused_end_caller_headers(
+                    request.headers,
+                    runs_root=runs_root,
+                    caller_configs=caller_specs,
+                ),
                 tool="harness_enqueue_task",
                 run_id=None,
             )

@@ -975,9 +975,12 @@ def dispatch(
     # [callers] scoping is off.  A refusal is a clear error, never a
     # silent downgrade to "ask".
     if tool_name == "harness_enqueue_task":
+        # Both audit records of an "end" -- denied and authorized -- go to
+        # this one folder.
+        end_audit_root = _runs_root(registry, supervisor) or getattr(queue_store, "runs_root", None)
         end_refusal, end_verified = _check_end_authorization(
             arguments,
-            runs_root=_runs_root(registry, supervisor) or getattr(queue_store, "runs_root", None),
+            runs_root=end_audit_root,
             caller_configs=caller_configs,
         )
         if end_refusal is not None:
@@ -1072,6 +1075,7 @@ def dispatch(
                 queue_store=queue_store,
                 caller=None,
                 end_verified=end_verified,
+                audit_root=end_audit_root,
                 model_fetch=model_fetch,
                 settings_runtime=settings_runtime,
             )
@@ -1128,6 +1132,7 @@ def dispatch(
             caller=caller,
             spec=specs.get(caller) if caller is not None else None,
             end_verified=end_verified,
+            audit_root=end_audit_root,
             model_fetch=model_fetch,
             settings_runtime=settings_runtime,
         )
@@ -1498,7 +1503,7 @@ def _check_end_authorization(
     away.  The event carries the caller, the tool and the decision only --
     never the task text and never a secret.
     """
-    from .on_finish import OnFinishError, authorize_end
+    from .on_finish import OnFinishError, authorize_end, refused_end_caller
 
     if not isinstance(arguments, dict):
         return None, None
@@ -1524,12 +1529,17 @@ def _check_end_authorization(
     if verified is None:
         # easybutt0n-440 (finding 5): the refusal is audited BEFORE the
         # refusal envelope is returned, so the record exists even though the
-        # request ends in an error.  The caller is the VERIFIED name --
-        # "anon" when the request carried no verifiable identity at all,
-        # since an unverified claim is not an identity.
+        # request ends in an error.  The caller is the VERIFIED name, also
+        # when that caller is merely not in end_allowed -- and "anon" when
+        # the request carried no verifiable identity at all, since an
+        # unverified claim is not an identity.
         emit_refusal_audit(
             runs_root,
-            caller=ANON_CALLER,
+            caller=refused_end_caller(
+                arguments,
+                runs_root=runs_root,
+                caller_configs=caller_configs,
+            ),
             tool="harness_enqueue_task",
             run_id=None,
         )
@@ -1548,6 +1558,7 @@ def _enqueue(
     caller: str | None = None,
     spec: dict[str, Any] | None = None,
     end_verified: str | None = None,
+    audit_root: Any = None,
     model_fetch: Any = None,
     settings_runtime: Any = None,
 ) -> dict[str, Any]:
@@ -1698,8 +1709,10 @@ def _enqueue(
     # no record at all.  The record is emitted after the store assigned the
     # queue id.
     if end_verified is not None:
+        # The same folder as the denied record (see _check_end_authorization):
+        # the node's runs root first, the store's own only as a fallback.
         emit_caller_audit(
-            getattr(queue_store, "runs_root", None),
+            audit_root or getattr(queue_store, "runs_root", None),
             {
                 "caller": end_verified,
                 "tool": "harness_enqueue_task",

@@ -186,6 +186,64 @@ def authorize_end(
     return name, ""
 
 
+def refused_end_caller(
+    arguments: dict[str, Any],
+    *,
+    runs_root: Any,
+    caller_configs: dict[str, dict[str, Any]] | None = None,
+) -> str:
+    """Return the name to record for a REFUSED ``on_finish = "end"``.
+
+    easybutt0n-440 (finding 5): a caller that signs correctly but is not in
+    ``[on_finish].end_allowed`` is a KNOWN caller, so the denied record names
+    it.  Everything else -- no signature, a bad or expired one, a name whose
+    secret this node does not hold -- is "anon": a claim is not an identity.
+
+    This only answers "who asked"; it never authorizes anything.
+    """
+    raw = arguments.get("caller")
+    name = raw.strip() if isinstance(raw, str) else ""
+    if not name:
+        return ANON_CALLER
+    specs = end_caller_specs(caller_configs, load_end_allowed(runs_root))
+    # The list check is satisfied with the name itself, so what remains is
+    # the identity check alone: name shape, freshness and signature.
+    verified, _ = verify_end_caller(
+        raw,
+        arguments.get("caller_ts"),
+        arguments.get("caller_sig"),
+        specs,
+        [name],
+    )
+    return verified
+
+
+def _header_arguments(headers: Any) -> dict[str, Any]:
+    """Return the three signature headers under their argument names."""
+    from .caller_auth import header_names
+
+    names = header_names()
+    return {
+        "caller": headers.get(names["caller"]),
+        "caller_ts": headers.get(names["timestamp"]),
+        "caller_sig": headers.get(names["signature"]),
+    }
+
+
+def refused_end_caller_headers(
+    headers: Any,
+    *,
+    runs_root: Any,
+    caller_configs: dict[str, dict[str, Any]] | None = None,
+) -> str:
+    """The REST twin of :func:`refused_end_caller`."""
+    return refused_end_caller(
+        _header_arguments(headers),
+        runs_root=runs_root,
+        caller_configs=caller_configs,
+    )
+
+
 def authorize_end_headers(
     headers: Any,
     *,
@@ -198,15 +256,8 @@ def authorize_end_headers(
     ``X-Harness-Caller`` / ``X-Harness-Timestamp`` / ``X-Harness-Signature``
     headers, and the same verified-name rule applies.
     """
-    from .caller_auth import header_names
-
-    names = header_names()
     return authorize_end(
-        {
-            "caller": headers.get(names["caller"]),
-            "caller_ts": headers.get(names["timestamp"]),
-            "caller_sig": headers.get(names["signature"]),
-        },
+        _header_arguments(headers),
         runs_root=runs_root,
         caller_configs=caller_configs,
     )
