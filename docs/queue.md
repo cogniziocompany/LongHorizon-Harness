@@ -718,6 +718,31 @@ alike, so the two are the same case, and the entry may well have carried
 run really has no policy; a run that was told to close itself and cannot
 prove it would open the approval and wait for a person forever.
 
+### Where the result files are after the run
+
+The result check and the workspace park are separate things. The check runs in
+the worker (`manager._human_gate`, `dashboard.gate._end_without_asking`,
+`on_finish.check_result_files`); the park runs in the supervisor
+(`supervisor.service._maybe_park_terminal_workspace`,
+`workspace_park.park_workspace`) on the run's status alone. Nothing there
+orders the check before the park, so this document does not claim it runs
+first: a run whose worker died never reaches `check_result_files`.
+
+A workspace **with a git remote** is parked after the run:
+`workspace_park.park_workspace` stashes the uncommitted files as `lh-harness
+park <run id>`, so the result file is **no longer in the folder** after the
+park. It is a `stash push -u`, so an untracked result file is in it too: a
+caller gets it back by committing and pushing it in the run, or from the stash.
+
+A workspace **without a remote** is not parked; its files stay:
+`park_workspace` calls `workspace_park._detect_default_branch`, which needs an
+`origin` to name a default branch, so it fails. Such a workspace only starts
+when the queue entry owns it: `Launcher._launch` sets `continuation` when the
+entry has `branch` or `continue_branch` (`launcher.py:2419`), and
+`workspace_guard.resolve_run_base` hands it back unchanged, in mode
+`"continuation"`, with no relocation, stash or fetch (`workspace_guard.py:313`,
+`workspace_guard.py:336-341`).
+
 ## Postgres backend and migration order
 
 The file store (atomic JSON files under the runs root) is the default. Setting
