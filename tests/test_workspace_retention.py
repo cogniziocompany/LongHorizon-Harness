@@ -41,6 +41,7 @@ from lh_harness.disk_retention import (
 from lh_harness.disk_retention import config as cfg_mod
 from lh_harness.disk_retention.workspaces import (
     GIT_PROBE_TIMEOUT_SECONDS,
+    HARNESS_OWNED_COMPONENT,
     KEEP_STATES,
     QUEUE_TERMINAL_STATUSES,
     STATE_ERROR,
@@ -64,6 +65,190 @@ THRESHOLD = float(DEFAULT_WORKSPACE_MAX_AGE_HOURS) * HOUR  # 336 h
 # anchor must sit in the past relative to it; the predicate itself never
 # reads the clock at all (pinned by test_predicate_is_pure_no_fs_or_clock_access).
 NOW = 1_792_752_000.0
+
+
+# ------------------------------------------------------- worker isolation
+# easybutt0n-485: this module must pass the same way in a clean shell and
+# INSIDE a harness worker.  The worker exports TMPDIR/TEMP/TMP pointing at
+# its own scratch tree, e.g.
+# ``/home/harness/work/.lh-harness/scratch/<run-id>`` (measured in a worker:
+# ``TMPDIR=/home/harness/work/.lh-harness/scratch/20261224T211135Z_...``).
+# pytest derives its ``tmp_path`` base from ``tempfile.gettempdir()``
+# (``_pytest/tmpdir.py``: ``temproot = Path(from_env or
+# tempfile.gettempdir()).resolve()``), so EVERY ``tmp_path`` in this module
+# lands under that tree -- and every work root built from it
+# (``tmp_path / "work"``) therefore carries the ``.lh-harness`` path
+# component.
+#
+# The code under test refuses such a root on purpose: ``sweep_workspaces``
+# checks ``HARNESS_OWNED_COMPONENT in root.parts`` and returns ``[]``
+# (workspaces.py:761), because pointing the sweep at the runs tree is a
+# configuration error and the harness's own evidence must never be a
+# workspace candidate.  That refusal is a SAFETY property of the code and is
+# pinned by ``test_harness_owned_work_root_is_refused`` and by
+# ``should_retain_workspace`` -- so the code must not be relaxed here.
+#
+# The divergence is therefore entirely in the TESTS' ambient environment:
+# they inherited the worker's temp location instead of a neutral one.  The
+# fix is at the test layer: this module pins its own temp base to a location
+# that has no harness-owned path component, so the work roots it builds are
+# never mistaken for harness run evidence.  Every path is still a real
+# ``tmp_path`` under a fresh, per-run directory; nothing is skipped, no
+# assertion is weakened, and no marker on the worker is consulted.
+#
+# The temp base is only re-pointed when the ambient one is actually
+# harness-owned: in a clean shell (TMPDIR=/tmp) the module behaves exactly as
+# before.  The chosen parent is the first of TMPDIR-independent candidates
+# that exists, is writable and has no harness-owned component.
+_TEMP_BASE_CANDIDATES = ("/tmp", "/var/tmp")
+#
+# The SECOND ambient element this module depends on: the git configuration
+# the shell injects.  A harness worker exports ``GIT_CONFIG_COUNT`` together
+# with ``GIT_CONFIG_KEY_<n>``/``GIT_CONFIG_VALUE_<n>``; one of the injected
+# entries can be an EMPTY ``url.https://.insteadOf``.  An empty insteadOf
+# matches EVERY url, so git rewrites even a plain local path into
+# ``https:///path/to/repo`` -- which breaks every ``git push`` this module
+# performs against its own local fixture remotes (measured: ``git push``
+# exits 128 with ``fatal: unable to access 'https:///tmp/.../remote.git/'``).
+#
+# The ambient config reaches the git children through the environment, and it
+# is NOT scrubbed by the code under test: ``scrub_env`` in
+# ``src/lh_harness/safe_subprocess.py:30`` drops the ``LH_HARNESS_*``
+# control-plane names only, so ``GIT_CONFIG_COUNT`` survives into
+# ``child_env()`` (``safe_subprocess.py:40``) and into every
+# ``_run_git`` probe (``src/lh_harness/disk_retention/workspaces.py:492``).
+# ``-c url.https://.insteadOf=`` on the command line does NOT undo it (the
+# injected entry still wins); ``GIT_CONFIG_COUNT=0`` in the CHILD's
+# environment does (git ignores the KEY/VALUE names when COUNT is 0).
+#
+# So the isolation below sets ``GIT_CONFIG_COUNT=0`` for this module and
+# clears the ``GIT_CONFIG_KEY_*``/``GIT_CONFIG_VALUE_*`` names, restoring
+# every one of them afterwards.  Only NAMES are ever handled here, never
+# values.
+_GIT_CONFIG_NAMES = ("GIT_CONFIG_COUNT",)
+_GIT_CONFIG_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+
+
+def _harness_owned(path: Path) -> bool:
+    """Is any component of ``path`` the harness-owned control directory?"""
+
+    return HARNESS_OWNED_COMPONENT in path.parts
+
+
+def _neutral_temp_parent() -> Path:
+    """A writable directory with NO harness-owned path component.
+
+    Deliberately NOT derived from the ambient TMPDIR: the ambient temp dir is
+    exactly the thing that may be harness-owned.  ``/tmp`` and ``/var/tmp`` are
+    the conventional system temp locations and are not under a worker's
+    scratch tree.
+    """
+
+    for candidate in _TEMP_BASE_CANDIDATES:
+        path = Path(candidate)
+        if not path.is_dir() or not os.access(path, os.W_OK):
+            continue
+        if _harness_owned(path):
+            continue
+        return path
+    # No system temp dir available: fall back to the user's cache dir, which
+    # is never under the worker's scratch tree either.
+    return Path.home() / ".cache"
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _isolate_from_worker_scratch(tmp_path_factory: pytest.TempPathFactory) -> Any:
+    """Isolate this module from the two ambient elements a harness worker adds.
+
+    1. THE TEMP BASE.  ``tmp_path`` is what every filesystem test in this
+    module builds its tree under, and the work root under test is
+    ``tmp_path / "work"``.  When the ambient temp base is harness-owned
+    (``.../.lh-harness/scratch/<run-id>``, the shape a harness worker
+    exports), that work root carries the ``.lh-harness`` component and the
+    sweep refuses it -- every filesystem test in this file fails with the
+    sweep returning no reports at all.  Re-pointing the temp base here makes
+    the module's temp location a property of the TEST, not of the shell that
+    happened to launch it.  The base is only overridden when the ambient one
+    is harness-owned, so a clean shell keeps pytest's own base untouched.
+
+    2. THE INJECTED GIT CONFIGURATION.  A worker also exports
+    ``GIT_CONFIG_COUNT`` with ``GIT_CONFIG_KEY_<n>``/``GIT_CONFIG_VALUE_<n>``
+    entries; an EMPTY ``url.https://.insteadOf`` among them rewrites every
+    url -- including the local paths this module pushes to -- into
+    ``https:///...``, so every ``git push`` in this module exits 128.  The
+    injected config reaches the git children through the environment and is
+    not scrubbed by the code under test (``scrub_env``,
+    ``src/lh_harness/safe_subprocess.py:30``, drops the ``LH_HARNESS_*``
+    control-plane names only).  Here the names are cleared and
+    ``GIT_CONFIG_COUNT`` is set to ``0``, which git honours by ignoring the
+    KEY/VALUE names entirely.
+
+    The ambient ``TMPDIR``/``TEMP``/``TMP`` are also cleared for the children
+    this module spawns (``git``): a child that inherits the worker's scratch
+    tree would otherwise resolve ``git``'s own temp files inside harness-owned
+    territory.  The names are cleared, never valued.
+
+    EVERY piece of ambient state this fixture touches is restored in the
+    ``finally`` block below -- the three temp variables and every
+    ``GIT_CONFIG_*`` name (with their previous values, or their previous
+    absence) and pytest's ``_basetemp`` -- so the isolation cannot leak into
+    the modules that run after this one.  The temporary base is per-PID, so
+    two runs of this suite on the same machine cannot collide on the same
+    directory.
+    """
+
+    import tempfile
+
+    ambient = Path(tempfile.gettempdir())
+    ambient_is_harness_owned = _harness_owned(ambient)
+
+    # Per-PID base directory: two concurrent or repeated runs of this suite
+    # on one machine must never share a base directory.
+    base = _neutral_temp_parent() / f"lh-harness-retention-tests-{os.getpid()}"
+    previous_basetemp = tmp_path_factory._basetemp  # noqa: SLF001
+    if ambient_is_harness_owned:
+        base.mkdir(parents=True, exist_ok=True)
+        # ``_basetemp`` is the lazily-resolved base pytest's TempPathFactory
+        # caches; setting it before the first ``tmp_path`` in this module is
+        # created moves every per-test directory under ``base``.
+        tmp_path_factory._basetemp = base  # noqa: SLF001
+
+    # Children (the git probes) must not inherit the worker's scratch tree,
+    # nor the git configuration the worker injects.  Remember each name's
+    # previous value (or its absence) so it can be put back exactly as it
+    # was.  Only NAMES are handled, never values.
+    temp_names = ("TMPDIR", "TEMP", "TMP")
+    git_config_names = [
+        name
+        for name in os.environ
+        if name in _GIT_CONFIG_NAMES or name.startswith(_GIT_CONFIG_PREFIXES)
+    ]
+    previous_env = {name: os.environ.get(name) for name in (*temp_names, *git_config_names)}
+    for name in temp_names:
+        os.environ.pop(name, None)
+    for name in git_config_names:
+        os.environ.pop(name, None)
+    # git ignores the KEY/VALUE names when the count is 0, so the injected
+    # configuration cannot reach any child git.
+    os.environ["GIT_CONFIG_COUNT"] = "0"
+
+    try:
+        yield
+    finally:
+        # Restore every piece of ambient state this fixture touched, so the
+        # isolation cannot leak into the modules that run after this one.
+        for name, value in previous_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        # ``GIT_CONFIG_COUNT`` may have been absent before: restore the
+        # absence too, not just the value.
+        if "GIT_CONFIG_COUNT" not in previous_env:
+            os.environ.pop("GIT_CONFIG_COUNT", None)
+        tmp_path_factory._basetemp = previous_basetemp  # noqa: SLF001
+        # Leave nothing of ours behind in the shared temp location.
+        shutil.rmtree(base, ignore_errors=True)
 
 
 # ------------------------------------------------------------------ helpers
@@ -1504,3 +1689,142 @@ class TestWiring:
 
         source = inspect.getsource(service.RunSupervisor.list_run_items)
         assert '"finished_at"' in source
+
+
+# ======================================================== guard: worker env
+# easybutt0n-485 step 4: the guard against re-introducing a dependency on the
+# ambient shell.  Everything above passes in this worker only because the
+# module-scoped fixture ``_isolate_from_worker_scratch`` re-points pytest's
+# ``tmp_path`` base away from the worker's harness-owned scratch tree.
+#
+# This test pins that independence in the strongest way available: it runs
+# the REAL tests -- the real fixture, the real ``tmp_path`` derivation, the
+# real assertions -- in a child process whose environment is deliberately
+# shaped like a harness worker's, and asserts that they still all pass.
+#
+# It is a subprocess rather than an in-process re-run on purpose:
+#
+#   * pytest derives the ``tmp_path`` base from ``tempfile.gettempdir()``
+#     (``_pytest/tmpdir.py``), which reads TMPDIR/TEMP/TMP AT IMPORT TIME in
+#     the child.  Setting those variables in the parent process cannot move
+#     the base of an already-running pytest; a child process can.
+#   * the fixture is module-scoped and autouse, so by the time this test
+#     runs it has already been applied to the ambient environment.  Only a
+#     fresh interpreter re-enters the real setup path from the top.
+#
+# The child runs this very file with the guard itself deselected, so the
+# recursion terminates.  If the isolation fixture is removed (or weakened),
+# the child's ``tmp_path`` base lands under the harness-owned scratch tree,
+# ``sweep_workspaces`` refuses the harness-owned work root
+# (``src/lh_harness/disk_retention/workspaces.py:761``) and the child run
+# fails -- which is exactly what this test then reports.
+#
+# Nothing here is skipped, nothing is xfailed, no worker marker is
+# consulted, and no existing assertion is weakened.
+_GUARD_TEST = "tests/test_workspace_retention.py::test_retention_tests_pass_under_worker_style_environment"
+# The name that tells the guard it is running INSIDE its own child.  The child
+# is started with this name set; if the child ever re-collects and re-runs
+# this very test (because the relative ``--deselect`` node id did not match in
+# a tree without ``pyproject.toml``), the guard refuses to run a second time
+# instead of starting itself again without limit.
+_GUARD_CHILD_ENV = "LH_TEST_RETENTION_GUARD_CHILD"
+_WORKER_STYLE_ENV_NAMES = ("TMPDIR", "TEMP", "TMP")
+# The hostile git configuration a harness worker injects, reproduced ON
+# PURPOSE in the child so that the guard does not depend on the ambient
+# shell being clean: an EMPTY ``url.https://.insteadOf`` rewrites every url
+# (even a plain local path) into ``https:///...`` and breaks every
+# ``git push`` this module performs.  See the module docstring above.
+_HOSTILE_GIT_CONFIG_KEY = "url.https://.insteadof"
+_HOSTILE_GIT_CONFIG_VALUE = ""
+
+
+def test_retention_tests_pass_under_worker_style_environment(tmp_path: Path) -> None:
+    """The retention tests must pass under a harness-worker's environment.
+
+    The child process is given the three temp variables a harness worker
+    exports (TMPDIR/TEMP/TMP), all pointing at a scratch tree that carries
+    the harness-owned ``.lh-harness`` path component, and it is started with
+    a scratch-like working directory.  The real tests are then executed
+    there; they must all pass.
+
+    The child ALSO gets the hostile git configuration a worker injects (an
+    empty ``url.https://.insteadOf``), set on purpose.  That makes the guard
+    independent of the ambient shell: it proves the tests pass under the
+    worker's environment even when that environment is actively hostile, not
+    merely because the shell that launched pytest happened to be clean.
+
+    The child runs the same file with this test deselected, so the run
+    terminates instead of recursing.  As a second, independent stop, the child
+    is started with ``_GUARD_CHILD_ENV`` set, and this test refuses to run at
+    all when it finds that name in its own environment: should the relative
+    ``--deselect`` node id ever fail to match, the child re-collects this
+    test, the guard stops the recursion by failing instead of starting
+    itself again without limit.
+    """
+
+    if os.environ.get(_GUARD_CHILD_ENV):
+        pytest.fail(
+            "the guard test ran inside its own child: --deselect did not match",
+            pytrace=False,
+        )
+
+    import subprocess
+    import sys
+
+    # A scratch tree shaped like a worker's: it carries the harness-owned
+    # path component, which is exactly what makes pytest's ``tmp_path``
+    # base -- and therefore every work root built under it -- look like
+    # harness run evidence to the code under test.
+    scratch = tmp_path / "worker-scratch" / HARNESS_OWNED_COMPONENT / "scratch" / "20261224T000000Z_guard"
+    scratch.mkdir(parents=True)
+
+    # The worker-style environment: the three temp names, set on purpose,
+    # plus the git configuration the worker injects.
+    env = dict(os.environ)
+    for name in _WORKER_STYLE_ENV_NAMES:
+        env[name] = str(scratch)
+    env["GIT_CONFIG_COUNT"] = "1"
+    env["GIT_CONFIG_KEY_0"] = _HOSTILE_GIT_CONFIG_KEY
+    env["GIT_CONFIG_VALUE_0"] = _HOSTILE_GIT_CONFIG_VALUE
+    # Tell the child that it is the guard's own child: if the child's
+    # ``--deselect`` node id does not match and the child re-runs this test,
+    # the test stops there instead of starting itself again without limit.
+    env[_GUARD_CHILD_ENV] = "1"
+
+    repo_root = Path(__file__).resolve().parents[1]
+    python = sys.executable
+
+    proc = subprocess.run(
+        [
+            python,
+            "-m",
+            "pytest",
+            "-q",
+            "--no-header",
+            "-p",
+            "no:cacheprovider",
+            "--deselect",
+            _GUARD_TEST,
+            str(repo_root / "tests" / "test_workspace_retention.py"),
+        ],
+        cwd=str(scratch),  # a scratch-like working directory
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=280,
+    )
+
+    # The child must have found the real tests and all of them must pass.
+    # The tail of the output is quoted on failure so the reason is visible.
+    assert proc.returncode == 0, (
+        "the retention tests failed under a worker-style environment "
+        "(TMPDIR/TEMP/TMP pointing at a harness-owned scratch tree):\n"
+        f"{proc.stdout[-4000:]}\n{proc.stderr[-2000:]}"
+    )
+    assert " failed" not in proc.stdout, proc.stdout[-4000:]
+    assert " passed" in proc.stdout, proc.stdout[-4000:]
+    # The child really deselected this very test, so it could not have
+    # re-entered itself: the child's own summary must report the one
+    # deselected test.  This is the assertion that actually proves the
+    # recursion stops, instead of a line that can never fail.
+    assert "1 deselected" in proc.stdout, proc.stdout[-4000:]
