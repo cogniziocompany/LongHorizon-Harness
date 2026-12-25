@@ -734,14 +734,18 @@ park <run id>`, so the result file is **no longer in the folder** after the
 park. It is a `stash push -u`, so an untracked result file is in it too: a
 caller gets it back by committing and pushing it in the run, or from the stash.
 
-A workspace **without a remote** is not parked; its files stay:
-`park_workspace` calls `workspace_park._detect_default_branch`, which needs an
-`origin` to name a default branch, so it fails. Such a workspace only starts
-when the queue entry owns it: `Launcher._launch` sets `continuation` when the
-entry has `branch` or `continue_branch` (`launcher.py:2419`), and
-`workspace_guard.resolve_run_base` hands it back unchanged, in mode
-`"continuation"`, with no relocation, stash or fetch (`workspace_guard.py:313`,
-`workspace_guard.py:336-341`).
+A workspace **without a remote** is not parked and its files stay:
+`workspace_park._detect_default_branch` finds no default branch, so
+`park_workspace` fails before it stashes anything. The same holds for a remote
+that names no default branch (no `origin/HEAD`, `main` or `master`).
+**Exception:** a folder whose name contains `powerplatform` falls back to
+`develop`, so its files are stashed first and the park fails only afterwards;
+the result file is then in the stash, not in the folder.
+
+A workspace without a remote only starts when the queue entry owns it:
+`Launcher._launch` sets `continuation` when the entry has `branch` or
+`continue_branch`, and `workspace_guard.resolve_run_base` hands it back
+unchanged, with no relocation, stash or fetch.
 
 ## Postgres backend and migration order
 
