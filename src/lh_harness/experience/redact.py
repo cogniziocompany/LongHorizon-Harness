@@ -90,6 +90,25 @@ _PRIVATE_KEY_BLOCK_RE = re.compile(
     r"(-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----)(.*?)(-----END (?:[A-Z0-9]+ )?PRIVATE KEY-----)",
     re.DOTALL,
 )
+_PRIVATE_KEY_END_RE = re.compile(r"-----END (?:[A-Z0-9]+ )?PRIVATE KEY-----")
+
+
+def _mask_private_key_blocks(value: str) -> str:
+    """Mask every block, in linear time.
+
+    Behind the last END marker no block can close.  Without this cut every
+    BEGIN there scans to the end of the text for nothing: 8000 of them took
+    6 seconds.
+    """
+    cut = 0
+    for match in _PRIVATE_KEY_END_RE.finditer(value):
+        cut = match.end()
+    if not cut:
+        return value
+    return _PRIVATE_KEY_BLOCK_RE.sub(
+        lambda match: f"{match.group(1)}\n{REDACTED}\n{match.group(3)}", value[:cut]
+    ) + value[cut:]
+
 
 # Bearer scheme + token. The 8-char minimum and the token charset keep prose
 # ("bearer tokens rotate daily" — "tokens" is 6 lowercase chars) from being
@@ -159,10 +178,7 @@ def redact_text(text: str) -> str:
     value = str(text)
     if not value:
         return value
-    value = _PRIVATE_KEY_BLOCK_RE.sub(
-        lambda match: f"{match.group(1)}\n{REDACTED}\n{match.group(3)}",
-        value,
-    )
+    value = _mask_private_key_blocks(value)
     value = _URL_PASSWORD_RE.sub(
         lambda match: f"{match.group(1)}{REDACTED}{match.group(3)}", value
     )
