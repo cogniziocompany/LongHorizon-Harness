@@ -18,7 +18,7 @@ import os
 import json
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from unittest.mock import patch
 
 import pytest
@@ -83,6 +83,14 @@ def test_store_column_list_and_row_values_cover_the_new_fields() -> None:
             assert values[column] is None, column
             assert expected[column] == "", column
             continue
+        if column == "arg_digest":
+            # easybutt0n-176: an entry with no digest carries NULL in the
+            # row, and its projection has no ``arg_digest`` key at all --
+            # the same "no digest was recorded" reading a row written before
+            # the column gave back.
+            assert values[column] is None, column
+            assert "arg_digest" not in expected, column
+            continue
         assert values[column] == expected[column], column
 
 
@@ -112,7 +120,7 @@ class _FakeCursor:
     def execute(self, sql: str, params: Any = None) -> None:
         self.conn.statements.append((sql, params))
         text = " ".join(sql.split())
-        cols = pg_queue._QUEUE_COLUMNS
+        cols = self.conn.columns
         if text.startswith("INSERT INTO harness.queue ("):
             row = tuple(params)
             self.conn.rows[row[0]] = row
@@ -121,6 +129,10 @@ class _FakeCursor:
             row = tuple(params[: len(cols)])
             self.conn.rows[params[-1]] = row
             self._result = []
+        elif text.startswith("SELECT") and "FROM information_schema.columns" in text:
+            # The probe for the digest column: the fake answers with the
+            # columns the modelled database actually has.
+            self._result = [(1,)] if "arg_digest" in cols else []
         elif text.startswith("SELECT") and "FROM harness.queue WHERE queue_id" in text:
             row = self.conn.rows.get(params[0])
             self._result = [row] if row else []
@@ -140,11 +152,15 @@ class _FakeCursor:
 
 
 class _FakeConn:
-    def __init__(self) -> None:
+    def __init__(self, columns: tuple[str, ...] | None = None) -> None:
         self.statements: list[tuple[str, Any]] = []
         self.rows: dict[str, tuple[Any, ...]] = {}
         self.commits = 0
         self.rollbacks = 0
+        # The columns the modelled database has.  A database without the
+        # ``arg_digest`` column is the "the code arrived before the
+        # migration" state the store must survive.
+        self.columns = tuple(columns) if columns is not None else tuple(pg_queue._QUEUE_COLUMNS)
         self.closed_cursors = 0
 
     def cursor(self) -> _FakeCursor:
@@ -163,6 +179,25 @@ def fake_store() -> tuple[pg_queue.PgQueueStore, _FakeConn]:
     with patch("lh_harness.pg_queue._pg_connect", return_value=conn):
         store = pg_queue.PgQueueStore("postgresql://fake/scratch")
     return store, conn
+
+
+@pytest.fixture()
+def fake_store_without_digest_column() -> Callable[[], tuple[pg_queue.PgQueueStore, _FakeConn]]:
+    """Build a store against a database with NO ``arg_digest`` column.
+
+    This is the "the code was deployed before the migration" state: the store
+    must still create the entry, just without a digest.  It is a FACTORY, so
+    a test can build the store inside its ``caplog`` context and see the
+    "the column is missing" warning the store says when it connects.
+    """
+    conn = _FakeConn(columns=tuple(c for c in pg_queue._QUEUE_COLUMNS if c != "arg_digest"))
+
+    def build() -> tuple[pg_queue.PgQueueStore, _FakeConn]:
+        with patch("lh_harness.pg_queue._pg_connect", return_value=conn):
+            store = pg_queue.PgQueueStore("postgresql://fake/scratch")
+        return store, conn
+
+    return build
 
 
 def _comparable(entry: QueueEntry) -> dict[str, Any]:
@@ -378,3 +413,189 @@ def test_time_limit_round_trips_through_the_pg_store(fake_store) -> None:
     )
     assert dict(zip(pg_queue._QUEUE_COLUMNS, conn.rows[unlimited.queue_id]))["time_limit_minutes"] is None
     assert store.get(unlimited.queue_id).time_limit_minutes is None
+
+
+# --- easybutt0n-176: the argument digest -----------------------------------
+#
+# The Postgres store writes the SAME digest the file store writes: a
+# sha256 over the sorted-json form of the normalized request.  The column is
+# ``arg_digest`` (migrations/008_harness_queue_arg_digest.sql).
+
+
+_PG_DIGEST_BODY = {
+    "name": "pg digest task",
+    "task": "do the thing",
+    "workspace": "/w",
+    "max_rounds": 5,
+    "trio": "kimi",
+    "priority": 3,
+    "requested_by": "ci",
+}
+
+
+def test_arg_digest_column_is_part_of_the_queue_row(fake_store) -> None:
+    store, conn = fake_store
+    assert "arg_digest" in pg_queue._QUEUE_COLUMNS
+    entry = store.create(dict(_PG_DIGEST_BODY, dedup_key="pg-digest-1"))
+    row = dict(zip(pg_queue._QUEUE_COLUMNS, conn.rows[entry.queue_id]))
+    assert row["arg_digest"] is not None
+    assert len(row["arg_digest"]) == 64
+    assert all(char in "0123456789abcdef" for char in row["arg_digest"])
+    # And it reads back through the single-entry read path.
+    read = store.get(entry.queue_id)
+    assert read is not None
+    assert read.arg_digest == row["arg_digest"]
+
+
+def test_arg_digest_matches_the_file_store_digest(fake_store, tmp_path: Path) -> None:
+    """The two stores compute the SAME digest for the same request."""
+    store, _ = fake_store
+    pg_entry = store.create(dict(_PG_DIGEST_BODY, dedup_key="pg-digest-2"))
+    file_entry = QueueStore(tmp_path / "runs").create(
+        dict(_PG_DIGEST_BODY, dedup_key="pg-digest-2")
+    )
+    assert pg_entry.arg_digest == file_entry.arg_digest
+
+
+def test_arg_digest_is_stable_and_ignores_key_order(fake_store) -> None:
+    store, _ = fake_store
+    body = dict(_PG_DIGEST_BODY, dedup_key="pg-digest-3")
+    first = store.create(dict(body))
+    second = store.create(dict(body))
+    assert first.arg_digest == second.arg_digest
+    shuffled = {key: body[key] for key in reversed(list(body))}
+    assert store.create(shuffled).arg_digest == first.arg_digest
+
+
+def test_arg_digest_changes_with_the_deciding_fields(fake_store) -> None:
+    store, _ = fake_store
+    base = store.create(dict(_PG_DIGEST_BODY, dedup_key="pg-base")).arg_digest
+    for index, (field, value) in enumerate(
+        (
+            ("task", "do a DIFFERENT thing"),
+            ("trio", "qwen"),
+            ("workspace", "/other-workspace"),
+        )
+    ):
+        body = dict(_PG_DIGEST_BODY, dedup_key=f"pg-changed-{index}")
+        body[field] = value
+        assert store.create(body).arg_digest != base, field
+
+
+def test_arg_digest_is_none_for_an_old_pg_row(fake_store) -> None:
+    """A row written BEFORE the column reads back as None, never an error."""
+    store, conn = fake_store
+    entry = store.create(dict(_PG_DIGEST_BODY, dedup_key="pg-old"))
+    row = list(conn.rows[entry.queue_id])
+    row[pg_queue._QUEUE_COLUMNS.index("arg_digest")] = None
+    conn.rows[entry.queue_id] = tuple(row)
+    read = store.get(entry.queue_id)
+    assert read is not None
+    assert read.arg_digest is None
+
+
+def test_arg_digest_handles_non_ascii_text_in_the_pg_store(fake_store) -> None:
+    store, _ = fake_store
+    body = dict(_PG_DIGEST_BODY, dedup_key="pg-non-ascii")
+    body["task"] = "baue die Grüße über die Brücke – 你好"
+    entry = store.create(dict(body))
+    assert entry.arg_digest is not None
+    assert len(entry.arg_digest) == 64
+    assert all(char in "0123456789abcdef" for char in entry.arg_digest)
+    assert store.create(dict(body)).arg_digest == entry.arg_digest
+
+
+def test_arg_digest_pg_store_without_the_column_still_creates(
+    fake_store_without_digest_column, caplog
+) -> None:
+    """A database WITHOUT the digest column still accepts the entry.
+
+    The code and the schema do not arrive at the same moment: the code can
+    be deployed against a database whose ``harness.queue`` has no
+    ``arg_digest`` column yet.  The entry is then created WITHOUT a digest
+    and the store says so -- never an error, never a refused enqueue.
+    """
+    with caplog.at_level("WARNING", logger="lh_harness.pg_queue"):
+        store, conn = fake_store_without_digest_column()
+        entry = store.create(dict(_PG_DIGEST_BODY, dedup_key="pg-no-column"))
+    # The entry exists and carries no digest.
+    assert entry.queue_id
+    assert entry.arg_digest is None
+    row = dict(zip(conn.columns, conn.rows[entry.queue_id]))
+    assert "arg_digest" not in row
+    # And it reads back without a digest, never as an error.
+    read = store.get(entry.queue_id)
+    assert read is not None
+    assert read.arg_digest is None
+    # The store said so ONCE, naming the column that is missing.
+    warnings = [rec for rec in caplog.records if rec.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "arg_digest" in warnings[0].getMessage()
+
+
+def test_arg_digest_pg_store_without_the_column_logs_once(
+    fake_store_without_digest_column, caplog
+) -> None:
+    """The "the column is missing" warning is logged ONCE, not per entry."""
+    with caplog.at_level("WARNING", logger="lh_harness.pg_queue"):
+        store, _ = fake_store_without_digest_column()
+        for index in range(3):
+            store.create(dict(_PG_DIGEST_BODY, dedup_key=f"pg-no-column-{index}"))
+    warnings = [rec for rec in caplog.records if rec.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "arg_digest" in warnings[0].getMessage()
+
+
+def test_arg_digest_pg_requeue_without_the_column_still_creates(
+    fake_store_without_digest_column,
+) -> None:
+    """A retry against a database WITHOUT the column still creates its row.
+
+    The successor's values are trimmed to the columns the database has, so
+    the INSERT still lines up -- and the successor carries no digest.
+    """
+    store, conn = fake_store_without_digest_column()
+    entry = store.create(dict(_PG_DIGEST_BODY, dedup_key="pg-no-column-requeue"))
+    assert entry.arg_digest is None
+    # Mark the entry failed, the way a run that ended badly would.
+    entry.status = "failed"
+    store.update(entry)
+    successor = store.requeue(entry.queue_id, "provider_quota")
+    assert successor is not None
+    assert successor.arg_digest is None
+    # The row that landed has as many values as the database has columns.
+    row = conn.rows[successor.queue_id]
+    assert len(row) == len(conn.columns)
+    read = store.get(successor.queue_id)
+    assert read is not None
+    assert read.arg_digest is None
+
+
+
+@pytest.mark.parametrize("has_column", [True, False], ids=["column-there", "column-missing"])
+def test_arg_digest_pg_store_works_when_the_column_look_fails(has_column: bool, caplog) -> None:
+    """The look for the column fails: the queue still works, without a digest.
+
+    Unknown counts as absent.  Counting it as present would make every read
+    and write fail on a database without the column.
+    """
+
+    class _NoLook(_FakeCursor):
+        def execute(self, sql: str, params: Any = None) -> None:
+            if "information_schema.columns" in sql:
+                raise RuntimeError("permission denied")
+            super().execute(sql, params)
+
+    columns = tuple(c for c in pg_queue._QUEUE_COLUMNS if has_column or c != "arg_digest")
+    conn = _FakeConn(columns=columns)
+    conn.cursor = lambda: _NoLook(conn)  # type: ignore[method-assign]
+    with caplog.at_level("WARNING", logger="lh_harness.pg_queue"):
+        with patch("lh_harness.pg_queue._pg_connect", return_value=conn):
+            store = pg_queue.PgQueueStore("postgresql://fake/scratch")
+        entry = store.create(dict(_PG_DIGEST_BODY, dedup_key="pg-look-fails"))
+        store.record_skip(entry.queue_id, "waiting")
+    inserts = [sql for sql, _ in conn.statements if sql.startswith("INSERT INTO harness.queue (")]
+    assert inserts and all("arg_digest" not in sql for sql in inserts)
+    assert not any("arg_digest" in sql for sql, params in conn.statements if params is not None and "UPDATE" in sql)
+    assert entry.arg_digest is None
+    assert [r.levelname for r in caplog.records if "arg_digest" in r.getMessage()] == ["WARNING"]

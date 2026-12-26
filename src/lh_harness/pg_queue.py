@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 import socket
 import time
@@ -22,6 +23,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     # Import cycle: lh_harness.queue selects PgQueueStore lazily (see
@@ -99,6 +102,9 @@ _COLUMN_RESULT_FILES = "result_files"
 # reads back empty, exactly how the file store loads an entry written before
 # the field existed.
 _COLUMN_REQUESTED_BY_CLAIMED = "requested_by_claimed"
+# The digest of the normalized request the entry was created from
+# (easybutt0n-176): 64 hex characters over the fields that decide the work.
+_COLUMN_ARG_DIGEST = "arg_digest"
 # ``requester`` (task 300) still has no column; see ``create``.
 _QUEUE_COLUMNS = (
     _COLUMN_QUEUE_ID,
@@ -137,6 +143,7 @@ _QUEUE_COLUMNS = (
     _COLUMN_ON_FINISH,
     _COLUMN_RESULT_FILES,
     _COLUMN_REQUESTED_BY_CLAIMED,
+    _COLUMN_ARG_DIGEST,
 )
 
 # LHH-QUEUE-HOTRELOAD R9: the two per-task override columns, applied in-code
@@ -297,6 +304,7 @@ def _entry_values(entry: QueueEntry) -> list[Any]:
         if isinstance(result_files, (list, tuple)) and result_files
         else None
     )
+    arg_digest = getattr(entry, "arg_digest", None)  # easybutt0n-176: NULL if none
     return [
         entry.queue_id,
         entry.name,
@@ -334,6 +342,7 @@ def _entry_values(entry: QueueEntry) -> list[Any]:
         on_finish,
         result_files_json,
         getattr(entry, "requested_by_claimed", None) or None,
+        arg_digest,
     ]
 
 
@@ -477,12 +486,40 @@ class PgQueueStore:
     validation live in ``queue.py`` so the two stores reject the same bad input.
     """
 
+    # The columns of THIS database; ``__init__`` replaces it after one look.
+    _cols: tuple[str, ...] = _QUEUE_COLUMNS
+
     def __init__(self, database_url: str) -> None:
         if not isinstance(database_url, str) or not database_url:
             raise ValueError("database_url is required")
         self.database_url = database_url
         self._conn = _pg_connect(database_url)
         self._migrate()
+        self._cols = self._queue_columns()  # easybutt0n-176: probed once
+
+    def _values(self, entry: QueueEntry) -> list[Any]:
+        """One row's values in ``self._cols`` order, for this database."""
+        return [value for column, value in zip(_QUEUE_COLUMNS, _entry_values(entry)) if column in self._cols]
+
+    def _queue_columns(self) -> tuple[str, ...]:
+        """The columns this database has: with or without the digest column.
+
+        The code and the migration do not arrive at the same moment, so a
+        database without the column must still work: the store then writes
+        its entries WITHOUT the digest and says so ONCE.
+        """
+        try:
+            with self._txn() as txn:
+                txn.execute("SELECT 1 FROM information_schema.columns WHERE table_schema = 'harness' AND table_name = 'queue' AND column_name = %s", (_COLUMN_ARG_DIGEST,))
+                has_column = bool(txn.fetchall())
+        except Exception as exc:  # noqa: BLE001 - an open question must not stop the queue
+            # Unknown counts as absent: without the column every statement still
+            # works on both kinds of database, with it all of them could fail.
+            logger.warning("could not look for the %s column, entries are created without an argument digest: %s", _COLUMN_ARG_DIGEST, exc)
+            return tuple(c for c in _QUEUE_COLUMNS if c != _COLUMN_ARG_DIGEST)
+        if not has_column:
+            logger.warning("harness.queue has no %s column yet: entries are created without an argument digest until the migration adds it", _COLUMN_ARG_DIGEST)
+        return _QUEUE_COLUMNS if has_column else tuple(c for c in _QUEUE_COLUMNS if c != _COLUMN_ARG_DIGEST)
 
     def _txn(self) -> _Txn:
         return _Txn(self._conn)
@@ -564,8 +601,9 @@ class PgQueueStore:
         from .queue import QueueEntry, _VALID_STATUS  # lazy: see TYPE_CHECKING note
 
         try:
-            values = [self._cast(row[index], column) for index, column in enumerate(_QUEUE_COLUMNS)]
-            entry = QueueEntry.from_dict(dict(zip(_QUEUE_COLUMNS, values)))
+            cols = self._cols
+            values = [self._cast(row[i], c) for i, c in enumerate(cols)]
+            entry = QueueEntry.from_dict(dict(zip(cols, values)))
             if entry.status not in _VALID_STATUS:
                 raise ValueError("unknown queue entry status")
         except (IndexError, TypeError, ValueError) as exc:
@@ -616,6 +654,7 @@ class PgQueueStore:
             _service_unavailable,
             _stamp_requester,
             _validate_model_live,
+            compute_arg_digest,
         )
 
         params = _normalize_request(body, requested_by_claimed=requested_by_claimed)
@@ -640,6 +679,7 @@ class PgQueueStore:
         queue_id = f"q-{uuid.uuid4().hex[:16]}"
         from .queue import QueueEntry  # lazy: see TYPE_CHECKING note
 
+        arg_digest = compute_arg_digest(params)  # easybutt0n-176: as the file store
         entry = QueueEntry.from_dict(
             {
                 "queue_id": queue_id,
@@ -648,9 +688,12 @@ class PgQueueStore:
                 "status": "pending",
                 **params,
                 "skip_reasons": [],
+                "arg_digest": arg_digest,
             }
         )
-        values = _entry_values(entry)
+        if _COLUMN_ARG_DIGEST not in self._cols:  # easybutt0n-176: without the column
+            entry.arg_digest = None  # the entry is created WITHOUT a digest
+        values = self._values(entry)
         if dedup_key:
             existing = self._find_non_terminal_by_dedup(dedup_key)
             if existing is not None:
@@ -680,7 +723,7 @@ class PgQueueStore:
         try:
             with self._txn() as txn:
                 txn.execute(
-                    "INSERT INTO harness.queue (" + ", ".join(_QUEUE_COLUMNS) + ") VALUES (" + ", ".join(["%s"] * len(_QUEUE_COLUMNS)) + ")",
+                    "INSERT INTO harness.queue (" + ", ".join(self._cols) + ") VALUES (" + ", ".join(["%s"] * len(self._cols)) + ")",
                     values,
                 )
                 txn.commit()
@@ -709,7 +752,7 @@ class PgQueueStore:
         try:
             with self._txn() as txn:
                 txn.execute(
-                    f"SELECT {_comma_select(_QUEUE_COLUMNS)} FROM harness.queue "
+                    f"SELECT {_comma_select(self._cols)} FROM harness.queue "
                     "WHERE dedup_key = %s AND status IN (%s, %s, %s) "
                     "ORDER BY created_at",
                     (dedup_key, "pending", "launched", "blocked"),
@@ -729,13 +772,14 @@ class PgQueueStore:
         entries: list[QueueEntry] = []
         try:
             with self._txn() as txn:
-                txn.execute(f"SELECT {_comma_select(_QUEUE_COLUMNS)} FROM harness.queue")
+                txn.execute(f"SELECT {_comma_select(self._cols)} FROM harness.queue")
                 rows = txn.fetchall()
         except Exception as exc:
             raise OperationalError(f"could not list queue entries: {exc}") from exc
         for row in rows:
             entry = self._row_to_entry(row)
             if entry is not None:
+                entry._project_arg_digest = False  # easybutt0n-176: the LIST
                 entries.append(entry)
         entries.sort(key=lambda item: (-item.priority, item.created_at))
         return entries
@@ -744,7 +788,7 @@ class PgQueueStore:
         try:
             with self._txn() as txn:
                 txn.execute(
-                    f"SELECT {_comma_select(_QUEUE_COLUMNS)} FROM harness.queue WHERE queue_id = %s",
+                    f"SELECT {_comma_select(self._cols)} FROM harness.queue WHERE queue_id = %s",
                     (queue_id,),
                 )
                 row = txn.fetchone()
@@ -759,7 +803,7 @@ class PgQueueStore:
         try:
             with self._txn() as txn:
                 txn.execute(
-                    f"SELECT {_comma_select(_QUEUE_COLUMNS)} FROM harness.queue WHERE queue_id = %s",
+                    f"SELECT {_comma_select(self._cols)} FROM harness.queue WHERE queue_id = %s",
                     (queue_id,),
                 )
                 row = txn.fetchone()
@@ -847,11 +891,11 @@ class PgQueueStore:
         return value
 
     def _write(self, entry: QueueEntry) -> None:
-        values = _entry_values(entry)
+        values = self._values(entry)
         try:
             with self._txn() as txn:
                 txn.execute(
-                    f"UPDATE harness.queue SET " + ", ".join(f"{column} = %s" for column in _QUEUE_COLUMNS)
+                    f"UPDATE harness.queue SET " + ", ".join(f"{column} = %s" for column in self._cols)
                     + " WHERE queue_id = %s",
                     values + [entry.queue_id],
                 )
@@ -1087,6 +1131,7 @@ class PgQueueStore:
             # ticket's work (task easybutt0n-17).  Copied, not shared, so a
             # later edit of one never mutates the other.
             work_origin=copy.deepcopy(entry.work_origin),
+            arg_digest=entry.arg_digest,  # easybutt0n-176: a retry is the SAME work
             # The finish policy carries over (easybutt0n-440), exactly like
             # the file store's requeue: a retry must not fall back to the
             # approval-and-wait behavior and must not lose its result files.
@@ -1103,9 +1148,9 @@ class PgQueueStore:
         # Insert the successor entry and an audit event
         try:
             with self._txn() as txn:
-                values = _entry_values(successor)
+                values = self._values(successor)
                 txn.execute(
-                    "INSERT INTO harness.queue (" + ", ".join(_QUEUE_COLUMNS) + ") VALUES (" + ", ".join(["%s"] * len(_QUEUE_COLUMNS)) + ")",
+                    "INSERT INTO harness.queue (" + ", ".join(self._cols) + ") VALUES (" + ", ".join(["%s"] * len(self._cols)) + ")",
                     values,
                 )
                 # Insert queue_events row for the enqueue event

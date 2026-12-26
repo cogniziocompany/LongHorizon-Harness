@@ -243,10 +243,10 @@ def _row_for(entry: QueueEntry) -> tuple[Any, ...]:
         "work_origin": entry.work_origin,
         "on_finish": entry.on_finish,
         "result_files": entry.result_files,
-        # easybutt0n-440 (finding 4): the last column of
-        # ``_QUEUE_COLUMNS``, the CLIENT's own claimed ``requested_by``
+        # easybutt0n-440 (finding 4): the CLIENT's own claimed ``requested_by``
         # text.  Empty on every entry that did not claim one.
         "requested_by_claimed": entry.requested_by_claimed,
+        "arg_digest": entry.arg_digest,  # easybutt0n-176
     }
     return tuple(values[column] for column in _QUEUE_COLUMNS)
 
