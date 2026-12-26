@@ -2943,6 +2943,17 @@ def _native_scope(task: str) -> dict[str, Any]:
     }
 
 
+def _native_triple(id_key: str, identity: str, sequence: int, digest: str) -> dict[str, Any]:
+    """One trusted ``{id, sequence, digest}`` triple.
+
+    The base names its identity under ``checkpoint_id`` and the terminal under
+    ``delta_id``; the terminal is compared by whole-dict equality, so it must
+    carry no extra key.
+    """
+
+    return {id_key: identity, "sequence": sequence, "digest": digest}
+
+
 def _native_handoff_document(
     scope: dict[str, Any],
     expected_base: dict[str, Any],
@@ -2977,13 +2988,21 @@ def _native_write_json(path: Path, payload: dict[str, Any]) -> None:
     )
 
 
-def _native_read_json(path: Path, what: str) -> dict[str, Any]:
-    """Read one native chain file; a missing or torn file is a refusal."""
+def _native_read_text(path: Path, what: str, *, missing_ok: bool = False) -> str:
+    """Read one native chain file; a missing or unreadable file is a refusal."""
 
     try:
-        raw = path.read_text(encoding="utf-8")
+        if missing_ok and not path.is_file():
+            return ""
+        return path.read_text(encoding="utf-8")
     except OSError as exc:
         raise ValueError(f"native checkpoint {what} is unreadable: {exc}") from exc
+
+
+def _native_read_json(path: Path, what: str) -> dict[str, Any]:
+    """Read one native chain JSON file; a torn file is a refusal."""
+
+    raw = _native_read_text(path, what)
     try:
         document = json.loads(raw)
     except ValueError as exc:
@@ -2995,17 +3014,12 @@ def _native_read_json(path: Path, what: str) -> dict[str, Any]:
 
 def _native_read_chain(
     scope_dir: Path,
-) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
-    """Read the three native chain files: the base, the delta log, the handoff."""
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Read the base and the delta log of one native chain."""
 
     base_document = _native_read_json(scope_dir / "base.json", "base")
-    handoff_document = _native_read_json(scope_dir / "handoff.json", "handoff")
+    raw = _native_read_text(scope_dir / "deltas.jsonl", "delta log", missing_ok=True)
     deltas: list[dict[str, Any]] = []
-    deltas_path = scope_dir / "deltas.jsonl"
-    try:
-        raw = deltas_path.read_text(encoding="utf-8") if deltas_path.is_file() else ""
-    except OSError as exc:
-        raise ValueError(f"native checkpoint delta log is unreadable: {exc}") from exc
     for line in raw.splitlines():
         line = line.strip()
         if not line:
@@ -3017,7 +3031,7 @@ def _native_read_chain(
         if not isinstance(payload, dict):
             raise ValueError("native checkpoint delta is not an object")
         deltas.append(payload)
-    return base_document, deltas, handoff_document
+    return base_document, deltas
 
 
 def _write_native_base(role_dir: Path, task: str) -> dict[str, Any]:
@@ -3043,16 +3057,8 @@ def _write_native_base(role_dir: Path, task: str) -> dict[str, Any]:
     base_document = base.as_document()
     handoff_document = _native_handoff_document(
         scope,
-        {
-            "checkpoint_id": base.checkpoint_id,
-            "sequence": base.sequence,
-            "digest": base.digest,
-        },
-        {
-            "delta_id": base.checkpoint_id,
-            "sequence": 0,
-            "digest": base.digest,
-        },
+        _native_triple("checkpoint_id", base.checkpoint_id, base.sequence, base.digest),
+        _native_triple("delta_id", base.checkpoint_id, 0, base.digest),
     )
     # The producer's self-check: the zero-delta chain must validate against
     # the handoff it is about to seal.
@@ -3075,7 +3081,7 @@ def _append_native_delta(role_dir: Path, record: ManagedRound) -> dict[str, Any]
     from .checkpoint import DeltaManifest
 
     scope_dir = role_dir / "native_checkpoint"
-    base_document, deltas, _handoff = _native_read_chain(scope_dir)
+    base_document, deltas = _native_read_chain(scope_dir)
     scope = {
         key: base_document[key]
         for key in ("tenant_id", "task_id", "policy_revision")
@@ -3104,16 +3110,13 @@ def _append_native_delta(role_dir: Path, record: ManagedRound) -> dict[str, Any]
     # names the delta just appended.
     handoff_document = _native_handoff_document(
         scope,
-        {
-            "checkpoint_id": base_document["checkpoint_id"],
-            "sequence": base_document.get("sequence", 0),
-            "digest": base_document["digest"],
-        },
-        {
-            "delta_id": delta.delta_id,
-            "sequence": delta.sequence,
-            "digest": delta.digest,
-        },
+        _native_triple(
+            "checkpoint_id",
+            base_document["checkpoint_id"],
+            base_document.get("sequence", 0),
+            base_document["digest"],
+        ),
+        _native_triple("delta_id", delta.delta_id, delta.sequence, delta.digest),
     )
     _native_write_json(scope_dir / "handoff.json", handoff_document)
     return delta_document
@@ -3173,9 +3176,9 @@ def _load_native_chain(role_dir: Path) -> list[ManagedRound]:
 
     from .checkpoint import TrustedHandoff, validate_chain
 
-    base_document, deltas, handoff_document = _native_read_chain(
-        role_dir / "native_checkpoint"
-    )
+    scope_dir = role_dir / "native_checkpoint"
+    base_document, deltas = _native_read_chain(scope_dir)
+    handoff_document = _native_read_json(scope_dir / "handoff.json", "handoff")
     # The consumer's own check, BEFORE the library is called at all.
     _require_native_schema_set(handoff_document)
     summary = validate_chain(
