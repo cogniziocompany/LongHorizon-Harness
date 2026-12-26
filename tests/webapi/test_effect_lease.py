@@ -1034,3 +1034,43 @@ def test_outcome_layer_off_writes_nothing(tmp_path: Path, monkeypatch: pytest.Mo
     assert not db_path.exists()
     assert list(tmp_path.glob("*.lease.db")) == []
     assert list(tmp_path.glob("*.db")) == []
+
+
+class _ColumnsHiddenOnce:
+    """A connection whose first table_info answer is the one from before the other process."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, sql, *args):
+        if sql.startswith("PRAGMA table_info(lease_action)"):
+            return []
+        return self._conn.execute(sql, *args)
+
+
+def test_outcome_upgrade_lost_race_is_not_an_error(tmp_path):
+    import sqlite3
+
+    from lh_harness.effect_lease import LeaseStore
+
+    conn = sqlite3.connect(tmp_path / "old.db")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE lease_action (family TEXT, action_id TEXT)")
+    LeaseStore._upgrade_schema(conn)
+    LeaseStore._upgrade_schema(_ColumnsHiddenOnce(conn))
+    names = [r["name"] for r in conn.execute("PRAGMA table_info(lease_action)")]
+    assert names.count("outcome") == 1
+    assert {"outcome", "finished_at", "outcome_reason"} <= set(names)
+
+
+def test_outcome_upgrade_other_errors_still_raise(tmp_path):
+    import sqlite3
+
+    import pytest
+
+    from lh_harness.effect_lease import LeaseStore
+
+    conn = sqlite3.connect(tmp_path / "none.db")
+    conn.row_factory = sqlite3.Row
+    with pytest.raises(sqlite3.OperationalError):
+        LeaseStore._upgrade_schema(conn)

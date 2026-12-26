@@ -288,8 +288,14 @@ class LeaseStore:
         ``ALTER TABLE ... ADD COLUMN`` keeps the rows (NULL = unknown)."""
         present = {r["name"] for r in conn.execute("PRAGMA table_info(lease_action)")}
         for column, decl in (("outcome", "TEXT"), ("finished_at", "REAL"), ("outcome_reason", "TEXT")):
-            if column not in present:
+            if column in present:
+                continue
+            try:
                 conn.execute(f"ALTER TABLE lease_action ADD COLUMN {column} {decl}")
+            except sqlite3.OperationalError as exc:
+                # Another process added it between our read and our ALTER.
+                if "duplicate column name" not in str(exc).lower():
+                    raise
 
     # ------------------------------------------------------ read helpers --
     def get(self, family: str, *, now: float | None = None) -> LeaseRecord | None:
