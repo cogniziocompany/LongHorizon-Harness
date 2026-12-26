@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from lh_harness.queue import PgQueueStore, QueueStore
+from lh_harness.queue import DuplicateQueueEntryError, PgQueueStore, QueueStore
 
 BODY = {
     "name": "once", "task": "t", "workspace": "/w", "trio": "kimi", "max_rounds": 3, "requested_by": "ci",
@@ -66,3 +66,11 @@ def test_requeue_after_the_successor_ended_makes_a_new_one(store) -> None:
     first = store.requeue(queue_id, "executor timeout")
     store.mark_failed(first.queue_id, "executor timeout")
     assert store.requeue(queue_id, "executor timeout").queue_id != first.queue_id
+
+
+def test_create_with_the_name_of_a_live_entry_names_that_entry(store) -> None:
+    """The refusal is the caller's 409 in both stores, not a crash while building it."""
+    first = store.create(dict(BODY))
+    with pytest.raises(DuplicateQueueEntryError) as refused:
+        store.create(dict(BODY))
+    assert first.queue_id in str(refused.value)
