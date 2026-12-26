@@ -18,6 +18,7 @@ import re
 import socket
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from threading import Lock
@@ -35,12 +36,8 @@ except Exception:  # pragma: no cover - driver or schema missing
 
 _QUEUE_DIR = "queue"
 # easybutt0n-176: the enqueue lock file lives NEXT TO the entries and is named
-# so no reader of that directory can mistake it for an entry: ``list`` accepts
-# only ``*.json`` and every entry file is ``<queue_id>.json``, so a dot-file
-# with no ``.json`` suffix is invisible to every reader, counter and launcher.
+# so no reader can mistake it for an entry (``list`` takes only ``*.json``).
 _ENQUEUE_LOCK_FILE = ".enqueue.lock"
-# The bounded wait for that lock.  Past the limit the enqueue is refused with
-# the SAME error the caller already turns into a 503, never a hang.
 _ENQUEUE_LOCK_TIMEOUT_SECONDS = 10.0
 _MAX_QUEUE_ID_CHARS = 128
 _MAX_QUEUE_TASK_CHARS = 100_000
@@ -1058,57 +1055,32 @@ def _service_unavailable(detail: str) -> Any:
     return HTTPException(status_code=503, detail=detail)
 
 
-class _EnqueueLock:
+@contextmanager
+def _enqueue_lock(root: Path) -> Any:
     """The file store's ONE exclusive enqueue lock (easybutt0n-176).
 
-    An ``fcntl.flock`` on ``<queue dir>/.enqueue.lock``: the file is OPENED ANEW
-    for every lock, so the lock holds between THREADS (an ``flock`` on its own
-    descriptor excludes nothing in the same process) and between PROCESSES; the
-    kernel releases it when the holder dies, so a SIGKILLed holder cannot block
-    the queue for ever; the wait is BOUNDED by ``_ENQUEUE_LOCK_TIMEOUT_SECONDS``
-    and past the limit the enqueue is refused with the SAME error type the
-    caller already turns into a 503 (``HTTPException(503)``), never a hang; and
-    the lock file is NOT a queue entry (``list`` accepts only ``*.json``).
-
-    The holder must keep it over the dedup lookup, the normalized-name check
-    and the write -- and NOTHING else: everything slow or able to fail stays
-    OUTSIDE, so the critical section stays short.
+    An ``fcntl.flock`` on ``<queue dir>/.enqueue.lock``, OPENED ANEW for every
+    lock so it holds between threads AND processes; the kernel frees it when the
+    holder dies; the wait is BOUNDED: past the limit the enqueue is refused.
     """
+    import fcntl
 
-    def __init__(self, root: Path) -> None:
-        self._root = root
-        self._handle: Any = None
-
-    def acquire(self) -> None:
-        import fcntl
-
-        self._handle = open(self._root / _ENQUEUE_LOCK_FILE, "a+b")
-        deadline = time.monotonic() + _ENQUEUE_LOCK_TIMEOUT_SECONDS
+    handle = open(root / _ENQUEUE_LOCK_FILE, "a+b")
+    deadline = time.monotonic() + _ENQUEUE_LOCK_TIMEOUT_SECONDS
+    try:
         while True:
             try:
-                fcntl.flock(self._handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
             except OSError:
                 if time.monotonic() >= deadline:
-                    self.release()
                     raise _service_unavailable(
                         f"the queue is busy; the enqueue lock could not be taken "
-                        f"within {_ENQUEUE_LOCK_TIMEOUT_SECONDS:g}s"
-                    ) from None
+                        f"within {_ENQUEUE_LOCK_TIMEOUT_SECONDS:g}s") from None
                 time.sleep(0.01)
-
-    def release(self) -> None:
-        import fcntl
-
-        handle, self._handle = self._handle, None
-        if handle is None:
-            return
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        except OSError:  # pragma: no cover - the descriptor is going away anyway
-            pass
-        finally:
-            handle.close()
+        yield
+    finally:
+        handle.close()  # closing the descriptor releases the flock
 
 
 def _validate_model_live(model: str, model_fetch: Any) -> None:
@@ -2121,10 +2093,6 @@ class QueueStore:
         so a deploy behind the legacy flag synthesizes the block until the
         external enqueue path sends one; the flag is the documented rollout aid.
 
-        Atomicity (easybutt0n-176): the lookup, the name check and the write are
-        ONE critical section, held under an exclusive ``flock`` on
-        ``<queue dir>/.enqueue.lock`` (see ``_EnqueueLock``).  Two equal enqueues
-        at the same moment therefore yield exactly ONE entry.
         """
         params = _normalize_request(
             body,
@@ -2148,6 +2116,15 @@ class QueueStore:
             if audit_store is None:
                 raise _service_unavailable(store_error or _AUDIT_STORE_UNAVAILABLE)
         dedup_key = params.get("dedup_key")
+        # Form-like intake (2026-10-11): with no dedup_key collision, a
+        # non-terminal entry with the SAME normalized task name is a refused
+        # duplicate — the fleet window showed the same task parked twice on
+        # different trios because nothing enforced one-live-copy-per-name.
+        # Terminal entries never collide (retries/re-slices re-enqueue freely);
+        # distinct names never collide even when they share a prefix.
+        # An EXPLICIT (non-empty) dedup_key marks deliberate orchestrator work
+        # (task 233): after the key check above passes, the name check is
+        # skipped — distinct keys on one name are intentional parallel work.
         name = params.get("name")
         # easybutt0n-440 (PR 286 review, B1/B2): an entry is accepted against a
         # trio whose profile somebody wrote only if the ONE parser accepts that
@@ -2158,8 +2135,7 @@ class QueueStore:
         # not name is left to the launcher's own "unknown trio" skip, as before;
         # an absent or null profile field is unset, as before.
         self._refuse_bad_trio_profile(params.get("trio"))
-        # The entry's own fields are a pure function of the request, so they are
-        # minted BEFORE the lock (easybutt0n-176).
+        # The entry's fields are pure functions of the request: minted BEFORE the lock.
         queue_id = f"q-{uuid.uuid4().hex[:16]}"
         now = _now()
         arg_digest = compute_arg_digest({**params, "requester": requester})  # easybutt0n-176
@@ -2171,41 +2147,21 @@ class QueueStore:
             arg_digest=arg_digest,
             **{key: value for key, value in params.items() if key != "requester"},
         )
-        # easybutt0n-176: the dedup lookup, the normalized-name check and the
-        # write are ONE critical section.  Outside it they were three separate
-        # steps, so two callers that both missed the lookup before either
-        # wrote minted TWO entries for ONE request.  The lock is held over
-        # exactly these three steps and nothing else: the validation, the live
-        # model list, the settings store and the audit row all happen outside
-        # it, so the critical section stays a directory scan plus one write.
-        lock = _EnqueueLock(self._root)
-        lock.acquire()
-        try:
+        # easybutt0n-176: the lookup, the name check and the write are ONE
+        # critical section, so two callers that both missed the lookup mint ONE
+        # entry, not two.  The lock covers only these three steps.
+        with _enqueue_lock(self._root):
             if dedup_key:
                 existing = self._find_non_terminal_by_dedup(dedup_key)
                 if existing is not None:
-                    # The early return ends the lock too (the ``finally``
-                    # below releases it), so the second equal request gets the
-                    # FIRST entry back, as a later duplicate does today.
+                    # The early return ends the lock too: the second equal one
                     return existing
-            # Form-like intake (2026-10-11): with no dedup_key collision, a
-            # non-terminal entry with the SAME normalized task name is a refused
-            # duplicate — the fleet window showed the same task parked twice on
-            # different trios because nothing enforced one-live-copy-per-name.
-            # Terminal entries never collide (retries/re-slices re-enqueue freely);
-            # distinct names never collide even when they share a prefix.
-            # An EXPLICIT (non-empty) dedup_key marks deliberate orchestrator work
-            # (task 233): after the key check above passes, the name check is
-            # skipped — distinct keys on one name are intentional parallel work.
             if name and not dedup_key:
                 dup = self._find_non_terminal_by_name(name)
                 if dup is not None:
                     raise DuplicateQueueEntryError(dup)
             self._write(entry)
-        finally:
-            lock.release()
-        # The audit row is OUTSIDE the lock (easybutt0n-176): it talks to the
-        # settings store, which is slow and able to fail.
+        # The audit row is OUTSIDE the lock: the settings store is slow and can fail.
         if audit_store is not None:
             _audit_enqueue_overrides(
                 audit_store,
