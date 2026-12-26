@@ -570,3 +570,32 @@ def test_arg_digest_pg_requeue_without_the_column_still_creates(
     assert read is not None
     assert read.arg_digest is None
 
+
+
+@pytest.mark.parametrize("has_column", [True, False], ids=["column-there", "column-missing"])
+def test_arg_digest_pg_store_works_when_the_column_look_fails(has_column: bool, caplog) -> None:
+    """The look for the column fails: the queue still works, without a digest.
+
+    Unknown counts as absent.  Counting it as present would make every read
+    and write fail on a database without the column.
+    """
+
+    class _NoLook(_FakeCursor):
+        def execute(self, sql: str, params: Any = None) -> None:
+            if "information_schema.columns" in sql:
+                raise RuntimeError("permission denied")
+            super().execute(sql, params)
+
+    columns = tuple(c for c in pg_queue._QUEUE_COLUMNS if has_column or c != "arg_digest")
+    conn = _FakeConn(columns=columns)
+    conn.cursor = lambda: _NoLook(conn)  # type: ignore[method-assign]
+    with caplog.at_level("WARNING", logger="lh_harness.pg_queue"):
+        with patch("lh_harness.pg_queue._pg_connect", return_value=conn):
+            store = pg_queue.PgQueueStore("postgresql://fake/scratch")
+        entry = store.create(dict(_PG_DIGEST_BODY, dedup_key="pg-look-fails"))
+        store.record_skip(entry.queue_id, "waiting")
+    inserts = [sql for sql, _ in conn.statements if sql.startswith("INSERT INTO harness.queue (")]
+    assert inserts and all("arg_digest" not in sql for sql in inserts)
+    assert not any("arg_digest" in sql for sql, params in conn.statements if params is not None and "UPDATE" in sql)
+    assert entry.arg_digest is None
+    assert [r.levelname for r in caplog.records if "arg_digest" in r.getMessage()] == ["WARNING"]

@@ -486,6 +486,9 @@ class PgQueueStore:
     validation live in ``queue.py`` so the two stores reject the same bad input.
     """
 
+    # The columns of THIS database; ``__init__`` replaces it after one look.
+    _cols: tuple[str, ...] = _QUEUE_COLUMNS
+
     def __init__(self, database_url: str) -> None:
         if not isinstance(database_url, str) or not database_url:
             raise ValueError("database_url is required")
@@ -493,6 +496,10 @@ class PgQueueStore:
         self._conn = _pg_connect(database_url)
         self._migrate()
         self._cols = self._queue_columns()  # easybutt0n-176: probed once
+
+    def _values(self, entry: QueueEntry) -> list[Any]:
+        """One row's values in ``self._cols`` order, for this database."""
+        return [value for column, value in zip(_QUEUE_COLUMNS, _entry_values(entry)) if column in self._cols]
 
     def _queue_columns(self) -> tuple[str, ...]:
         """The columns this database has: with or without the digest column.
@@ -505,9 +512,11 @@ class PgQueueStore:
             with self._txn() as txn:
                 txn.execute("SELECT 1 FROM information_schema.columns WHERE table_schema = 'harness' AND table_name = 'queue' AND column_name = %s", (_COLUMN_ARG_DIGEST,))
                 has_column = bool(txn.fetchall())
-        except Exception as exc:  # pragma: no cover - driver dependent
-            logger.debug("could not probe for %s: %s", _COLUMN_ARG_DIGEST, exc)
-            return _QUEUE_COLUMNS
+        except Exception as exc:  # noqa: BLE001 - an open question must not stop the queue
+            # Unknown counts as absent: without the column every statement still
+            # works on both kinds of database, with it all of them could fail.
+            logger.warning("could not look for the %s column, entries are created without an argument digest: %s", _COLUMN_ARG_DIGEST, exc)
+            return tuple(c for c in _QUEUE_COLUMNS if c != _COLUMN_ARG_DIGEST)
         if not has_column:
             logger.warning("harness.queue has no %s column yet: entries are created without an argument digest until the migration adds it", _COLUMN_ARG_DIGEST)
         return _QUEUE_COLUMNS if has_column else tuple(c for c in _QUEUE_COLUMNS if c != _COLUMN_ARG_DIGEST)
@@ -684,9 +693,7 @@ class PgQueueStore:
         )
         if _COLUMN_ARG_DIGEST not in self._cols:  # easybutt0n-176: without the column
             entry.arg_digest = None  # the entry is created WITHOUT a digest
-        values = _entry_values(entry)
-        if _COLUMN_ARG_DIGEST not in self._cols:  # no digest column: drop its value
-            values.pop()
+        values = self._values(entry)
         if dedup_key:
             existing = self._find_non_terminal_by_dedup(dedup_key)
             if existing is not None:
@@ -884,9 +891,7 @@ class PgQueueStore:
         return value
 
     def _write(self, entry: QueueEntry) -> None:
-        values = _entry_values(entry)
-        if _COLUMN_ARG_DIGEST not in self._cols:  # no digest column: drop its value
-            values.pop()
+        values = self._values(entry)
         try:
             with self._txn() as txn:
                 txn.execute(
@@ -1143,9 +1148,7 @@ class PgQueueStore:
         # Insert the successor entry and an audit event
         try:
             with self._txn() as txn:
-                values = _entry_values(successor)
-                if _COLUMN_ARG_DIGEST not in self._cols:  # no digest column: drop its value
-                    values.pop()
+                values = self._values(successor)
                 txn.execute(
                     "INSERT INTO harness.queue (" + ", ".join(self._cols) + ") VALUES (" + ", ".join(["%s"] * len(self._cols)) + ")",
                     values,

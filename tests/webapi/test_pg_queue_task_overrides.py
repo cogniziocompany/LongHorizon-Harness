@@ -94,15 +94,16 @@ def test_column_list_covers_both_overrides_append_only() -> None:
     # finish-policy columns (easybutt0n-440) after that, so the list keeps
     # growing at its tail only.  The claimed-``requested_by`` column
     # (easybutt0n-440, finding 4) is appended after the finish-policy
-    # columns and is now the LAST one; everything before it keeps its
-    # order, so the pins below still hold.
-    assert columns[-11] == "time_limit_minutes"
-    assert columns[-10:-8] == OVERRIDE_COLUMNS
-    assert columns[-8] == "gtm_manager"
-    assert columns[-7:-4] == ("interrupted_run", "successor", "needs_review")
-    assert columns[-4] == "work_origin"
-    assert columns[-3:-1] == ("on_finish", "result_files")
-    assert columns[-1] == "requested_by_claimed"
+    # columns, and the request digest (migration 008, easybutt0n-176) after
+    # that: it is now the LAST one; everything before it keeps its order.
+    assert columns[-12] == "time_limit_minutes"
+    assert columns[-11:-9] == OVERRIDE_COLUMNS
+    assert columns[-9] == "gtm_manager"
+    assert columns[-8:-5] == ("interrupted_run", "successor", "needs_review")
+    assert columns[-5] == "work_origin"
+    assert columns[-4:-2] == ("on_finish", "result_files")
+    assert columns[-2] == "requested_by_claimed"
+    assert columns[-1] == "arg_digest"
     assert _OVERRIDE_COLUMNS_SQL_MARKERS()
 
 
