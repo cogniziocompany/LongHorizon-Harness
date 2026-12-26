@@ -486,6 +486,18 @@ _TWO_STORE_CASES = {
     "requester-other-agent": {"requester": dict(_REQUESTER, name="agent-b")},
     "requester-address": {"requester": dict(_REQUESTER, address="10.0.0.7")},
     "time-limit": {"time_limit_minutes": 45},
+    "other-name": {"name": "another digest task"},
+    "workspace": {"workspace": "/w2"},
+    "rounds": {"max_rounds": 6},
+    "trio": {"trio": "qwen"},
+    "priority": {"priority": 4},
+    "requested-by": {"requested_by": "someone"},
+    "base-check": {"base_check": "origin/main"},
+    "continue-branch": {"continue_branch": True},
+    "manager": {"gtm_manager": "overseer1-op"},
+    "origin": {"work_origin": {"kind": "ticket", "ticket": "easybutt0n-1"}},
+    "finish-other-file": {"on_finish": "end", "result_files": ["other.json"]},
+    "finish-and-files": {"on_finish": "end", "result_files": ["out.json"]},
 }
 
 
@@ -509,6 +521,19 @@ def test_arg_digest_two_stores_agree_on_many_requests(tmp_path: Path) -> None:
         assert pg_entry.arg_digest == file_entry.arg_digest, case
         assert pg_entry.arg_digest not in seen, (case, seen.get(pg_entry.arg_digest))
         seen[pg_entry.arg_digest] = case
+
+
+def test_arg_digest_two_stores_agree_in_the_strict_requester_mode(tmp_path: Path, monkeypatch) -> None:
+    """Strict is the production default: with a full requester block nothing is refused."""
+    monkeypatch.setenv("LH_HARNESS_QUEUE_REQUESTER", "strict")
+    for case, extra in _TWO_STORE_CASES.items():
+        body = dict(_PG_DIGEST_BODY, requester=_REQUESTER)
+        body.update(extra)
+        with patch("lh_harness.pg_queue._pg_connect", return_value=_FakeConn()):
+            pg_entry = pg_queue.PgQueueStore("postgresql://fake/scratch").create(dict(body))
+        file_entry = QueueStore(tmp_path / case / "runs").create(dict(body))
+        assert pg_entry.arg_digest is not None, case
+        assert pg_entry.arg_digest == file_entry.arg_digest, case
 
 
 def test_arg_digest_session_of_the_requester_does_not_matter_in_both_stores(tmp_path: Path) -> None:

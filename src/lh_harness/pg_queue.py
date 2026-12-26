@@ -725,8 +725,7 @@ class PgQueueStore:
             # at the same moment give ONE entry.  The server frees the lock at
             # commit, rollback or connection loss; the wait is bounded.
             with self._txn() as txn:
-                txn.execute(f"SET LOCAL lock_timeout = '{_ENQUEUE_LOCK_TIMEOUT_SECONDS:g}s'")
-                txn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (_ENQUEUE_LOCK_NAME,))
+                self._lock_enqueue(txn)
                 if dedup_key:
                     found = self._find_non_terminal_by_dedup(dedup_key, txn)
                     if found is not None:
@@ -763,6 +762,12 @@ class PgQueueStore:
                 roles=roles,
             )
         return entry
+
+    @staticmethod
+    def _lock_enqueue(txn: Any) -> None:
+        """Take the one enqueue lock for the rest of this transaction; the wait is bounded."""
+        txn.execute(f"SET LOCAL lock_timeout = '{_ENQUEUE_LOCK_TIMEOUT_SECONDS:g}s'")
+        txn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (_ENQUEUE_LOCK_NAME,))
 
     def _find_non_terminal_by_dedup(self, dedup_key: str, txn: Any = None) -> QueueEntry | None:
         """Return the non-terminal entry currently holding ``dedup_key``, if any.
@@ -1176,6 +1181,18 @@ class PgQueueStore:
         # Insert the successor entry and an audit event
         try:
             with self._txn() as txn:
+                # easybutt0n-176: one failed entry has at most ONE live
+                # successor; look and insert share the enqueue lock.
+                self._lock_enqueue(txn)
+                txn.execute(
+                    f"SELECT {_comma_select(self._cols)} FROM harness.queue WHERE retry_of = %s "
+                    "AND status IN ('pending', 'launched', 'blocked') ORDER BY created_at ASC",
+                    (entry.queue_id,),
+                )
+                for row in txn.fetchall():
+                    earlier = self._row_to_entry(row)
+                    if earlier is not None:
+                        return earlier
                 values = self._values(successor)
                 txn.execute(
                     "INSERT INTO harness.queue (" + ", ".join(self._cols) + ") VALUES (" + ", ".join(["%s"] * len(self._cols)) + ")",
