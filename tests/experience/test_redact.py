@@ -145,6 +145,55 @@ def test_custom_role_gateway_key_assignment_is_masked():
     assert "visible123" in redact_text(text)
 
 
+def test_url_passwords():
+    for value in ("Zq7", "Zq7-wert.uv", "Zq@7:wert", "Zq%407"):
+        for url in ("https://me:{}@host.example/p", "postgresql://me:{}@db:5432/x", "redis://:{}@cache", "--https://me:{}@host.example"):
+            text = "refused " + url.format(value) + " twice"
+            out = redact_text(text)
+            assert out == "refused " + url.format(REDACTED) + " twice"
+            assert redact_text(out) == out
+
+
+def test_url_without_a_password_and_placeholders_stay():
+    for text in (
+        "https://host.example:8443/a@b",
+        "https://me@host.example/p",
+        "git push https://x-access-token:${GH_TOKEN}@github.com/o/r",
+        "postgresql://me:$PGPASSWORD@db/x",
+        "ratio 3:4 @ noon, mail me@host.example",
+    ):
+        assert redact_text(text) == text
+
+
+def test_json_web_tokens():
+    head, body, sign = "ey" + "JhbGciOiJ9", "ey" + "JzdWIiOiIx", "Ab_3-" * 4
+    for token in (f"{head}.{body}.{sign}", f"{head}.{body}", f"{head}.{body}.{sign}.{sign}.{sign}"):
+        out = redact_text(f"401 token={token} for x")
+        assert out == f"401 token={REDACTED} for x"
+    assert redact_text("eyJ is how it starts, module eyJson.loads") == "eyJ is how it starts, module eyJson.loads"
+
+
+def test_slack_tokens_and_aws_key_ids():
+    for value in ("xox" + "b-12345-" + "Ab1" * 5, "xap" + "p-1-" + "Ab1" * 5, "AK" + "IA" + "Q7" * 8, "AS" + "IA" + "Q7" * 8):
+        assert redact_text(f"sent {value}, refused") == f"sent {REDACTED}, refused"
+    for text in ("xoxo-hugs", "AKIA is a prefix", "ASIAN MARKETS OPEN HIGHER TODAY"):
+        assert redact_text(text) == text
+
+
+def test_password_names_with_dots_and_hyphens():
+    for name in ("password", "--password", "db.main-password", "my_passwd_2", "x --db-password"):
+        assert redact_text(f"{name}=abc rest") == f"{name}={REDACTED} rest"
+
+
+def test_rules_stay_fast_on_long_text():
+    import time
+
+    start = time.perf_counter()
+    for text in ("a." * 100_000, "a://" * 50_000, "a:b@" * 50_000, "eyJ" * 60_000, "https://" + "u:" * 60_000, "x@" * 80_000):
+        redact_text(text)
+    assert time.perf_counter() - start < 5
+
+
 def test_redaction_is_idempotent():
     once = redact_text(f"key {FAKE_ANTHROPIC_KEY} and password=hunter2x")
     assert redact_text(once) == once

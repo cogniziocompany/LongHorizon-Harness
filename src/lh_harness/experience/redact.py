@@ -21,6 +21,10 @@ network. The pattern set (per the task spec):
   sees a key was there);
 * ``password=``/``passwd=`` assignments (key kept, value masked);
 * unbroken hex strings of 32+ characters (API hashes, tokens, key material);
+* the password in a URL (``scheme://user:<value>@host``), scheme, user and
+  host kept; a shell reference such as ``${VAR}`` is a placeholder and stays;
+* JSON web tokens (``eyJ`` header, two or more dot-separated parts);
+* Slack tokens (``xoxb-`` and siblings, ``xapp-``) and AWS key ids;
 * known secret env var NAMES — whenever one of those names appears with an
   assignment (``NAME=value`` or ``NAME: value``), the value is masked.
 
@@ -99,8 +103,10 @@ _GITHUB_TOKEN_RE = re.compile(
     r"(?<![\w])(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{20,})"
 )
 
+# Starts only where a run of name characters starts: from every inner dot or
+# hyphen the search would walk the whole run again.
 _PASSWORD_ASSIGNMENT_RE = re.compile(
-    rf"(?i)(\b[a-z0-9_.-]*(?:password|passwd)[a-z0-9_.-]*\s*[=:]\s*){_QUOTED_OR_BARE_VALUE}"
+    rf"(?i)((?<![a-z0-9_.-])[a-z0-9_.-]*(?:password|passwd)[a-z0-9_.-]*\s*[=:]\s*){_QUOTED_OR_BARE_VALUE}"
 )
 
 _ENV_NAME_VALUE_RE = re.compile(
@@ -127,6 +133,22 @@ def is_gateway_key_name(name: object) -> bool:
     return isinstance(name, str) and _GATEWAY_KEY_NAME_RE.fullmatch(name) is not None
 
 
+# scheme://user:<value>@host. The value runs to the LAST "@" before a slash or a
+# space, so a password that holds "@" leaves no rest behind. The scheme
+# starts only where a run of its characters starts: linear on long text.
+_URL_PASSWORD_RE = re.compile(
+    r"(?i)((?<![a-z0-9+.-])[a-z0-9+.-]+://[^\s/@:]{0,256}:)"
+    r"(?!(?:\$\{[a-z_][a-z0-9_]*\}|\$[a-z_][a-z0-9_]*)@|\[REDACTED)([^\s/]+)(@)"
+)
+
+_JWT_RE = re.compile(
+    r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]+){0,3}"
+)
+
+_SLACK_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(?:xox[a-z]|xapp)-[A-Za-z0-9-]{10,}")
+
+_AWS_KEY_ID_RE = re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])")
+
 # Generic catch-all: unbroken hex of 32+ chars. Runs last.
 _LONG_HEX_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{32,}(?![0-9A-Za-z])")
 
@@ -140,7 +162,13 @@ def redact_text(text: str) -> str:
         lambda match: f"{match.group(1)}\n{REDACTED}\n{match.group(3)}",
         value,
     )
+    value = _URL_PASSWORD_RE.sub(
+        lambda match: f"{match.group(1)}{REDACTED}{match.group(3)}", value
+    )
     value = _BEARER_RE.sub(lambda match: f"{match.group(1)}{REDACTED}", value)
+    value = _JWT_RE.sub(REDACTED, value)
+    value = _SLACK_TOKEN_RE.sub(REDACTED, value)
+    value = _AWS_KEY_ID_RE.sub(REDACTED, value)
     value = _SK_KEY_RE.sub(REDACTED, value)
     value = _GITHUB_TOKEN_RE.sub(REDACTED, value)
     value = _PASSWORD_ASSIGNMENT_RE.sub(
