@@ -121,6 +121,9 @@ class ClaudeCodeAdapter(CommandAgentAdapter):
                     run_id=run_id,
                     role=role,
                     run_dir=run_dir,
+                    # Placeholder only: construction has no round yet. Every
+                    # episode re-stamps X-LH-Session with its real round before
+                    # the agent launches (run_episode).
                     session_id=episode_session_id(run_id, "round_unknown", role),
                 )
                 if rendered is not None:
@@ -329,6 +332,18 @@ class ClaudeCodeAdapter(CommandAgentAdapter):
 
         # Carry per-episode env into the subprocess, removing auditor-unset keys.
         label = _episode_prompt_label(live_trajectory_path)
+        # The generated MCP config was rendered at construction with a
+        # round_unknown session because the round is only known per episode.
+        # Stamp the real round onto every server header BEFORE the agent starts:
+        # the agent reads the --mcp-config file at launch, so a post-episode
+        # rewrite would leave the gateway seeing round_unknown for every call.
+        _inject_session_header_into_mcp_config(
+            self.run_id,
+            label,
+            self.role,
+            self.run_dir,
+            mcp_profile_name=self.mcp_profile_name,
+        )
         if is_auditor_role(self.role):
             # The auditor's child gets an environment built FROM SCRATCH: no
             # inherited GH_TOKEN / GITHUB_TOKEN, no inherited gh login, and
@@ -347,7 +362,6 @@ class ClaudeCodeAdapter(CommandAgentAdapter):
             budget,
             live_trajectory_path=live_trajectory_path,
         )
-        label = _episode_prompt_label(live_trajectory_path)
         result.metadata.update(
             {
                 "claude_role": self.role,
@@ -364,13 +378,6 @@ class ClaudeCodeAdapter(CommandAgentAdapter):
                 "mcp_profile": self.mcp_profile_name,
                 "mcp_profile_resolved": self.mcp_profile_resolved,
             }
-        )
-        _inject_session_header_into_mcp_config(
-            self.run_id,
-            label,
-            self.role,
-            self.run_dir,
-            mcp_profile_name=self.mcp_profile_name,
         )
         if before is not None:
             after = snapshot_workspace(
