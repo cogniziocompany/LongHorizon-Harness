@@ -152,6 +152,10 @@ class HarnessConfig:
     # dir at finalization. OFF by default; [run] experience = true or
     # LH_HARNESS_EXPERIENCE=1 enables it, and off runs stay byte-identical.
     experience: bool = False
+    # easybutt0n-171 stage 4 slice 2: the native checkpoint chain. OFF by
+    # default; [run] native_checkpoint = true enables it, and off runs stay
+    # byte-identical (no file under role_dir/native_checkpoint).
+    native_checkpoint: bool = False
     # English is the production default; Chinese remains available for
     # OSWorldv2-compatible role prompts and operator-facing control headers.
     prompt_language: PromptLanguage = "en"
