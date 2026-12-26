@@ -93,6 +93,37 @@ def test_private_key_block_before_an_opener_without_an_end():
     assert out.endswith(f"{end}\nquoted: {opener} and more")
 
 
+def test_private_key_whose_end_was_cut_off_is_masked():
+    opener = "-----BEGIN RSA " + "PRIVATE KEY-----"
+    line = "TUFERVVQ" * 8
+    headers = "\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,00\n"
+    for text in (
+        f"{opener}\n{line}\n{line}\n{line[:9]}",
+        f"{opener}\r\n{line}\r\n{line}",
+        f"{opener}{headers}\n{line}\n{line}",
+        '{"out": "' + f"{opener}\\n{line}\\n{line}\\n{line[:20]}",
+        f"> {opener}\n> {line}\n> {line}",
+        f"{opener} {line} {line}",
+    ):
+        out = redact_text(text)
+        assert "TUFE" not in out, text[:60]
+        assert opener in out and REDACTED in out
+        assert redact_text(out) == out
+
+
+def test_secret_right_behind_a_cut_off_private_key_is_masked_too():
+    key = "-----BEGIN RSA " + "PRIVATE KEY-----\n" + "TUFERVVQ" * 8
+    for sep in ("\n", "\\n", ""):
+        out = redact_text(f"{key}{sep}password=hunter2x")
+        assert "hunter2x" not in out and "TUFE" not in out, repr(sep)
+
+
+def test_private_key_marker_in_prose_stays_readable():
+    opener = "-----BEGIN RSA " + "PRIVATE KEY-----"
+    for text in (f"the file starts with {opener} and that is all", f"grep '{opener}' found nothing", f"{opener}\nshort line\nmore prose"):
+        assert redact_text(text) == text
+
+
 def test_rsa_private_key_variant():
     body = "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC"
     text = f"-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----"
@@ -197,7 +228,7 @@ def test_rules_stay_fast_on_long_text():
     import time
 
     # One bound per shape: a sum would hide one slow rule behind seven fast ones.
-    for text in ("a." * 100_000, "a://" * 50_000, "a:b@" * 50_000, "eyJ" * 60_000, "https://" + "u:" * 60_000, "x@" * 80_000, "password" * 30_000, "passwd-" * 30_000, ("-----BEGIN RSA " + "PRIVATE KEY-----") * 8_000):
+    for text in ("a." * 100_000, "a://" * 50_000, "a:b@" * 50_000, "eyJ" * 60_000, "https://" + "u:" * 60_000, "x@" * 80_000, "password" * 30_000, "passwd-" * 30_000, ("-----BEGIN RSA " + "PRIVATE KEY-----") * 8_000, ("-----BEGIN RSA " + "PRIVATE KEY-----\n") * 8_000, ("-----BEGIN RSA " + "PRIVATE KEY-----\n" + "A" * 64 + "\n") * 3_000, "-----BEGIN RSA " + "PRIVATE KEY-----" + " " * 200_000, "-----BEGIN RSA " + "PRIVATE KEY-----" + "\nAb: x" * 40_000):
         start = time.perf_counter()
         redact_text(text)
         assert time.perf_counter() - start < 2, text[:12]

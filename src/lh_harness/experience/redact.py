@@ -17,7 +17,7 @@ network. The pattern set (per the task spec):
 * ``sk-*`` style API keys (``sk-ant-…``, ``sk-proj-…``, ``sk-…``);
 * GitHub token families (``ghp_*`` and siblings ``gho_/ghu_/ghs_/ghr_``, plus
   fine-grained ``github_pat_…``);
-* PEM ``PRIVATE KEY`` blocks (body replaced, markers kept so a reader still
+* PEM ``PRIVATE KEY`` blocks, also with the END cut off (body replaced, markers kept so a reader still
   sees a key was there);
 * ``password=``/``passwd=`` assignments (key kept, value masked);
 * unbroken hex strings of 32+ characters (API hashes, tokens, key material);
@@ -89,6 +89,17 @@ _QUOTED_OR_BARE_VALUE = r"(?:'[^'\n]*'|\"[^\"\n]*\"|[^\s]+)"
 _PRIVATE_KEY_BLOCK_RE = re.compile(
     r"(-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----)(.*?)(-----END (?:[A-Z0-9]+ )?PRIVATE KEY-----)",
     re.DOTALL,
+)
+# The same block with its END cut off, as in an output that was truncated: the
+# marker, optional header lines, then the base64 lines.  A line break may be
+# real or the two characters of a JSON string.  Prose after a quoted marker has
+# no run of 16 base64 characters right behind it and stays.
+_LINE_BREAK = r"(?:[\s>|]|\\[nr])"
+_CUT_PRIVATE_KEY_RE = re.compile(
+    r"(-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----)"
+    rf"(?:{_LINE_BREAK}+[A-Z][A-Za-z-]+: [^\n\\]{{0,200}}){{0,4}}"
+    rf"{_LINE_BREAK}*[A-Za-z0-9+/]{{16,}}(?:{_LINE_BREAK}+[A-Za-z0-9+/]{{16,}})*"
+    r"(?:(?:\r?\n|\\n)[A-Za-z0-9+/]+)?={0,2}"
 )
 _PRIVATE_KEY_END_RE = re.compile(r"-----END (?:[A-Z0-9]+ )?PRIVATE KEY-----")
 
@@ -194,7 +205,9 @@ def redact_text(text: str) -> str:
     value = _ENV_NAME_VALUE_RE.sub(lambda match: f"{match.group(1)}{REDACTED}", value)
     value = _GATEWAY_KEY_ASSIGNMENT_RE.sub(lambda match: f"{match.group(1)}{REDACTED}", value)
     value = _LONG_HEX_RE.sub(REDACTED, value)
-    return value
+    # Last on purpose: its final line may take the word "password" of the next
+    # one, and by now the value behind that word is masked.
+    return _CUT_PRIVATE_KEY_RE.sub(lambda match: f"{match.group(1)}\n{REDACTED}", value)
 
 
 def redact_value(value: Any) -> Any:
