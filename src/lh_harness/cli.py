@@ -132,6 +132,38 @@ class _CliArgumentParser(argparse.ArgumentParser):
         self._last_error_message = message  # type: ignore[attr-defined]
         super().error(message)
 
+    def parse_args(self, args=None, namespace=None):  # type: ignore[override]
+        # easybutt0n-440: remember which per-role ``--<role>-mcp-profile``
+        # flags were actually written on the command line.  Argparse leaves
+        # no trace of that afterwards: a flag whose value equals the
+        # project-config default fills the identical Namespace attribute as
+        # no flag at all, and the role rebuild must treat those two cases
+        # differently (the reservation carries ``mcp_profile`` only when the
+        # launcher passed it).  Only the presence is recorded, on every
+        # subparser, before argparse fills in defaults.
+        presence = self._role_profile_flag_presence(args or [])
+        parsed = super().parse_args(args, namespace)
+        setattr(parsed, "_role_mcp_profile_flags", presence)
+        return parsed
+
+    @staticmethod
+    def _role_profile_flag_presence(argv: list[str] | None) -> dict[str, bool]:
+        """Which per-role ``--<role>-mcp-profile`` flags are written on ``argv``.
+
+        ``--flag=v`` and ``--flag v`` both count; a longer option that merely
+        shares the prefix (``--flag-x``) does not.  Only the top-level
+        subcommand argv is scanned, so a flag that belongs to another
+        subparser is never mistaken for the ``run`` one.
+        """
+        presence: dict[str, bool] = {}
+        items = list(argv or [])
+        for role, _, _ in _ROLE_OPTIONS:
+            flag = _flag(role, "mcp-profile")
+            presence[f"{role}_mcp_profile"] = any(
+                item == flag or item.startswith(flag + "=") for item in items
+            )
+        return presence
+
 
 def _flag(prefix: str, suffix: str) -> str:
     return f"--{prefix.replace('_', '-')}-{suffix}"
@@ -1005,7 +1037,7 @@ def main(argv: list[str] | None = None) -> int:
         formatter_class=_HelpFormatter,
     )
     parser.add_argument("-V", "--version", action="version", version=f"lh-harness {__version__}")
-    sub = parser.add_subparsers(dest="command")
+    sub = parser.add_subparsers(dest="command", parser_class=_CliArgumentParser)
 
     def add_command(name: str, help_text: str) -> argparse.ArgumentParser:
         # Every subcommand repeats the homepage/issues epilog so the links show
@@ -1469,6 +1501,11 @@ def main(argv: list[str] | None = None) -> int:
         if config_error is not None:
             parser.error(str(config_error))
         _apply_repeatable_defaults(args, run_defaults)
+        # easybutt0n-440: the per-role ``--<role>-mcp-profile`` presence
+        # recorded by ``_CliArgumentParser.parse_args`` is the only carrier of
+        # "the launcher passed it"; the role rebuild reads that, never the
+        # resolved value (a config default fills the same attribute).
+        _record_role_profile_flags(args)
         # Boolean config fields need an explicit attribute because argparse
         # did not create a flag for them, but downstream agent construction
         # expects a value on `args`.
@@ -3002,6 +3039,20 @@ def _apply_repeatable_defaults(args: argparse.Namespace, run_defaults: dict[str,
         setattr(args, name, list(configured) if isinstance(configured, list) else [])
 
 
+def _record_role_profile_flags(args: argparse.Namespace) -> None:
+    """Guarantee ``args`` carries the per-role profile-flag presence map.
+
+    easybutt0n-440: ``_CliArgumentParser.parse_args`` records which
+    ``--<role>-mcp-profile`` flags were written on the worker command line
+    under ``args._role_mcp_profile_flags``.  A namespace built any other way
+    has none, which ``_explicit_role_profiles`` reads as "no flag passed" for
+    every role, so only the parser's record can ever add ``mcp_profile`` to a
+    rebuilt role spec.
+    """
+    if not hasattr(args, "_role_mcp_profile_flags"):
+        setattr(args, "_role_mcp_profile_flags", {})
+
+
 def _resolve_guard_exclude_paths(
     raw: list[str],
     *,
@@ -3218,7 +3269,7 @@ def _public_role_configs_from_args(
         getattr(args, f"{role}_{field}", None)
         for role in public_roles
         for field in ("agent", "model", "reasoning_effort")
-    ):
+    ) and not _explicit_role_profiles(args):
         return None
     defaults = {
         "codex": DEFAULT_CODEX_MODEL,
@@ -3226,6 +3277,7 @@ def _public_role_configs_from_args(
         "deepseek_harness": DEFAULT_DEEPSEEK_HARNESS_MODEL,
         "opencode": DEFAULT_OPENCODE_MODEL,
     }
+    profiles = _explicit_role_profiles(args)
     result: dict[str, dict[str, str | None]] = {}
     for role in public_roles:
         role_agent = _resolve_role_option(args, role, "agent")
@@ -3235,8 +3287,47 @@ def _public_role_configs_from_args(
             "model": _resolve_role_model(args, role) or defaults[role_agent],
             # Only recorded when set: absence means "follow the provider".
             **({"reasoning_effort": effort} if effort else {}),
+            # easybutt0n-440: only a profile the launcher passed on the
+            # command line (``--<role>-mcp-profile``) is rebuilt here, so the
+            # spec equals the reservation, which carries the field in exactly
+            # that case. Absent otherwise: the worker then follows the
+            # deployment's per-role default, as before.
+            **({"mcp_profile": profiles[role]} if role in profiles else {}),
         }
     return result
+
+
+def _explicit_role_profiles(args: argparse.Namespace) -> dict[str, str]:
+    """Per-role MCP profiles passed explicitly on the worker command line.
+
+    easybutt0n-440: explicit means the ``--<role>-mcp-profile`` flag was
+    present on the worker command line -- including when its value equals
+    the project-config default argparse would have filled without it, since
+    the launcher emitted the flag exactly because the reservation carries
+    the field.  Presence is recorded by ``_CliArgumentParser.parse_args``
+    in ``args._role_mcp_profile_flags``; a namespace without that record
+    (a hand-built ``Namespace``, a non-``run`` entry point) rebuilds no
+    profile, which is the pre-round-trip behaviour.  The no-flag path is
+    byte-identical to before: no field is added.
+    """
+    flags = getattr(args, "_role_mcp_profile_flags", None)
+    if not isinstance(flags, dict):
+        return {}
+    from .mcp_profiles import parse_profile_value
+
+    explicit: dict[str, str] = {}
+    for role in ("manager", "executor", "auditor"):
+        if not flags.get(f"{role}_mcp_profile"):
+            continue
+        value = getattr(args, f"{role}_mcp_profile", None)
+        # easybutt0n-440 (PR 286 review, B1/B2): the flag's value is returned
+        # RAW through the ONE parser -- never trimmed here, and a blank on
+        # the flag is a written blank the parser refuses (only argparse's
+        # None default, i.e. no value, is unset).
+        name = parse_profile_value(role, value, source=f"--{role}-mcp-profile")
+        if name is not None:
+            explicit[role] = name
+    return explicit
 
 
 def _write_bootstrap_failure(log_dir: str, task: str, exc: BaseException, *, max_rounds: int) -> None:
@@ -3638,6 +3729,32 @@ def _build_agent(
     queue_id: str | None = None,
     trio: str | None = None,
 ):
+    # easybutt0n-440 (PR 286 review, CHANGES), item 2: ``mcp_profile none``
+    # means NO MCP tools for this role.  Only the Claude Code adapter honours
+    # it (it renders no MCP config and runs --strict-mcp-config); codex,
+    # deepseek_harness and opencode drop the profile on the floor and run
+    # with the gateway's tools.  For a role that reads confidential client
+    # documents that silent drop is the worst failure, so the worker refuses
+    # to START the role -- before any adapter is built, before the
+    # ``Unknown agent`` branch, so a future adapter cannot inherit the drop.
+    # The refusal names the role, the agent and the fact that ``none`` is
+    # valid only with claude_code.
+    # easybutt0n-440 (PR 286 review, B1/B2): the worker's own pre-start check
+    # runs the value through the ONE parser.  It refuses a padded name, a
+    # blank, a wrongly typed value or an unknown name (so a hand-built worker
+    # argv can never be renamed onto ``default``), and returns the PARSED
+    # name -- ``none`` is compared as that parsed name, never as the raw
+    # argv string (no later code compares a raw value).
+    from .mcp_profiles import parse_profile_value
+
+    parsed_profile = parse_profile_value(role, mcp_profile, source="worker argv")
+    if parsed_profile == "none" and name != "claude_code":
+        raise ValueError(
+            f"refusing to start role {role} with mcp_profile none for agent {name!r}: "
+            "only claude_code can honour profile none (no MCP tools); "
+            f"agent {name!r} would silently ignore it and run with tools. "
+            "Bind the role to claude_code or give it a profile that agent supports."
+        )
     if name == "codex":
         from .adapters.codex import CodexAdapter
 

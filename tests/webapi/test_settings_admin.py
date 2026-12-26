@@ -226,9 +226,12 @@ def test_put_trio_updates_store_audits_and_feeds_launcher_readers(tmp_path: Path
     client, rt = _seeded_client(tmp_path)
     monkeypatch.setattr(lh_model_catalog, "discover_model_catalog", _fake_model_catalog)
     audit_before = len(rt.store.audit())
+    # easybutt0n-440 (PR 286 review, B-1/N2): the profile is a WRITTEN value
+    # through the one parser, so it must name a KNOWN profile (the built-in
+    # ``graphify`` here; ``network`` was never known and is now refused).
     r = client.put(
         "/api/queue/trios",
-        json={"trios": [{"name": "glm", "agent": "claude_code", "model": "sonnet", "mcp_profile": "network"}]},
+        json={"trios": [{"name": "glm", "agent": "claude_code", "model": "sonnet", "mcp_profile": "graphify"}]},
         headers=_h(write=True),
     )
     assert r.status_code == 200, r.text
@@ -238,7 +241,7 @@ def test_put_trio_updates_store_audits_and_feeds_launcher_readers(tmp_path: Path
     # separate store connection sees it too.  PUT replaces the whole row:
     # fields the request omits do not keep their old values.
     trios = {t["name"]: t for t in rt.store.queue_trios()}
-    assert trios["glm"]["model"] == "sonnet" and trios["glm"]["enabled"] is True and trios["glm"]["mcp_profile"] == "network"
+    assert trios["glm"]["model"] == "sonnet" and trios["glm"]["enabled"] is True and trios["glm"]["mcp_profile"] == "graphify"
     mirror = SettingsStore(rt.store.path, "k" * 40)
     assert {t["name"]: t for t in mirror.queue_trios()}["glm"]["model"] == "sonnet"
     entries = rt.store.audit()
@@ -266,9 +269,13 @@ def test_put_trio_creates_a_new_trio(tmp_path: Path, monkeypatch: Any) -> None:
 def test_put_trio_disable_and_profile_round_trip(tmp_path: Path, monkeypatch: Any) -> None:
     client, rt = _seeded_client(tmp_path)
     monkeypatch.setattr(lh_model_catalog, "discover_model_catalog", _fake_model_catalog)
+    # easybutt0n-440 (PR 286 review, B-1/N2): a BLANK profile is no longer
+    # nulled and stored (that silently put a pinned trio back on the default
+    # WITH tools) -- it is refused 400 below.  Null is the one written form
+    # that means "not set", and this round trip pins that it still does.
     r = client.put(
         "/api/queue/trios",
-        json={"trios": [{"name": "glm", "agent": "claude_code", "model": None, "mcp_profile": "  ", "enabled": False}]},
+        json={"trios": [{"name": "glm", "agent": "claude_code", "model": None, "mcp_profile": None, "enabled": False}]},
         headers=_h(write=True),
     )
     assert r.status_code == 200, r.text
@@ -329,6 +336,148 @@ def test_put_trio_rejects_bad_rows(tmp_path: Path, monkeypatch: Any, row: Any, w
     assert rt.store.audit() == before_audit
     assert client.put("/api/queue/trios", json={"trios": [], "extra": 1}, headers=_h(write=True)).status_code == 400
     assert client.put("/api/queue/trios", json={"trios": [{}]}, headers=_h(write=True)).status_code == 422
+
+
+# easybutt0n-440 (PR 286 review, B-1 / N2): the admin PUT is behind the ONE
+# profile parser.  Every profile value on a trio row -- a blank, a padded
+# name, a wrong case, a typo, a list, a number, a boolean -- is answered 400
+# with the reason BEFORE anything is written: the stored trios and the audit
+# log are byte-identical to before the request.  Before B-1 ``"   "`` was
+# nulled and stored (the row then read ``mcp_profile: null`` in the launcher
+# merge and the next launch on that trio ran WITH tools), and a typo / padded
+# ``none`` was stored verbatim for the launcher to refuse on every pass.
+_B1_BAD_PROFILES: list[tuple[str, Any, str]] = [
+    ("blank", "   ", "must not carry leading, trailing or embedded whitespace"),
+    ("padded-blank", " ", "must not carry leading, trailing or embedded whitespace"),
+    ("empty", "", "blank profile name is not 'not set'"),
+    ("padded-none", " none ", "must not carry leading, trailing or embedded whitespace"),
+    ("tab-none", "\tnone", "must not carry leading, trailing or embedded whitespace"),
+    ("wrong-case", "None", "unknown mcp_profile 'None'"),
+    ("typo", "nnoe", "unknown mcp_profile 'nnoe'"),
+    ("list", ["none"], "a profile name must be a string"),
+    ("number", 0, "a profile name must be a string"),
+    ("boolean", True, "a profile name must be a string"),
+]
+
+
+def _put_profile(client: TestClient, profile: Any, **extra: Any):
+    return client.put(
+        "/api/queue/trios",
+        json={"trios": [{"name": "glm", "agent": "claude_code", "model": "sonnet", "mcp_profile": profile, **extra}]},
+        headers=_h(write=True),
+    )
+
+
+@pytest.mark.parametrize("label,profile,reason", _B1_BAD_PROFILES, ids=[l for l, _, _ in _B1_BAD_PROFILES])
+def test_put_trio_refuses_invalid_mcp_profile_400_and_writes_nothing(
+    tmp_path: Path, monkeypatch: Any, label: str, profile: Any, reason: str
+) -> None:
+    client, rt = _seeded_client(tmp_path)
+    monkeypatch.setattr(lh_model_catalog, "discover_model_catalog", _fake_model_catalog)
+    before_trios = rt.store.queue_trios()
+    before_audit = rt.store.audit()
+    r = _put_profile(client, profile)
+    assert r.status_code == 400, r.text
+    detail = r.json()["detail"]
+    assert reason in detail and "glm" in detail and repr(profile) in detail, detail
+    # Nothing written: the seeded row (model opus, profile default) and the
+    # audit log are exactly what they were -- checked through the store
+    # readers the launcher merge and the audit screen read.
+    assert rt.store.queue_trios() == before_trios
+    assert rt.store.audit() == before_audit
+    assert {t["name"]: t for t in rt.store.queue_trios()}["glm"]["mcp_profile"] == "default"
+
+
+@pytest.mark.parametrize(
+    "label,profile,reason",
+    [(l, p, r) for l, p, r in _B1_BAD_PROFILES if l in ("blank", "padded-none", "typo", "list", "boolean")],
+    ids=["blank", "padded-none", "typo", "list", "boolean"],
+)
+def test_put_trio_refuses_invalid_mcp_profile_on_a_row_with_per_role_overrides(
+    tmp_path: Path, monkeypatch: Any, label: str, profile: Any, reason: str
+) -> None:
+    # A row that carries per-role agent/model overrides (the per-role keys a
+    # trio row accepts) is validated the same: the profile on it goes through
+    # the one parser and a bad one refuses the WHOLE row, overrides included.
+    client, rt = _seeded_client(tmp_path)
+    monkeypatch.setattr(lh_model_catalog, "discover_model_catalog", _fake_model_catalog)
+    before_trios = rt.store.queue_trios()
+    before_audit = rt.store.audit()
+    r = _put_profile(client, profile, manager_agent="codex", manager_model="codex-mini", executor_model="opus", auditor_agent="codex", auditor_model="codex-mini")
+    assert r.status_code == 400, r.text
+    assert reason in r.json()["detail"]
+    assert rt.store.queue_trios() == before_trios and rt.store.audit() == before_audit
+
+
+def test_put_trio_refuses_a_per_role_profile_key_as_an_unknown_field(tmp_path: Path, monkeypatch: Any) -> None:
+    # The row schema has ONE profile input (the trio-level ``mcp_profile``);
+    # a per-role ``<role>_mcp_profile`` key is not a field of this row and
+    # is refused as an unknown field BEFORE any profile logic.  That is the
+    # route's existing non-profile validation and keeps its 422 (B-1 moves
+    # only profile-VALUE errors to 400); nothing is written either way.
+    client, rt = _seeded_client(tmp_path)
+    monkeypatch.setattr(lh_model_catalog, "discover_model_catalog", _fake_model_catalog)
+    before_trios = rt.store.queue_trios()
+    before_audit = rt.store.audit()
+    r = _put_profile(client, "graphify", manager_mcp_profile="nnoe")
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"] == "unknown field(s): manager_mcp_profile"
+    assert rt.store.queue_trios() == before_trios and rt.store.audit() == before_audit
+
+
+def test_put_trio_invalid_mcp_profile_refuses_the_whole_request(tmp_path: Path, monkeypatch: Any) -> None:
+    # All-or-nothing like the rest of the route: a clean row next to a bad
+    # profile row is not written either.
+    client, rt = _seeded_client(tmp_path)
+    monkeypatch.setattr(lh_model_catalog, "discover_model_catalog", _fake_model_catalog)
+    before_trios = rt.store.queue_trios()
+    before_audit = rt.store.audit()
+    r = client.put(
+        "/api/queue/trios",
+        json={"trios": [
+            {"name": "kimi", "agent": "claude_code", "model": "opus", "mcp_profile": "none"},
+            {"name": "glm", "agent": "claude_code", "model": "sonnet", "mcp_profile": "   "},
+        ]},
+        headers=_h(write=True),
+    )
+    assert r.status_code == 400, r.text
+    assert "whitespace" in r.json()["detail"] and "'   '" in r.json()["detail"]
+    assert rt.store.queue_trios() == before_trios and rt.store.audit() == before_audit
+
+
+# Regression guards (NOT B-1 named tests; green before and after): a missing
+# field or JSON null keeps today's meaning -- unset, the default path -- and
+# a KNOWN profile is stored byte for byte as written.
+def test_put_trio_missing_mcp_profile_keeps_today_meaning(tmp_path: Path, monkeypatch: Any) -> None:
+    client, rt = _seeded_client(tmp_path)
+    monkeypatch.setattr(lh_model_catalog, "discover_model_catalog", _fake_model_catalog)
+    r = client.put(
+        "/api/queue/trios",
+        json={"trios": [{"name": "glm", "agent": "claude_code", "model": "sonnet"}]},
+        headers=_h(write=True),
+    )
+    assert r.status_code == 200, r.text
+    row = {t["name"]: t for t in rt.store.queue_trios()}["glm"]
+    assert row["mcp_profile"] is None and row["model"] == "sonnet" and row["enabled"] is True
+
+
+def test_put_trio_null_mcp_profile_keeps_today_meaning(tmp_path: Path, monkeypatch: Any) -> None:
+    client, rt = _seeded_client(tmp_path)
+    monkeypatch.setattr(lh_model_catalog, "discover_model_catalog", _fake_model_catalog)
+    r = _put_profile(client, None)
+    assert r.status_code == 200, r.text
+    row = {t["name"]: t for t in rt.store.queue_trios()}["glm"]
+    assert row["mcp_profile"] is None and row["model"] == "sonnet"
+
+
+@pytest.mark.parametrize("profile", ["none", "audit", "default", "ops", "full", "graphify"])
+def test_put_trio_known_mcp_profile_is_stored_verbatim(tmp_path: Path, monkeypatch: Any, profile: str) -> None:
+    client, rt = _seeded_client(tmp_path)
+    monkeypatch.setattr(lh_model_catalog, "discover_model_catalog", _fake_model_catalog)
+    r = _put_profile(client, profile)
+    assert r.status_code == 200, r.text
+    row = {t["name"]: t for t in rt.store.queue_trios()}["glm"]
+    assert row["mcp_profile"] == profile
 
 
 def test_put_trio_refuses_when_the_live_model_list_is_unavailable(tmp_path: Path, monkeypatch: Any) -> None:

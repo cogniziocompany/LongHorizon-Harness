@@ -156,10 +156,23 @@ def test_missing_gateway_key_resolves_every_profile_to_none(clear_mcp_gateway_en
         assert profile.reason == "gateway key not configured"
 
 
-def test_resolve_unknown_profile_falls_back_to_default(clear_mcp_gateway_env, fake_key) -> None:
-    profile = resolve_profile("manager", run_profile="does-not-exist")
-    assert profile.name == "default"
-    assert "unknown profile" in profile.reason
+def test_resolve_unknown_profile_refuses_instead_of_falling_back(clear_mcp_gateway_env, fake_key) -> None:
+    """easybutt0n-440 (fail closed): a REQUESTED profile name that is not a
+    known profile raises instead of being renamed to the built-in ``default``
+    -- that fallback carried tools.  Replaces the earlier test that pinned
+    the fallback as expected.  "Not set" and ``default`` are unchanged."""
+    for kwargs in ({"run_profile": "does-not-exist"}, {"role_profile": "does-not-exist"}, {"role_profile": "None"}):
+        with pytest.raises(ValueError, match="refusing unknown mcp_profile 'does-not-exist'|refusing unknown mcp_profile 'None'") as excinfo:
+            resolve_profile("manager", **kwargs)
+        message = str(excinfo.value)
+        assert "manager" in message and "Known profiles:" in message
+    # Unset / default keep today's resolution.
+    assert resolve_profile("manager", run_profile=None).name == "default"
+    assert resolve_profile("manager", run_profile="default").name == "default"
+    # easybutt0n-440 (PR 286 review, B2): a BLANK string is a value somebody
+    # wrote, not "not set" -- refused with the reason, never defaulted.
+    with pytest.raises(ValueError, match="blank profile name is not 'not set'"):
+        resolve_profile("manager", run_profile="")
 
 
 def test_auditor_read_only_refusal(clear_mcp_gateway_env, fake_key) -> None:
