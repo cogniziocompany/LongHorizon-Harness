@@ -457,6 +457,51 @@ def test_arg_digest_matches_the_file_store_digest(fake_store, tmp_path: Path) ->
     assert pg_entry.arg_digest == file_entry.arg_digest
 
 
+_REQUESTER = {"kind": "ai", "name": "agent-a", "host": "vm1", "agent": "claude", "cwd": "/w/a", "session_id": "s-0"}
+_TWO_STORE_CASES = {
+    "plain": {},
+    "other-task": {"task": "do another thing"},
+    "non-ascii": {"task": "Gr\u00fc\u00dfe \u4f60\u597d"},
+    "branch": {"branch": "feat/x"},
+    "requester": {"requester": _REQUESTER},
+    "requester-other-agent": {"requester": dict(_REQUESTER, name="agent-b")},
+    "requester-address": {"requester": dict(_REQUESTER, address="10.0.0.7")},
+    "time-limit": {"time_limit_minutes": 45},
+}
+
+
+def test_arg_digest_two_stores_agree_on_many_requests(tmp_path: Path) -> None:
+    """For every request the two stores agree, and different requests differ.
+
+    Each case gets a store of its own: a shared one would adopt an entry
+    with the same name and return the digest of the first request.
+    """
+    seen: dict[str, str] = {}
+    for case, extra in _TWO_STORE_CASES.items():
+        body = dict(_PG_DIGEST_BODY, **extra)
+        with patch("lh_harness.pg_queue._pg_connect", return_value=_FakeConn()):
+            pg_entry = pg_queue.PgQueueStore("postgresql://fake/scratch").create(
+                dict(body), observed_addr="192.0.2.1", verified_caller="one"
+            )
+        file_entry = QueueStore(tmp_path / case / "runs").create(
+            dict(body), observed_addr="192.0.2.2", verified_caller="two"
+        )
+        assert pg_entry.arg_digest is not None, case
+        assert pg_entry.arg_digest == file_entry.arg_digest, case
+        assert pg_entry.arg_digest not in seen, (case, seen.get(pg_entry.arg_digest))
+        seen[pg_entry.arg_digest] = case
+
+
+def test_arg_digest_session_of_the_requester_does_not_matter_in_both_stores(tmp_path: Path) -> None:
+    digests = set()
+    for session in ("s-1", "s-2"):
+        body = dict(_PG_DIGEST_BODY, requester=dict(_REQUESTER, session_id=session))
+        with patch("lh_harness.pg_queue._pg_connect", return_value=_FakeConn()):
+            digests.add(pg_queue.PgQueueStore("postgresql://fake/scratch").create(dict(body)).arg_digest)
+        digests.add(QueueStore(tmp_path / session / "runs").create(dict(body)).arg_digest)
+    assert len(digests) == 1 and None not in digests
+
+
 def test_arg_digest_is_stable_and_ignores_key_order(fake_store) -> None:
     store, _ = fake_store
     body = dict(_PG_DIGEST_BODY, dedup_key="pg-digest-3")
