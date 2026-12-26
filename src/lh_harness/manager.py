@@ -86,6 +86,10 @@ ROLE_VARIANT = "lh_harness_role_managed"
 logger = logging.getLogger(__name__)
 _MAX_SAVED_TRAJECTORY_BYTES = 16 * 1024 * 1024
 _MAX_FAILURE_REPORT_BYTES = 1 * 1024 * 1024
+# A FINISHED report must be read whole before anything may replace it: cut at the
+# bound above it is no JSON, reads as unfinished and would be overwritten.  About
+# 16 KB per long round, so this holds some thousand rounds.
+_MAX_PRESERVED_REPORT_BYTES = 64 * 1024 * 1024
 _MAX_FAILURE_EVENTS_BYTES = 4 * 1024 * 1024
 _MAX_FAILURE_EVENT_RECORDS = 50_000
 
@@ -2262,7 +2266,8 @@ def _write_terminal_failure(
     report_path = log_dir / "report.json"
     role_report_path = role_dir / "report.json"
     existing: dict[str, Any] = {}
-    existing_text = _read_local_bounded(report_path, _MAX_FAILURE_REPORT_BYTES)
+    report_bound = _MAX_PRESERVED_REPORT_BYTES if preserve_finished else _MAX_FAILURE_REPORT_BYTES
+    existing_text = _read_local_bounded(report_path, report_bound)
     if existing_text is not None:
         try:
             parsed_existing = json.loads(existing_text)
@@ -2273,7 +2278,7 @@ def _write_terminal_failure(
     if preserve_finished and not existing.get("status"):
         # The role-side twin is written together with the authority, but a
         # partial write can leave only one, so it is the fallback.
-        role_text = _read_local_bounded(role_report_path, _MAX_FAILURE_REPORT_BYTES)
+        role_text = _read_local_bounded(role_report_path, report_bound)
         if role_text is not None:
             try:
                 parsed_role = json.loads(role_text)

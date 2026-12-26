@@ -543,6 +543,52 @@ async def test_refusal_keeps_a_finished_report_byte_identical(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
+async def test_refusal_keeps_a_finished_report_larger_than_one_mebibyte(tmp_path: Path) -> None:
+    """A finished report of a long run is kept too: size is no reason to erase it."""
+
+    report, _agent = await _run_manager(tmp_path, resume=False, replies=list(_ONE_CLEAN_ROUND_DONE))
+    assert report["status"] == "complete"
+    for path in (_report_path(tmp_path), _role_report_path(tmp_path)):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["rounds"][0]["padding"] = "x" * (3 * 1024 * 1024)
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    before = [p.read_bytes() for p in (_report_path(tmp_path), _role_report_path(tmp_path))]
+    _tamper_last_delta(tmp_path)
+
+    refusal, agent = await _run_manager(tmp_path, resume=True, replies=[])
+
+    assert [p.read_bytes() for p in (_report_path(tmp_path), _role_report_path(tmp_path))] == before
+    assert refusal["abort_reason"] == "native_checkpoint_restore_failed"
+    assert agent.prompts == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["missing", "truncated"])
+async def test_refusal_keeps_the_role_twin_when_the_report_is_damaged(tmp_path: Path, damage: str) -> None:
+    """Only the twin still proves the finish: it is read, and it is not touched."""
+
+    report, _agent = await _run_manager(tmp_path, resume=False, replies=list(_ONE_CLEAN_ROUND_DONE))
+    assert report["status"] == "complete"
+    authority = _report_path(tmp_path)
+    if damage == "missing":
+        authority.unlink()
+    else:
+        authority.write_bytes(authority.read_bytes()[:200])
+    left = authority.read_bytes() if authority.exists() else None
+    twin = _role_report_path(tmp_path).read_bytes()
+    _tamper_last_delta(tmp_path)
+
+    refusal, agent = await _run_manager(tmp_path, resume=True, replies=[])
+
+    assert _role_report_path(tmp_path).read_bytes() == twin
+    assert (authority.read_bytes() if authority.exists() else None) == left
+    assert refusal["status"] == "complete"
+    assert refusal["final_response"] == report["final_response"]
+    assert refusal["abort_reason"] == "native_checkpoint_restore_failed"
+    assert agent.prompts == []
+
+
+@pytest.mark.asyncio
 async def test_refusal_after_an_enospc_delta_keeps_a_finished_report(
     tmp_path: Path,
 ) -> None:
