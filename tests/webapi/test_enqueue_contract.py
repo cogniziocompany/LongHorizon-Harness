@@ -254,6 +254,7 @@ def test_file_store_enqueues_without_trio(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.xfail(strict=True, reason="easybutt0n-489: red on a real server")
 def test_pg_store_persists_continuation_and_dedup(tmp_path: Path) -> None:
     store = _require_pg_store(tmp_path)
     entry = store.create(

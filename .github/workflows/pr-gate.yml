@@ -31,6 +31,18 @@ jobs:
     name: build + test (pytest)
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    # easybutt0n-489: a scratch server for the live Postgres tests. No password:
+    # it lives only inside this job and holds only made-up rows.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 12
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -59,6 +71,27 @@ jobs:
           mkdir -p .pr-gate
           PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python -m pytest -p no:cacheprovider -q -rf \
             --junitxml=.pr-gate/pytest-junit.xml 2>&1 | tee .pr-gate/test-output.log
+
+      # easybutt0n-489: without LH_HARNESS_DB_URL every one of these skips, and
+      # a store fault stays green. The migration tests need an empty database.
+      - name: Test the Postgres store on a real server (no skip allowed)
+        run: |
+          set -euo pipefail
+          python -m pip install 'psycopg[binary]'
+          server=postgresql://postgres@localhost:5432
+          psql "$server/postgres" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE lhh_migrations' -c 'CREATE DATABASE lhh_queue'
+          psql "$server/lhh_queue" -v ON_ERROR_STOP=1 -c 'CREATE SCHEMA harness'
+          export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src
+          LH_HARNESS_DB_URL="$server/lhh_migrations" python -m pytest -p no:cacheprovider -q -rsx \
+            --junitxml=.pr-gate/pg-migrations-junit.xml tests/webapi/test_pg_migrations.py
+          LH_HARNESS_DB_URL="$server/lhh_queue" python -m pytest -p no:cacheprovider -q -rsx \
+            --junitxml=.pr-gate/pg-queue-junit.xml \
+            tests/webapi/test_pg_queue.py tests/webapi/test_pg_queue_retry_columns.py \
+            tests/webapi/test_pg_queue_task_overrides.py tests/webapi/test_pg_queue_requeue_finish_policy.py \
+            tests/webapi/test_enqueue_contract.py tests/webapi/test_queue_gtm_manager.py tests/webapi/test_work_origin.py
+          if grep -l 'type="pytest.skip"' .pr-gate/pg-*-junit.xml; then
+            echo "::error::a Postgres test was skipped"; exit 1
+          fi
 
       - name: Upload test report artifact
         if: always()
