@@ -104,6 +104,9 @@ def test_private_key_whose_end_was_cut_off_is_masked():
         '{"out": "' + f"{opener}\\n{line}\\n{line}\\n{line[:20]}",
         f"> {opener}\n> {line}\n> {line}",
         f"{opener} {line} {line}",
+        f"{opener}\nComment: made up by hand  \nProc-Type: 4,ENCRYPTED\n\n{line}\n{line}",
+        f"{opener}\r\nX-Note: a b c\r\n\r\n{line}\r\n{line}",
+        f"{opener}\\nComment: a b\\n\\n{line}\\n{line}",
     ):
         out = redact_text(text)
         assert "TUFE" not in out, text[:60]
