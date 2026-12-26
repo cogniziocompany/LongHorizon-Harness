@@ -882,6 +882,58 @@ def test_outcome_failed_when_the_effect_raises_and_the_exception_arrives(tmp_pat
     assert "the effect exploded" in reason
 
 
+def _reason_after(tmp_path: Path, exc: BaseException) -> str:
+    gate = _gate(tmp_path)
+    gate.declare_caller("overseer1", family="overseer")
+    gate.store.acquire("overseer", "overseer1", reason="initial", ttl_seconds=300.0)
+    action_id = str(uuid.uuid4())
+
+    def boom() -> None:
+        raise exc
+
+    with pytest.raises(type(exc)) as caught:
+        gate.run_effect(
+            caller="overseer1", family="overseer", observed_epoch=1, action_id=action_id, effect=boom
+        )
+    assert caught.value is exc
+    assert gate.store.outcome_of(family="overseer", caller="overseer1", action_id=action_id) == "failed"
+    reason = gate.store.reason_of(family="overseer", caller="overseer1", action_id=action_id)
+    assert reason is not None
+    return reason
+
+
+def test_outcome_reason_masks_key_shapes_and_is_one_line(tmp_path: Path) -> None:
+    made_up = "sk-" + "Ab1" * 8
+    reason = _reason_after(tmp_path, RuntimeError("401 for " + made_up + "\nsecond\r\n\tline"))
+    assert made_up not in reason and "Ab1Ab1" not in reason
+    assert reason.startswith("RuntimeError: 401 for ")
+    assert reason.endswith("second line")
+    assert len(reason.splitlines()) == 1
+
+
+def test_outcome_reason_masks_a_held_value(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "plain words only 77")
+    reason = _reason_after(tmp_path, RuntimeError("sent plain words only 77 upstream"))
+    assert "plain words only 77" not in reason
+    assert reason.startswith("RuntimeError: sent ") and reason.endswith(" upstream")
+
+
+def test_outcome_reason_is_masked_before_it_is_cut(tmp_path: Path) -> None:
+    made_up = "sk-" + "Ab1" * 8
+    front = "x" * (200 - len("RuntimeError: ") - 10)
+    reason = _reason_after(tmp_path, RuntimeError(front + " " + made_up))
+    assert len(reason) <= 200
+    assert "sk-" not in reason
+
+
+def test_outcome_reason_of_an_unreadable_exception(tmp_path: Path) -> None:
+    class Unreadable(RuntimeError):
+        def __str__(self) -> str:
+            raise ValueError("no text")
+
+    assert _reason_after(tmp_path, Unreadable()) == "Unreadable: message not readable"
+
+
 def test_outcome_done_when_the_effect_succeeds(tmp_path: Path) -> None:
     """The effect returns: the outcome is done and the value is returned."""
     gate = _gate(tmp_path)
@@ -1009,28 +1061,107 @@ def test_outcome_is_unknown_after_a_real_sigkill_between_effect_and_outcome(
 
 
 def test_outcome_layer_off_writes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """With the layer OFF, nothing is written: no store file, no row.
+    """The real app with the layer OFF: no gate, no store file, before and after a mutating call.
 
-    The gate is not consulted at all, so there is no outcome to record and
-    nothing to write.
+    The same app with the layer ON creates the file at the same path, so a
+    wrong path in this test cannot make it green.
     """
+    from lh_harness.settings_store import DB_ENV
+
+    monkeypatch.delenv(DB_ENV, raising=False)
     monkeypatch.delenv(effect_lease.ENABLED_ENV, raising=False)
-    assert effect_lease.is_enabled() is False
+    off_root = tmp_path / "off"
+    off_root.mkdir()
+    app = _build_app(off_root, caller_configs=None)
+    lease_file = webapi_server._lease_db_path(str(off_root))
+    assert lease_file is not None
+    assert getattr(app.state, "effect_gate", None) is None
+    assert getattr(app.state, "lease_store", None) is None
 
-    db_path = tmp_path / "lease.db"
-    app = FastAPI()
+    client = TestClient(app, headers={"Authorization": "Bearer token-test"})
+    response = client.post("/api/queue/not-there/priority", json={"priority": 1})
+    assert response.status_code != 401
+    assert not lease_file.exists()
+    assert list(off_root.rglob("*lease*.db*")) == []
 
-    @app.post("/api/queue")
-    def test_route(request: Request) -> dict[str, Any]:
-        receipt = effect_lease_wire.check_effect(request, caller="overseer1", tool="enqueue")
-        return {"ok": True, "receipt": receipt}
+    monkeypatch.setenv(effect_lease.ENABLED_ENV, "1")
+    on_root = tmp_path / "on"
+    on_root.mkdir()
+    app_on = _build_app(on_root, caller_configs=None)
+    lease_file_on = webapi_server._lease_db_path(str(on_root))
+    assert lease_file_on is not None
+    assert app_on.state.effect_gate is not None
+    assert lease_file_on.exists()
 
-    client = TestClient(app)
-    response = client.post("/api/queue", json={})
-    assert response.status_code == 200
-    assert response.json()["receipt"] is None
-
-    # No store file was created, and there is no outcome row anywhere.
-    assert not db_path.exists()
+    # No store file next to the two roots either.
     assert list(tmp_path.glob("*.lease.db")) == []
     assert list(tmp_path.glob("*.db")) == []
+
+
+class _ColumnsHiddenOnce:
+    """A connection whose first table_info answer is the one from before the other process."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, sql, *args):
+        if sql.startswith("PRAGMA table_info(lease_action)"):
+            return []
+        return self._conn.execute(sql, *args)
+
+
+def test_outcome_upgrade_lost_race_is_not_an_error(tmp_path):
+    import sqlite3
+
+    from lh_harness.effect_lease import LeaseStore
+
+    conn = sqlite3.connect(tmp_path / "old.db")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE lease_action (family TEXT, action_id TEXT)")
+    LeaseStore._upgrade_schema(conn)
+    LeaseStore._upgrade_schema(_ColumnsHiddenOnce(conn))
+    names = [r["name"] for r in conn.execute("PRAGMA table_info(lease_action)")]
+    assert names.count("outcome") == 1
+    assert {"outcome", "finished_at", "outcome_reason"} <= set(names)
+
+
+class _AlterFails:
+    """A connection of an old store whose ALTER fails with the given exception."""
+
+    def __init__(self, exc: Exception) -> None:
+        self._exc = exc
+
+    def execute(self, sql, *args):
+        if sql.startswith("PRAGMA table_info(lease_action)"):
+            return []
+        raise self._exc
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        RuntimeError("duplicate column name: outcome"),
+        sqlite3.OperationalError("no such column: outcome"),
+        sqlite3.OperationalError("duplicate index name: outcome"),
+    ],
+    ids=["not-a-sqlite-error", "another-column-error", "another-duplicate"],
+)
+def test_outcome_upgrade_swallows_only_the_duplicate_column_error(exc: Exception) -> None:
+    from lh_harness.effect_lease import LeaseStore
+
+    with pytest.raises(type(exc)) as caught:
+        LeaseStore._upgrade_schema(_AlterFails(exc))
+    assert caught.value is exc
+
+
+def test_outcome_upgrade_other_errors_still_raise(tmp_path):
+    import sqlite3
+
+    import pytest
+
+    from lh_harness.effect_lease import LeaseStore
+
+    conn = sqlite3.connect(tmp_path / "none.db")
+    conn.row_factory = sqlite3.Row
+    with pytest.raises(sqlite3.OperationalError):
+        LeaseStore._upgrade_schema(conn)
