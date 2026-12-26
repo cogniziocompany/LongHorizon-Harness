@@ -64,6 +64,14 @@ def test_requeue_again_returns_the_live_successor(store) -> None:
     assert store.requeue(queue_id, "executor timeout").queue_id == first.queue_id
 
 
+def test_requeue_again_returns_a_blocked_successor_too(store) -> None:
+    """Blocked is the third live status, next to pending and launched."""
+    queue_id = _failed(store)
+    first = store.requeue(queue_id, "executor timeout")
+    assert store.record_block(first.queue_id).status == "blocked"
+    assert store.requeue(queue_id, "executor timeout").queue_id == first.queue_id
+
+
 def test_requeue_after_the_successor_ended_makes_a_new_one(store) -> None:
     queue_id = _failed(store)
     first = store.requeue(queue_id, "executor timeout")
