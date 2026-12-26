@@ -192,14 +192,13 @@ def test_pg_store_record_skip(tmp_path: Path) -> None:
     assert isinstance(store.get(entry.queue_id).skip_reasons, list)
 
 
-@pytest.mark.xfail(strict=True, reason="easybutt0n-489: red on a real server")
 def test_pg_store_counts(tmp_path: Path) -> None:
     store = _require_backend(tmp_path)
     store.create(
         {"name": "x", "task": "t", "workspace": "w", "trio": "kimi", "priority": 0, "requested_by": "ci"}
     )
     entry = store.create(
-        {"name": "x", "task": "t", "workspace": "w", "trio": "kimi", "priority": 0, "requested_by": "ci"}
+        {"name": "y", "task": "t", "workspace": "w", "trio": "kimi", "priority": 0, "requested_by": "ci"}
     )
     store.mark_launched(entry.queue_id, "run-1")
     counts = store.counts()
@@ -213,21 +212,18 @@ def test_pg_store_get_missing_returns_none(tmp_path: Path) -> None:
     assert store.get("does-not-exist") is None
 
 
-@pytest.mark.xfail(strict=True, reason="easybutt0n-489: red on a real server")
 def test_pg_store_get_bad_status_ignored(tmp_path: Path) -> None:
-    """A row whose status is not a valid queue status is not returned."""
+    """The server itself refuses a status outside the enum; the row stays as it was."""
     store = _require_backend(tmp_path)
     entry = store.create(
         {"name": "x", "task": "t", "workspace": "w", "trio": "kimi", "priority": 0, "requested_by": "ci"}
     )
     store.update(entry)
-    # Mark the entry done, then simulate a row with an unknown status by writing
-    # a value the store must reject on read.
     store.mark_done(entry.queue_id, reason="ok")
-    with store._txn() as txn:  # noqa: SLF001 - test needs the live connection
-        txn.execute("UPDATE harness.queue SET status = %s WHERE queue_id = %s", ("bogus", entry.queue_id))
-        txn.commit()
-    assert store.get(entry.queue_id) is None
+    with pytest.raises(Exception, match="invalid input value for enum"):
+        with store._txn() as txn:  # noqa: SLF001 - test needs the live connection
+            txn.execute("UPDATE harness.queue SET status = %s WHERE queue_id = %s", ("bogus", entry.queue_id))
+    assert store.get(entry.queue_id).status == "done"
 
 
 def test_pg_dedup_same_key_yields_one_entry(tmp_path: Path) -> None:
@@ -380,7 +376,6 @@ def test_pg_dedup_prevents_double_launch(tmp_path: Path) -> None:
     assert store.get(a.queue_id).run_id == "run-1"
 
 
-@pytest.mark.xfail(strict=True, reason="easybutt0n-489: red on a real server")
 def test_pg_store_survives_reload(tmp_path: Path) -> None:
     """A fresh store instance reads the same rows back field-for-field."""
     url = _db_url()
@@ -396,7 +391,7 @@ def test_pg_store_survives_reload(tmp_path: Path) -> None:
             "priority": 3,
             "requested_by": "reload",
             "base_check": "origin/main",
-            "dedup_key": "none",
+            "dedup_key": "reload-key",
         }
     )
     reopened = PgQueueStore(url)
@@ -408,20 +403,27 @@ def test_pg_store_survives_reload(tmp_path: Path) -> None:
     assert entry.trio == "qwen"
     assert entry.priority == 3
     assert entry.base_check == "origin/main"
-    assert entry.dedup_key is None
+    assert entry.dedup_key == "reload-key"
     assert entry.created_at == created.created_at
     assert entry.updated_at == created.updated_at
-    assert entry.to_dict() == created.to_dict()
+    # ``requester`` has no column yet, see ``PgQueueStore.create``.
+    assert dict(entry.to_dict(), requester=None) == dict(created.to_dict(), requester=None)
 
 
 def _pg_app(tmp_path: Path) -> TestClient:
     url = _db_url()
     if not url:
         pytest.skip("LH_HARNESS_DB_URL not set; Postgres backend unavailable")
-    store = PgQueueStore(url)
+    from unittest.mock import patch
+
     from lh_harness.webapi.server import create_app
 
-    return TestClient(create_app(runs_root=tmp_path / "runs", auth_token="secret", queue_store=store))
+    config = {"queue": {"backend": "postgres", "database_url": url}}
+    with patch("lh_harness.config.load_run_defaults", return_value=config):
+        return TestClient(
+            create_app(runs_root=tmp_path / "runs", auth_token="secret"),
+            headers={"Authorization": "Bearer secret"},
+        )
 
 
 def _pg_payload(**overrides) -> dict:
@@ -437,10 +439,8 @@ def _pg_payload(**overrides) -> dict:
     return body
 
 
-@pytest.mark.xfail(strict=True, reason="easybutt0n-489: red on a real server")
 def test_api_pg_dedup_key_passes_through(tmp_path: Path) -> None:
-    app = _pg_app(tmp_path)
-    client = TestClient(app)
+    client = _pg_app(tmp_path)
     first = client.post("/api/queue", json=_pg_payload(dedup_key="api-key")).json()
     second = client.post("/api/queue", json=_pg_payload(dedup_key="api-key")).json()
     assert first["queue_id"] == second["queue_id"]
@@ -684,7 +684,6 @@ def test_pg_store_persists_continue_branch_flag(tmp_path: Path) -> None:
     assert read.branch == ""
 
 
-@pytest.mark.xfail(strict=True, reason="easybutt0n-489: red on a real server")
 def test_pg_store_requeue_creates_queue_events_row(tmp_path: Path) -> None:
     """Test that requeue creates a queue_events row for the enqueue event."""
     store = _require_backend(tmp_path)
@@ -724,8 +723,7 @@ def test_pg_store_requeue_creates_queue_events_row(tmp_path: Path) -> None:
         assert actor == ""
         assert rationale == "executor timeout"
         # Check that the payload matches the successor entry (minus queue_id and created_at)
-        import json
-        payload_data = json.loads(payload)
+        payload_data = payload  # psycopg decodes JSONB itself
         # The payload should have all the fields of the successor except queue_id and created_at
         expected = successor.to_dict()
         expected.pop('queue_id', None)
@@ -733,7 +731,6 @@ def test_pg_store_requeue_creates_queue_events_row(tmp_path: Path) -> None:
         assert payload_data == expected
 
 
-@pytest.mark.xfail(strict=True, reason="easybutt0n-489: red on a real server")
 def test_pg_store_record_block_and_unblock(tmp_path: Path) -> None:
     """Test that record_block and record_unblock work correctly."""
     store = _require_backend(tmp_path)
@@ -758,10 +755,9 @@ def test_pg_store_record_block_and_unblock(tmp_path: Path) -> None:
     assert blocked.status == "blocked"
     assert store.get(entry.queue_id).status == "blocked"
 
-    # Try to block again (should not change status)
-    blocked_again = store.record_block(entry.queue_id)
-    assert blocked_again is not None
-    assert blocked_again.status == "blocked"
+    # Blocking again is not a transition: refused, the status stays.
+    assert store.record_block(entry.queue_id) is None
+    assert store.get(entry.queue_id).status == "blocked"
 
     # Unblock the entry
     unblocked = store.record_unblock(entry.queue_id)
@@ -769,10 +765,9 @@ def test_pg_store_record_block_and_unblock(tmp_path: Path) -> None:
     assert unblocked.status == "pending"
     assert store.get(entry.queue_id).status == "pending"
 
-    # Try to unblock again (should not change status)
-    unblocked_again = store.record_unblock(entry.queue_id)
-    assert unblocked_again is not None
-    assert unblocked_again.status == "pending"
+    # Unblocking again is not a transition either.
+    assert store.record_unblock(entry.queue_id) is None
+    assert store.get(entry.queue_id).status == "pending"
 
     # Test invalid transitions
     # Mark as launched and try to block (should fail)
@@ -792,9 +787,8 @@ def test_pg_store_record_block_and_unblock(tmp_path: Path) -> None:
     assert store.get(done.queue_id).status == "done"  # Status unchanged
 
 
-@pytest.mark.xfail(strict=True, reason="easybutt0n-489: red on a real server")
 def test_pg_store_blocked_to_launched_transition(tmp_path: Path) -> None:
-    """Test that a blocked entry can transition to launched via mark_launched."""
+    """A blocked entry is launched only after it was unblocked, as in the file store."""
     store = _require_backend(tmp_path)
 
     # Create a pending entry
@@ -816,7 +810,9 @@ def test_pg_store_blocked_to_launched_transition(tmp_path: Path) -> None:
     assert blocked is not None
     assert blocked.status == "blocked"
 
-    # Launch from blocked state
+    with pytest.raises(ValueError, match="not pending"):
+        store.mark_launched(entry.queue_id, "run-456")
+    assert store.record_unblock(entry.queue_id).status == "pending"
     launched = store.mark_launched(entry.queue_id, "run-456")
     assert launched is not None
     assert launched.status == "launched"

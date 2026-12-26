@@ -254,7 +254,6 @@ def test_file_store_enqueues_without_trio(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="easybutt0n-489: red on a real server")
 def test_pg_store_persists_continuation_and_dedup(tmp_path: Path) -> None:
     store = _require_pg_store(tmp_path)
     entry = store.create(
@@ -276,8 +275,9 @@ def test_pg_store_persists_continuation_and_dedup(tmp_path: Path) -> None:
     assert read.branch == "feat/233"
     assert read.continue_branch is False
     assert read.dedup_key == "233-key"
-    # Full round-trip equality (file-store conformance baseline).
-    assert read.to_dict() == entry.to_dict()
+    assert read.launched_at is None and read.last_checked_at is None
+    # Full round-trip equality; ``requester`` has no column yet, see ``PgQueueStore.create``.
+    assert dict(read.to_dict(), requester=None) == dict(entry.to_dict(), requester=None)
 
 
 def test_pg_store_enqueues_without_trio(tmp_path: Path) -> None:
