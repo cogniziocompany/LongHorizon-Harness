@@ -103,10 +103,10 @@ _GITHUB_TOKEN_RE = re.compile(
     r"(?<![\w])(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{20,})"
 )
 
-# Starts only where a run of name characters starts: from every inner dot or
-# hyphen the search would walk the whole run again.
+# Starts only where a run of name characters starts, looks once whether the run
+# holds the word, then takes the run whole: one pass, also when the word repeats.
 _PASSWORD_ASSIGNMENT_RE = re.compile(
-    rf"(?i)((?<![a-z0-9_.-])[a-z0-9_.-]*(?:password|passwd)[a-z0-9_.-]*\s*[=:]\s*){_QUOTED_OR_BARE_VALUE}"
+    rf"(?i)((?<![a-z0-9_.-])(?=[a-z0-9_.-]*(?:password|passwd))[a-z0-9_.-]+\s*[=:]\s*){_QUOTED_OR_BARE_VALUE}"
 )
 
 _ENV_NAME_VALUE_RE = re.compile(

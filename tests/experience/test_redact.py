@@ -189,7 +189,7 @@ def test_rules_stay_fast_on_long_text():
     import time
 
     start = time.perf_counter()
-    for text in ("a." * 100_000, "a://" * 50_000, "a:b@" * 50_000, "eyJ" * 60_000, "https://" + "u:" * 60_000, "x@" * 80_000):
+    for text in ("a." * 100_000, "a://" * 50_000, "a:b@" * 50_000, "eyJ" * 60_000, "https://" + "u:" * 60_000, "x@" * 80_000, "password" * 30_000, "passwd-" * 30_000):
         redact_text(text)
     assert time.perf_counter() - start < 5
 
