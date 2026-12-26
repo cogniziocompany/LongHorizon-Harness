@@ -123,6 +123,11 @@ def _mask_private_key_blocks(value: str) -> str:
     ) + value[cut:]
 
 
+def _mask_cut_private_keys(value: str) -> str:
+    """Mask a key whose END marker is missing; call it after every other rule."""
+    return _CUT_PRIVATE_KEY_RE.sub(lambda match: f"{match.group(1)}\n{REDACTED}", value)
+
+
 # Bearer scheme + token. The 8-char minimum and the token charset keep prose
 # ("bearer tokens rotate daily" — "tokens" is 6 lowercase chars) from being
 # mauled; real credentials are far longer and always match.
@@ -209,7 +214,7 @@ def redact_text(text: str) -> str:
     value = _LONG_HEX_RE.sub(REDACTED, value)
     # Last on purpose: the values behind a key are masked by now, whatever this
     # rule takes of the words around them.
-    return _CUT_PRIVATE_KEY_RE.sub(lambda match: f"{match.group(1)}\n{REDACTED}", value)
+    return _mask_cut_private_keys(value)
 
 
 def redact_value(value: Any) -> Any:

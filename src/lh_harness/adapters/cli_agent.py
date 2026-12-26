@@ -13,6 +13,7 @@ from pathlib import PurePath
 
 from .. import role_isolation
 from ..credential_mask import mask_credentials
+from ..experience.redact import _mask_cut_private_keys, _mask_private_key_blocks
 from ..mcp_profiles import gateway_key_scrub_needed, scrub_foreign_gateway_keys
 from ..environment.base import Environment
 from ..environment.remote_files import write_remote_text
@@ -91,11 +92,14 @@ _BEARER_PATTERN = re.compile(r"(\bbearer\b[ \t]*[:=]?[ \t]*[\"']?)[A-Za-z0-9][A-
 
 def redact_secrets(text: str) -> str:
     """Mask credential values in text before it is logged or shown to a role."""
+    # Private keys by the two rules of experience.redact, one place for both: whole
+    # blocks first, a key whose end was cut off after everything else.
+    text = _mask_private_key_blocks(text)
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub(r"\1***REDACTED***", text)
     for pattern in _BARE_TOKEN_PATTERNS:
         text = pattern.sub("***REDACTED***", text)
-    return _BEARER_PATTERN.sub(r"\1***REDACTED***", text)
+    return _mask_cut_private_keys(_BEARER_PATTERN.sub(r"\1***REDACTED***", text))
 
 
 class CommandAgentAdapter:
