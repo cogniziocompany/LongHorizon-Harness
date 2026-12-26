@@ -555,6 +555,7 @@ class PgQueueStore:
         """
         try:
             with self._txn() as txn:
+                self._ensure_schema(txn)
                 for sql in self._read_migrations():
                     txn.execute(sql)
                 # LHH-QUEUE-HOTRELOAD R9: the per-task override columns are
@@ -578,6 +579,24 @@ class PgQueueStore:
                 txn.commit()
         except Exception as exc:
             raise OperationalError(f"migration failed: {exc}") from exc
+
+    @staticmethod
+    def _ensure_schema(txn: _Txn) -> None:
+        """The ``harness`` schema, made when an empty database has none.
+
+        Looked for first: ``CREATE SCHEMA IF NOT EXISTS`` asks for the right to
+        create even when the schema is there, and a role may not have it.
+        """
+        txn.execute("SELECT 1 FROM pg_namespace WHERE nspname = 'harness'")
+        if txn.fetchall():
+            return
+        try:
+            txn.execute("CREATE SCHEMA harness")
+        except Exception as exc:
+            raise OperationalError(
+                "the database has no schema 'harness' and this role could not create it; "
+                f"run CREATE SCHEMA harness as its owner: {exc}"
+            ) from exc
 
     @staticmethod
     def _read_migrations() -> list[str]:
