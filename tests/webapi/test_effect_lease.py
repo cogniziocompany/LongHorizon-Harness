@@ -1063,6 +1063,35 @@ def test_outcome_upgrade_lost_race_is_not_an_error(tmp_path):
     assert {"outcome", "finished_at", "outcome_reason"} <= set(names)
 
 
+class _AlterFails:
+    """A connection of an old store whose ALTER fails with the given exception."""
+
+    def __init__(self, exc: Exception) -> None:
+        self._exc = exc
+
+    def execute(self, sql, *args):
+        if sql.startswith("PRAGMA table_info(lease_action)"):
+            return []
+        raise self._exc
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        RuntimeError("duplicate column name: outcome"),
+        sqlite3.OperationalError("no such column: outcome"),
+        sqlite3.OperationalError("duplicate index name: outcome"),
+    ],
+    ids=["not-a-sqlite-error", "another-column-error", "another-duplicate"],
+)
+def test_outcome_upgrade_swallows_only_the_duplicate_column_error(exc: Exception) -> None:
+    from lh_harness.effect_lease import LeaseStore
+
+    with pytest.raises(type(exc)) as caught:
+        LeaseStore._upgrade_schema(_AlterFails(exc))
+    assert caught.value is exc
+
+
 def test_outcome_upgrade_other_errors_still_raise(tmp_path):
     import sqlite3
 
