@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import socket
+import threading
 import time
 import uuid
 from contextlib import nullcontext
@@ -363,12 +364,22 @@ class _Txn:
     never left idle in transaction) and rolls back on an exception.
     """
 
-    def __init__(self, conn: Any) -> None:
+    def __init__(self, conn: Any, lock: Any = None) -> None:
         self._conn = conn
         self._cur: Any = None
+        # The threads of one store share ONE connection, and for the server that
+        # is one session: without this lock their statements land in the same
+        # transaction, any commit ends it for all of them, and an advisory lock
+        # one thread holds is granted to the next (easybutt0n-176).
+        self._lock = lock if lock is not None else nullcontext()
 
     def __enter__(self) -> "_Txn":
-        self._cur = self._conn.cursor()
+        self._lock.__enter__()
+        try:
+            self._cur = self._conn.cursor()
+        except BaseException:
+            self._lock.__exit__(None, None, None)
+            raise
         return self
 
     def execute(self, sql: str, params: Any = None) -> "_Txn":
@@ -395,6 +406,7 @@ class _Txn:
                 self._cur.close()
             except Exception:
                 pass
+            self._lock.__exit__(None, None, None)
         return False
 
 
@@ -493,12 +505,16 @@ class PgQueueStore:
 
     # The columns of THIS database; ``__init__`` replaces it after one look.
     _cols: tuple[str, ...] = _QUEUE_COLUMNS
+    # One transaction at a time on this store's connection; ``__init__`` gives
+    # every store a lock of its own.
+    _conn_lock: Any = threading.RLock()
 
     def __init__(self, database_url: str) -> None:
         if not isinstance(database_url, str) or not database_url:
             raise ValueError("database_url is required")
         self.database_url = database_url
         self._conn = _pg_connect(database_url)
+        self._conn_lock = threading.RLock()
         self._migrate()
         self._cols = self._queue_columns()  # easybutt0n-176: probed once
 
@@ -527,7 +543,7 @@ class PgQueueStore:
         return _QUEUE_COLUMNS if has_column else tuple(c for c in _QUEUE_COLUMNS if c != _COLUMN_ARG_DIGEST)
 
     def _txn(self) -> _Txn:
-        return _Txn(self._conn)
+        return _Txn(self._conn, self._conn_lock)
 
     def _migrate(self) -> None:
         """Apply the queue migrations idempotently on first connect.

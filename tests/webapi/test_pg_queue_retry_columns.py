@@ -852,3 +852,53 @@ def test_concurrent_pg_real_server_gives_one_entry_for_equal_requests() -> None:
     # And it is the only row with that key.
     matching = [entry for entry in store.list() if entry.dedup_key == body["dedup_key"]]
     assert len(matching) == 1
+
+
+def test_threads_of_one_store_never_share_an_open_transaction():
+    """easybutt0n-176: one store has ONE connection, for the server one session.
+
+    Two threads inside ``_txn`` at once would run in the same transaction, and an
+    advisory lock the first holds would be granted to the second.
+    """
+    import threading
+    import time
+
+    from lh_harness.pg_queue import PgQueueStore
+
+    class _Cursor:
+        def close(self):
+            pass
+
+    class _Conn:
+        def cursor(self):
+            return _Cursor()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+    store = PgQueueStore.__new__(PgQueueStore)
+    store._conn = _Conn()
+    inside, most, guard = 0, 0, threading.Lock()
+    start = threading.Barrier(4)
+
+    def work():
+        nonlocal inside, most
+        start.wait(5)
+        for _ in range(5):
+            with store._txn():
+                with guard:
+                    inside += 1
+                    most = max(most, inside)
+                time.sleep(0.002)
+                with guard:
+                    inside -= 1
+
+    threads = [threading.Thread(target=work) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert most == 1
