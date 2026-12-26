@@ -17,7 +17,7 @@ network. The pattern set (per the task spec):
 * ``sk-*`` style API keys (``sk-ant-…``, ``sk-proj-…``, ``sk-…``);
 * GitHub token families (``ghp_*`` and siblings ``gho_/ghu_/ghs_/ghr_``, plus
   fine-grained ``github_pat_…``);
-* PEM ``PRIVATE KEY`` blocks (body replaced, markers kept so a reader still
+* PEM ``PRIVATE KEY`` blocks, also with the END cut off (body replaced, markers kept so a reader still
   sees a key was there);
 * ``password=``/``passwd=`` assignments (key kept, value masked);
 * unbroken hex strings of 32+ characters (API hashes, tokens, key material);
@@ -90,6 +90,19 @@ _PRIVATE_KEY_BLOCK_RE = re.compile(
     r"(-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----)(.*?)(-----END (?:[A-Z0-9]+ )?PRIVATE KEY-----)",
     re.DOTALL,
 )
+# The same block with its END cut off, as in an output that was truncated: see
+# _mask_cut_private_keys.  A line break may be real or the two characters of a
+# JSON string, and a line may carry the prefix ``>`` or ``|``.
+_PRIVATE_KEY_BEGIN_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----")
+_LINE_BREAK = r"(?:[\s>|]|\\[nr])"
+_KEY_HEADER_RES = (
+    re.compile(rf"{_LINE_BREAK}+[A-Z][A-Za-z0-9-]*: [^\r\n\\]{{0,200}}(?=[\r\n]|\\[nr])"),  # a line of its own
+    re.compile(rf"{_LINE_BREAK}+[A-Z][A-Za-z0-9-]*: [^\s\\]{{1,200}}"),  # everything on one line
+)
+_KEY_LINES_RE = re.compile(
+    rf"{_LINE_BREAK}*[A-Za-z0-9+/]{{16,}}(?:{_LINE_BREAK}+[A-Za-z0-9+/]{{16,}})*"
+    r"(?:(?:\r?\n|\\n)(?![A-Za-z0-9+/]+(?:=[^=\s]|:))[A-Za-z0-9+/]+)?={0,2}"
+)
 _PRIVATE_KEY_END_RE = re.compile(r"-----END (?:[A-Z0-9]+ )?PRIVATE KEY-----")
 
 
@@ -108,6 +121,36 @@ def _mask_private_key_blocks(value: str) -> str:
     return _PRIVATE_KEY_BLOCK_RE.sub(
         lambda match: f"{match.group(1)}\n{REDACTED}\n{match.group(3)}", value[:cut]
     ) + value[cut:]
+
+
+def _mask_cut_private_keys(value: str) -> str:
+    """Mask a key whose END marker is missing; call it after every other rule.
+
+    Behind each marker: up to four header lines, then the base64 lines.  The
+    steps are single matches one after the other, never one expression: as one,
+    trailing spaces behind a header line took 8 seconds.  Prose behind a quoted
+    marker has no run of 16 base64 characters there and stays.
+    """
+    parts, done = [], 0
+    for begin in _PRIVATE_KEY_BEGIN_RE.finditer(value):
+        if begin.end() <= done:
+            continue
+        # A header line is read to its end; when no key follows then, the key may
+        # stand on the line of the header, so once more word by word.
+        for rules in (_KEY_HEADER_RES, _KEY_HEADER_RES[1:]):
+            position = begin.end()
+            for _ in range(4):
+                header = next(filter(None, (rule.match(value, position) for rule in rules)), None)
+                if header is None:
+                    break
+                position = header.end()
+            lines = _KEY_LINES_RE.match(value, position)
+            if lines:
+                break
+        if lines:
+            parts += [value[done:begin.end()], "\n", REDACTED]
+            done = lines.end()
+    return "".join(parts) + value[done:]
 
 
 # Bearer scheme + token. The 8-char minimum and the token charset keep prose
@@ -194,7 +237,9 @@ def redact_text(text: str) -> str:
     value = _ENV_NAME_VALUE_RE.sub(lambda match: f"{match.group(1)}{REDACTED}", value)
     value = _GATEWAY_KEY_ASSIGNMENT_RE.sub(lambda match: f"{match.group(1)}{REDACTED}", value)
     value = _LONG_HEX_RE.sub(REDACTED, value)
-    return value
+    # Last on purpose: the values behind a key are masked by now, whatever this
+    # rule takes of the words around them.
+    return _mask_cut_private_keys(value)
 
 
 def redact_value(value: Any) -> Any:
