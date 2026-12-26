@@ -85,6 +85,14 @@ def test_private_key_block_keeps_markers_but_masks_body():
     assert REDACTED in out
 
 
+def test_private_key_block_before_an_opener_without_an_end():
+    # Put together from parts, so that a secret scanner does not see a key here.
+    opener, end = (f"-----{word} PRIVATE KEY-----" for word in ("BEGIN", "END"))
+    out = redact_text(f"{opener}\nmade-up-body\n{end}\nquoted: {opener} and more")
+    assert "made-up-body" not in out
+    assert out.endswith(f"{end}\nquoted: {opener} and more")
+
+
 def test_rsa_private_key_variant():
     body = "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC"
     text = f"-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----"
@@ -189,7 +197,7 @@ def test_rules_stay_fast_on_long_text():
     import time
 
     # One bound per shape: a sum would hide one slow rule behind seven fast ones.
-    for text in ("a." * 100_000, "a://" * 50_000, "a:b@" * 50_000, "eyJ" * 60_000, "https://" + "u:" * 60_000, "x@" * 80_000, "password" * 30_000, "passwd-" * 30_000):
+    for text in ("a." * 100_000, "a://" * 50_000, "a:b@" * 50_000, "eyJ" * 60_000, "https://" + "u:" * 60_000, "x@" * 80_000, "password" * 30_000, "passwd-" * 30_000, ("-----BEGIN RSA " + "PRIVATE KEY-----") * 8_000):
         start = time.perf_counter()
         redact_text(text)
         assert time.perf_counter() - start < 2, text[:12]
