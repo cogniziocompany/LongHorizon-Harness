@@ -34,7 +34,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Mapping
+from typing import Any, Callable, Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +49,13 @@ DEFAULT_TTL_SECONDS = 60.0
 # bugs out, loose enough to accept any RFC-4122 v4 producer.
 _ACTION_ID_RE = re.compile(r"^[0-9a-fA-F-]{32,64}$")
 _REASON_MAX = 128
+
+# The two outcomes an accepted action can have once its effect is over.  A
+# NULL outcome means UNKNOWN: the process may have died between the effect and
+# the record, so the effect may or may not have happened.
+OUTCOMES: frozenset[str] = frozenset({"done", "failed"})
+OUTCOME_UNKNOWN = "unknown"
+_OUTCOME_REASON_MAX = 200  # the short reason, kept on the same row
 
 LEASE_DB_SUFFIX = ".lease.db"
 
@@ -264,12 +271,25 @@ class LeaseStore:
                     action_id TEXT NOT NULL,
                     accepted_at REAL NOT NULL,
                     receipt_json TEXT NOT NULL,
+                    outcome TEXT,
+                    finished_at REAL,
+                    outcome_reason TEXT,
                     PRIMARY KEY (family, caller, action_id)
                     );
                 CREATE INDEX IF NOT EXISTS idx_lease_action_accepted
                     ON lease_action (accepted_at);
                 """
             )
+            self._upgrade_schema(conn)
+
+    @staticmethod
+    def _upgrade_schema(conn: sqlite3.Connection) -> None:
+        """Add the outcome columns to a store file created before them.
+        ``ALTER TABLE ... ADD COLUMN`` keeps the rows (NULL = unknown)."""
+        present = {r["name"] for r in conn.execute("PRAGMA table_info(lease_action)")}
+        for column, decl in (("outcome", "TEXT"), ("finished_at", "REAL"), ("outcome_reason", "TEXT")):
+            if column not in present:
+                conn.execute(f"ALTER TABLE lease_action ADD COLUMN {column} {decl}")
 
     # ------------------------------------------------------ read helpers --
     def get(self, family: str, *, now: float | None = None) -> LeaseRecord | None:
@@ -589,6 +609,79 @@ class LeaseStore:
         except (TypeError, ValueError):
             return None
 
+    # ------------------------------------------------------------ outcome --
+    def record_outcome(
+        self, *, family: str, caller: str, action_id: str, outcome: str,
+        reason: str | None = None, now: float | None = None,
+    ) -> str:
+        """Record the outcome of one accepted action, after its effect.
+        The row is written *before* the effect, so a crash between the
+        effect and the record could not say whether it happened.
+        ``outcome`` MUST be ``"done"`` or ``"failed"``; ``reason`` is an
+        optional note of at most 200 characters, kept on the same row so
+        the outcome column holds exactly "done", "failed" or NULL.
+        Only the row of that ``(family, caller, action_id)`` is touched,
+        and only from a NULL outcome: the *same* outcome again is accepted
+        and changes nothing, a *different* one is refused (``LeaseError``,
+        reason ``outcome_conflict``).
+        WHO MUST CALL THIS: whoever ran the effect -- the gate when it
+        runs the effect itself (``LeaseGate.run_effect``), otherwise the
+        caller that ran the effect, which MUST call this afterwards or
+        the outcome stays UNKNOWN.
+        """
+        if family not in FAMILIES:
+            raise UnknownFamily(family)
+        if not _ACTION_ID_RE.match(action_id or ""):
+            raise MalformedActionId(action_id)
+        if outcome not in OUTCOMES:
+            raise LeaseError("unknown_outcome", f"outcome {outcome!r} must be one of {sorted(OUTCOMES)}")
+        if reason is not None and (not isinstance(reason, str) or len(reason) > _OUTCOME_REASON_MAX):
+            raise ValueError(f"reason must be a string of at most {_OUTCOME_REASON_MAX} characters")
+        cur = time.time() if now is None else now
+        detail = {"family": family, "caller": caller, "action_id": action_id}
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT outcome FROM lease_action WHERE family = ? AND caller = ? AND action_id = ?",
+                    (family, caller, action_id)).fetchone()
+                if row is None:
+                    raise LeaseError("unknown_action", f"no accepted action {action_id!r}", **detail)
+                recorded = row["outcome"]
+                if recorded is not None and recorded != outcome:
+                    raise LeaseError(
+                        "outcome_conflict",
+                        f"action {action_id!r} already has outcome {recorded!r}; refusing {outcome!r}",
+                        recorded=recorded, offered=outcome, **detail)
+                if recorded is None:
+                    conn.execute(
+                        "UPDATE lease_action SET outcome = ?, finished_at = ?, outcome_reason = ? "
+                        "WHERE family = ? AND caller = ? AND action_id = ? AND outcome IS NULL",
+                        (outcome, cur, reason, family, caller, action_id))
+            finally:
+                conn.execute("COMMIT")
+        return outcome
+
+    def outcome_of(self, *, family: str, caller: str, action_id: str) -> str:
+        """Return the recorded outcome, or ``"unknown"``: never recorded
+        means the process may have died between effect and record."""
+        value = self._outcome_column("outcome", family, caller, action_id)
+        return OUTCOME_UNKNOWN if value is None else value
+
+    def reason_of(self, *, family: str, caller: str, action_id: str) -> str | None:
+        """Return the short reason recorded with the outcome, or None."""
+        return self._outcome_column("outcome_reason", family, caller, action_id)
+
+    def _outcome_column(self, column: str, family: str, caller: str, action_id: str) -> str | None:
+        if family not in FAMILIES:
+            raise UnknownFamily(family)
+        if not _ACTION_ID_RE.match(action_id or ""):
+            return None
+        with self._conn() as conn:
+            row = conn.execute(
+                f"SELECT {column} FROM lease_action WHERE family = ? AND caller = ? AND action_id = ?",
+                (family, caller, action_id)).fetchone()
+        return None if row is None else row[column]
 
 # ----------------------------------------------------------------- the gate --
 
@@ -606,6 +699,7 @@ class CheckResult:
     reason: str | None = None
     http_status: int = 200
     deny_reason: str | None = None
+    outcome: str = OUTCOME_UNKNOWN  # "done", "failed", or "unknown"
 
 
 class LeaseGate:
@@ -723,7 +817,39 @@ class LeaseGate:
             epoch=record.epoch,
             action_id=receipt_id,
             receipt=receipt,
+            outcome=self.store.outcome_of(family=family, caller=caller, action_id=receipt_id),
         )
+
+    def run_effect(
+        self, *, caller: str, family: str, observed_epoch: int | None,
+        action_id: str | None, effect: Callable[[], Any],
+        reason: str | None = None, now: float | None = None,
+    ) -> tuple[CheckResult, Any]:
+        """Accept the action, run the effect, then record its outcome.
+        An exception raised by the effect is recorded as ``failed`` and
+        re-raised, never swallowed.  A failed WRITE of the outcome never
+        hides the effect's result: it is logged, and the result stands.
+        """
+        result = self.check(
+            caller=caller, family=family, observed_epoch=observed_epoch,
+            action_id=action_id, now=now)
+
+        def write(outcome: str, why: str | None) -> None:
+            try:
+                self.store.record_outcome(
+                    family=family, caller=caller, action_id=result.action_id,
+                    outcome=outcome, reason=why, now=now)
+            except Exception:  # noqa: BLE001 - the effect's result must stand
+                logger.exception("effect-lease outcome write failed family=%s caller=%s "
+                                 "action_id=%s outcome=%s", family, caller, result.action_id, outcome)
+
+        try:
+            value = effect()
+        except BaseException as exc:
+            write("failed", f"{type(exc).__name__}: {exc}"[:_OUTCOME_REASON_MAX])
+            raise
+        write("done", reason)
+        return result, value
 
     def replay(
         self,
@@ -788,5 +914,7 @@ __all__ = [
     "LeaseStore",
     "LeaseGate",
     "CheckResult",
+    "OUTCOMES",
+    "OUTCOME_UNKNOWN",
     "is_enabled",
 ]
