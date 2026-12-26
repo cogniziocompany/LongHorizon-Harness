@@ -9,6 +9,7 @@ queue, no live fleet.
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import threading
 import uuid
 from typing import Any
@@ -504,3 +505,287 @@ def test_is_enabled_reads_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert effect_lease.is_enabled() is True
     monkeypatch.setenv(effect_lease.ENABLED_ENV, "off")
     assert effect_lease.is_enabled() is False
+
+
+# ========================================================== outcome tests --
+
+
+def _lease_action_columns(path: Path) -> list[str]:
+    """The column names of ``lease_action`` in the store file."""
+    with sqlite3.connect(path) as conn:
+        return [row[1] for row in conn.execute("PRAGMA table_info(lease_action)")]
+
+
+def test_outcome_columns_exist_on_a_new_store(tmp_path: Path) -> None:
+    """A fresh store has the nullable outcome/finished_at columns."""
+    store = _store(tmp_path)
+    columns = _lease_action_columns(Path(store.path))
+    assert "outcome" in columns
+    assert "finished_at" in columns
+
+
+def test_outcome_columns_are_upgraded_on_an_old_store_file(tmp_path: Path) -> None:
+    """An existing store file without the columns is upgraded in place.
+
+    The old file is built with the OLD CREATE TABLE, so it carries a row
+    that must survive the upgrade.  The old row reads as outcome NULL,
+    which means the outcome is unknown.
+    """
+    path = tmp_path / "lease.db"
+    with sqlite3.connect(path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE lease_action (
+                family TEXT NOT NULL,
+                caller TEXT NOT NULL,
+                action_id TEXT NOT NULL,
+                accepted_at REAL NOT NULL,
+                receipt_json TEXT NOT NULL,
+                PRIMARY KEY (family, caller, action_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_lease_action_accepted
+                ON lease_action (accepted_at);
+            INSERT INTO lease_action
+                (family, caller, action_id, accepted_at, receipt_json)
+            VALUES ('overseer', 'overseer1', 'old-action-id', 100.0, '{"ok": true}');
+            """
+        )
+
+    store = effect_lease.LeaseStore(path)
+    columns = _lease_action_columns(path)
+    assert "outcome" in columns
+    assert "finished_at" in columns
+    # The old row is kept, and it reads as outcome NULL / unknown.
+    with sqlite3.connect(path) as conn:
+        row = conn.execute(
+            "SELECT family, caller, action_id, outcome FROM lease_action"
+        ).fetchone()
+    assert row is not None
+    assert row[0] == "overseer"
+    assert row[1] == "overseer1"
+    assert row[2] == "old-action-id"
+    assert row[3] is None
+    assert store.outcome_of(family="overseer", caller="overseer1", action_id="old-action-id") == "unknown"
+
+
+def test_outcome_upgrade_is_idempotent(tmp_path: Path) -> None:
+    """Opening the same old store file twice changes nothing."""
+    path = tmp_path / "lease.db"
+    with sqlite3.connect(path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE lease_action (
+                family TEXT NOT NULL,
+                caller TEXT NOT NULL,
+                action_id TEXT NOT NULL,
+                accepted_at REAL NOT NULL,
+                receipt_json TEXT NOT NULL,
+                PRIMARY KEY (family, caller, action_id)
+            );
+            INSERT INTO lease_action
+                (family, caller, action_id, accepted_at, receipt_json)
+            VALUES ('overseer', 'overseer1', 'old-action-id', 100.0, '{"ok": true}');
+            """
+        )
+
+    effect_lease.LeaseStore(path)
+    first = _lease_action_columns(path)
+    with sqlite3.connect(path) as conn:
+        first_rows = conn.execute("SELECT * FROM lease_action").fetchall()
+
+    # Second open.
+    effect_lease.LeaseStore(path)
+    second = _lease_action_columns(path)
+    with sqlite3.connect(path) as conn:
+        second_rows = conn.execute("SELECT * FROM lease_action").fetchall()
+
+    assert first == second
+    assert first_rows == second_rows
+
+
+def test_outcome_done_after_an_accepted_action(tmp_path: Path) -> None:
+    """Accepted, then the effect ran and the outcome is done."""
+    store = _store(tmp_path)
+    action_id = str(uuid.uuid4())
+    store.record_action(
+        family="overseer",
+        caller="overseer1",
+        action_id=action_id,
+        receipt={"ok": True, "action_id": action_id},
+        now=100.0,
+    )
+    # Before the outcome is recorded the outcome is unknown.
+    assert store.outcome_of(family="overseer", caller="overseer1", action_id=action_id) == "unknown"
+
+    store.record_outcome(
+        family="overseer",
+        caller="overseer1",
+        action_id=action_id,
+        outcome="done",
+        reason="the effect ran",
+        now=200.0,
+    )
+    assert store.outcome_of(family="overseer", caller="overseer1", action_id=action_id) == "done"
+    with sqlite3.connect(Path(store.path)) as conn:
+        row = conn.execute(
+            "SELECT outcome, finished_at FROM lease_action WHERE action_id = ?",
+            (action_id,),
+        ).fetchone()
+    assert row[0] == "done"
+    assert row[1] == 200.0
+
+
+def test_outcome_failed_is_recorded_with_a_reason(tmp_path: Path) -> None:
+    """A failed effect is recorded as failed, with the short reason."""
+    store = _store(tmp_path)
+    action_id = str(uuid.uuid4())
+    store.record_action(
+        family="overseer",
+        caller="overseer1",
+        action_id=action_id,
+        receipt={"ok": True},
+        now=100.0,
+    )
+    store.record_outcome(
+        family="overseer",
+        caller="overseer1",
+        action_id=action_id,
+        outcome="failed",
+        reason="the effect raised",
+        now=200.0,
+    )
+    assert store.outcome_of(family="overseer", caller="overseer1", action_id=action_id) == "failed"
+
+
+def test_outcome_reason_longer_than_200_characters_is_refused(tmp_path: Path) -> None:
+    """The reason is at most 200 characters."""
+    store = _store(tmp_path)
+    action_id = str(uuid.uuid4())
+    store.record_action(
+        family="overseer", caller="overseer1", action_id=action_id, receipt={"ok": True}, now=100.0
+    )
+    with pytest.raises(ValueError):
+        store.record_outcome(
+            family="overseer",
+            caller="overseer1",
+            action_id=action_id,
+            outcome="done",
+            reason="x" * 201,
+            now=200.0,
+        )
+    # A 200 character reason is accepted.
+    store.record_outcome(
+        family="overseer",
+        caller="overseer1",
+        action_id=action_id,
+        outcome="done",
+        reason="x" * 200,
+        now=200.0,
+    )
+    assert store.outcome_of(family="overseer", caller="overseer1", action_id=action_id) == "done"
+
+
+def test_outcome_second_different_outcome_is_refused(tmp_path: Path) -> None:
+    """A second, different outcome is refused with a clear error."""
+    store = _store(tmp_path)
+    action_id = str(uuid.uuid4())
+    store.record_action(
+        family="overseer", caller="overseer1", action_id=action_id, receipt={"ok": True}, now=100.0
+    )
+    store.record_outcome(
+        family="overseer", caller="overseer1", action_id=action_id, outcome="done", now=200.0
+    )
+    with pytest.raises(effect_lease.LeaseError) as info:
+        store.record_outcome(
+            family="overseer", caller="overseer1", action_id=action_id, outcome="failed", now=300.0
+        )
+    assert info.value.reason == "outcome_conflict"
+    assert "done" in info.value.message
+    assert "failed" in info.value.message
+    # The recorded outcome is untouched.
+    assert store.outcome_of(family="overseer", caller="overseer1", action_id=action_id) == "done"
+
+
+def test_outcome_same_outcome_again_is_accepted_without_a_change(tmp_path: Path) -> None:
+    """The same outcome again is accepted and changes nothing."""
+    store = _store(tmp_path)
+    action_id = str(uuid.uuid4())
+    store.record_action(
+        family="overseer", caller="overseer1", action_id=action_id, receipt={"ok": True}, now=100.0
+    )
+    store.record_outcome(
+        family="overseer",
+        caller="overseer1",
+        action_id=action_id,
+        outcome="done",
+        reason="first",
+        now=200.0,
+    )
+    with sqlite3.connect(Path(store.path)) as conn:
+        before = conn.execute(
+            "SELECT outcome, finished_at FROM lease_action WHERE action_id = ?", (action_id,)
+        ).fetchone()
+
+    result = store.record_outcome(
+        family="overseer",
+        caller="overseer1",
+        action_id=action_id,
+        outcome="done",
+        reason="second",
+        now=300.0,
+    )
+    assert result == "done"
+    with sqlite3.connect(Path(store.path)) as conn:
+        after = conn.execute(
+            "SELECT outcome, finished_at FROM lease_action WHERE action_id = ?", (action_id,)
+        ).fetchone()
+    assert before == after
+
+
+def test_outcome_touches_only_the_matching_row(tmp_path: Path) -> None:
+    """Only the row of that family, caller and action_id changes."""
+    store = _store(tmp_path)
+    first = str(uuid.uuid4())
+    second = str(uuid.uuid4())
+    other_caller = str(uuid.uuid4())
+    for caller, action_id in (("overseer1", first), ("overseer1", second), ("overseer2", other_caller)):
+        store.record_action(
+            family="overseer", caller=caller, action_id=action_id, receipt={"ok": True}, now=100.0
+        )
+
+    store.record_outcome(
+        family="overseer", caller="overseer1", action_id=first, outcome="done", now=200.0
+    )
+
+    assert store.outcome_of(family="overseer", caller="overseer1", action_id=first) == "done"
+    assert store.outcome_of(family="overseer", caller="overseer1", action_id=second) == "unknown"
+    assert store.outcome_of(family="overseer", caller="overseer2", action_id=other_caller) == "unknown"
+
+
+def test_outcome_unknown_value_is_refused(tmp_path: Path) -> None:
+    """Only done and failed are outcomes."""
+    store = _store(tmp_path)
+    action_id = str(uuid.uuid4())
+    store.record_action(
+        family="overseer", caller="overseer1", action_id=action_id, receipt={"ok": True}, now=100.0
+    )
+    with pytest.raises(effect_lease.LeaseError) as info:
+        store.record_outcome(
+            family="overseer", caller="overseer1", action_id=action_id, outcome="maybe", now=200.0
+        )
+    assert info.value.reason == "unknown_outcome"
+    assert store.outcome_of(family="overseer", caller="overseer1", action_id=action_id) == "unknown"
+
+
+def test_outcome_for_an_unknown_action_is_refused(tmp_path: Path) -> None:
+    """There is no row to record an outcome on."""
+    store = _store(tmp_path)
+    with pytest.raises(effect_lease.LeaseError) as info:
+        store.record_outcome(
+            family="overseer",
+            caller="overseer1",
+            action_id=str(uuid.uuid4()),
+            outcome="done",
+            now=200.0,
+        )
+    assert info.value.reason == "unknown_action"
