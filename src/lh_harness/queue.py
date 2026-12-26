@@ -18,6 +18,7 @@ import re
 import socket
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from threading import Lock
@@ -34,6 +35,10 @@ except Exception:  # pragma: no cover - driver or schema missing
     PgQueueStore = None  # type: ignore[assignment]
 
 _QUEUE_DIR = "queue"
+# easybutt0n-176: the enqueue lock file lives NEXT TO the entries and is named
+# so no reader can mistake it for an entry (``list`` takes only ``*.json``).
+_ENQUEUE_LOCK_FILE = ".enqueue.lock"
+_ENQUEUE_LOCK_TIMEOUT_SECONDS = 10.0
 _MAX_QUEUE_ID_CHARS = 128
 _MAX_QUEUE_TASK_CHARS = 100_000
 _MAX_QUEUE_REASON_CHARS = 4_000
@@ -1050,6 +1055,34 @@ def _service_unavailable(detail: str) -> Any:
     return HTTPException(status_code=503, detail=detail)
 
 
+@contextmanager
+def _enqueue_lock(root: Path) -> Any:
+    """The file store's ONE exclusive enqueue lock (easybutt0n-176).
+
+    An ``fcntl.flock`` on ``<queue dir>/.enqueue.lock``, OPENED ANEW for every
+    lock so it holds between threads AND processes; the kernel frees it when the
+    holder dies; the wait is BOUNDED: past the limit the enqueue is refused.
+    """
+    import fcntl
+
+    handle = open(root / _ENQUEUE_LOCK_FILE, "a+b")
+    deadline = time.monotonic() + _ENQUEUE_LOCK_TIMEOUT_SECONDS
+    try:
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise _service_unavailable(
+                        f"the queue is busy; the enqueue lock could not be taken "
+                        f"within {_ENQUEUE_LOCK_TIMEOUT_SECONDS:g}s") from None
+                time.sleep(0.01)
+        yield
+    finally:
+        handle.close()  # closing the descriptor releases the flock
+
+
 def _validate_model_live(model: str, model_fetch: Any) -> None:
     """Refuse a per-task ``model`` the backend's live model list does not know.
 
@@ -2060,12 +2093,6 @@ class QueueStore:
         so a deploy behind the legacy flag synthesizes the block until the
         external enqueue path sends one; the flag is the documented rollout aid.
 
-        Residual: the lookup is a read-then-write over the entry directory. It
-        removes duplicate enqueues from sequential or retrying callers; a
-        simultaneous cross-process race where two ``create`` calls both miss the
-        lookup before either writes is a narrow window. The full
-        single-orchestrator guarantee against that window is the lease proposed
-        as new work in the migration plan (section 4), not implemented here.
         """
         params = _normalize_request(
             body,
@@ -2089,10 +2116,6 @@ class QueueStore:
             if audit_store is None:
                 raise _service_unavailable(store_error or _AUDIT_STORE_UNAVAILABLE)
         dedup_key = params.get("dedup_key")
-        if dedup_key:
-            existing = self._find_non_terminal_by_dedup(dedup_key)
-            if existing is not None:
-                return existing
         # Form-like intake (2026-10-11): with no dedup_key collision, a
         # non-terminal entry with the SAME normalized task name is a refused
         # duplicate — the fleet window showed the same task parked twice on
@@ -2103,12 +2126,6 @@ class QueueStore:
         # (task 233): after the key check above passes, the name check is
         # skipped — distinct keys on one name are intentional parallel work.
         name = params.get("name")
-        if name and not dedup_key:
-            dup = self._find_non_terminal_by_name(name)
-            if dup is not None:
-                raise DuplicateQueueEntryError(dup)
-        queue_id = f"q-{uuid.uuid4().hex[:16]}"
-        now = _now()
         # easybutt0n-440 (PR 286 review, B1/B2): an entry is accepted against a
         # trio whose profile somebody wrote only if the ONE parser accepts that
         # profile.  A padded, blank, wrongly typed or unknown trio profile is
@@ -2118,6 +2135,9 @@ class QueueStore:
         # not name is left to the launcher's own "unknown trio" skip, as before;
         # an absent or null profile field is unset, as before.
         self._refuse_bad_trio_profile(params.get("trio"))
+        # The entry's fields are pure functions of the request: minted BEFORE the lock.
+        queue_id = f"q-{uuid.uuid4().hex[:16]}"
+        now = _now()
         arg_digest = compute_arg_digest({**params, "requester": requester})  # easybutt0n-176
         entry = QueueEntry(
             queue_id=queue_id,
@@ -2127,7 +2147,21 @@ class QueueStore:
             arg_digest=arg_digest,
             **{key: value for key, value in params.items() if key != "requester"},
         )
-        self._write(entry)
+        # easybutt0n-176: the lookup, the name check and the write are ONE
+        # critical section, so two callers that both missed the lookup mint ONE
+        # entry, not two.  The lock covers only these three steps.
+        with _enqueue_lock(self._root):
+            if dedup_key:
+                existing = self._find_non_terminal_by_dedup(dedup_key)
+                if existing is not None:
+                    # The early return ends the lock too: the second equal one
+                    return existing
+            if name and not dedup_key:
+                dup = self._find_non_terminal_by_name(name)
+                if dup is not None:
+                    raise DuplicateQueueEntryError(dup)
+            self._write(entry)
+        # The audit row is OUTSIDE the lock: the settings store is slow and can fail.
         if audit_store is not None:
             _audit_enqueue_overrides(
                 audit_store,

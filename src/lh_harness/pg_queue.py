@@ -18,8 +18,10 @@ import json
 import logging
 import os
 import socket
+import threading
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -105,6 +107,10 @@ _COLUMN_REQUESTED_BY_CLAIMED = "requested_by_claimed"
 # The digest of the normalized request the entry was created from
 # (easybutt0n-176): 64 hex characters over the fields that decide the work.
 _COLUMN_ARG_DIGEST = "arg_digest"
+# easybutt0n-176: the ONE advisory lock every enqueue takes; its text is a
+# CONSTANT, so the lookup, the name check and the insert are one unit.
+_ENQUEUE_LOCK_NAME = "harness.queue.enqueue"
+_ENQUEUE_LOCK_TIMEOUT_SECONDS = 10.0
 # ``requester`` (task 300) still has no column; see ``create``.
 _QUEUE_COLUMNS = (
     _COLUMN_QUEUE_ID,
@@ -358,12 +364,22 @@ class _Txn:
     never left idle in transaction) and rolls back on an exception.
     """
 
-    def __init__(self, conn: Any) -> None:
+    def __init__(self, conn: Any, lock: Any = None) -> None:
         self._conn = conn
         self._cur: Any = None
+        # The threads of one store share ONE connection, and for the server that
+        # is one session: without this lock their statements land in the same
+        # transaction, any commit ends it for all of them, and an advisory lock
+        # one thread holds is granted to the next (easybutt0n-176).
+        self._lock = lock if lock is not None else nullcontext()
 
     def __enter__(self) -> "_Txn":
-        self._cur = self._conn.cursor()
+        self._lock.__enter__()
+        try:
+            self._cur = self._conn.cursor()
+        except BaseException:
+            self._lock.__exit__(None, None, None)
+            raise
         return self
 
     def execute(self, sql: str, params: Any = None) -> "_Txn":
@@ -390,6 +406,7 @@ class _Txn:
                 self._cur.close()
             except Exception:
                 pass
+            self._lock.__exit__(None, None, None)
         return False
 
 
@@ -488,12 +505,16 @@ class PgQueueStore:
 
     # The columns of THIS database; ``__init__`` replaces it after one look.
     _cols: tuple[str, ...] = _QUEUE_COLUMNS
+    # One transaction at a time on this store's connection; ``__init__`` gives
+    # every store a lock of its own.
+    _conn_lock: Any = threading.RLock()
 
     def __init__(self, database_url: str) -> None:
         if not isinstance(database_url, str) or not database_url:
             raise ValueError("database_url is required")
         self.database_url = database_url
         self._conn = _pg_connect(database_url)
+        self._conn_lock = threading.RLock()
         self._migrate()
         self._cols = self._queue_columns()  # easybutt0n-176: probed once
 
@@ -522,7 +543,7 @@ class PgQueueStore:
         return _QUEUE_COLUMNS if has_column else tuple(c for c in _QUEUE_COLUMNS if c != _COLUMN_ARG_DIGEST)
 
     def _txn(self) -> _Txn:
-        return _Txn(self._conn)
+        return _Txn(self._conn, self._conn_lock)
 
     def _migrate(self) -> None:
         """Apply the queue migrations idempotently on first connect.
@@ -694,40 +715,44 @@ class PgQueueStore:
         if _COLUMN_ARG_DIGEST not in self._cols:  # easybutt0n-176: without the column
             entry.arg_digest = None  # the entry is created WITHOUT a digest
         values = self._values(entry)
-        if dedup_key:
-            existing = self._find_non_terminal_by_dedup(dedup_key)
-            if existing is not None:
-                return existing
         # Form-like intake (2026-10-11): refuse a second non-terminal entry
         # with the same normalized task name (see the file store's note).
         from .queue import DuplicateQueueEntryError, normalize_task_name  # lazy: TYPE_CHECKING note
 
-        if entry.name and not dedup_key:
-            wanted = normalize_task_name(entry.name)
-            if wanted:
-                with self._txn() as txn:
-                    txn.execute(
-                        "SELECT queue_id, name, status FROM harness.queue "
-                        "WHERE status IN ('pending', 'launched', 'blocked') "
-                        "ORDER BY created_at ASC"
-                    )
-                    rows = txn.fetchall()
-                for row in rows:
-                    if normalize_task_name(row[1]) == wanted:
-                        from .queue import QueueEntry  # lazy: TYPE_CHECKING note
-
-                        dup = QueueEntry.from_dict(
-                            {"queue_id": row[0], "name": row[1], "status": row[2]}
-                        )
-                        raise DuplicateQueueEntryError(dup)
         try:
+            # easybutt0n-176: the lookup, the name check and the INSERT are ONE
+            # unit under ONE transaction-wide advisory lock, so two equal enqueues
+            # at the same moment give ONE entry.  The server frees the lock at
+            # commit, rollback or connection loss; the wait is bounded.
             with self._txn() as txn:
+                txn.execute(f"SET LOCAL lock_timeout = '{_ENQUEUE_LOCK_TIMEOUT_SECONDS:g}s'")
+                txn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (_ENQUEUE_LOCK_NAME,))
+                if dedup_key:
+                    found = self._find_non_terminal_by_dedup(dedup_key, txn)
+                    if found is not None:
+                        # The early return ends the transaction too, so the second
+                        # equal request gets the FIRST entry back.
+                        return found
+
+                if entry.name and not dedup_key:
+                    wanted = normalize_task_name(entry.name)
+                    if wanted:
+                        txn.execute(
+                            f"SELECT {_comma_select(self._cols)} FROM harness.queue WHERE "
+                            "status IN ('pending', 'launched', 'blocked') ORDER BY created_at ASC"
+                        )
+                        for row in txn.fetchall():
+                            other = self._row_to_entry(row)
+                            if other is not None and normalize_task_name(other.name) == wanted:
+                                raise DuplicateQueueEntryError(other)
                 txn.execute(
                     "INSERT INTO harness.queue (" + ", ".join(self._cols) + ") VALUES (" + ", ".join(["%s"] * len(self._cols)) + ")",
                     values,
                 )
-                txn.commit()
         except Exception as exc:
+            # A refused duplicate is the caller's answer, not a failure: 409.
+            if isinstance(exc, DuplicateQueueEntryError):
+                raise
             raise OperationalError(f"could not create queue entry: {exc}") from exc
         if audit_store is not None:
             _audit_enqueue_overrides(
@@ -739,7 +764,7 @@ class PgQueueStore:
             )
         return entry
 
-    def _find_non_terminal_by_dedup(self, dedup_key: str) -> QueueEntry | None:
+    def _find_non_terminal_by_dedup(self, dedup_key: str, txn: Any = None) -> QueueEntry | None:
         """Return the non-terminal entry currently holding ``dedup_key``, if any.
 
         A non-terminal entry is one whose dedup key stays "in use" -- pending,
@@ -750,7 +775,10 @@ class PgQueueStore:
         from .queue import _NON_TERMINAL_STATUS  # lazy: see TYPE_CHECKING note
 
         try:
-            with self._txn() as txn:
+            # easybutt0n-176: with a ``txn`` the lookup runs in the CALLER's
+            # transaction, which is how the enqueue holds the lookup, the name
+            # check and the insert in ONE unit.
+            with (nullcontext(txn) if txn is not None else self._txn()) as txn:
                 txn.execute(
                     f"SELECT {_comma_select(self._cols)} FROM harness.queue "
                     "WHERE dedup_key = %s AND status IN (%s, %s, %s) "

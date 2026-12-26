@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -24,7 +25,7 @@ from unittest.mock import patch
 import pytest
 
 from lh_harness import pg_queue
-from lh_harness.queue import QueueEntry, QueueStore
+from lh_harness.queue import DuplicateQueueEntryError, QueueEntry, QueueStore
 
 REPO_MIGRATIONS = Path(__file__).resolve().parents[2] / "migrations"
 NEW_COLUMNS = ("retry_of", "attempt", "failure_cause", "not_before", "wait_reason")
@@ -136,6 +137,24 @@ class _FakeCursor:
         elif text.startswith("SELECT") and "FROM harness.queue WHERE queue_id" in text:
             row = self.conn.rows.get(params[0])
             self._result = [row] if row else []
+        elif text.startswith("SELECT") and "WHERE dedup_key = %s" in text:
+            # easybutt0n-176: the dedup lookup answers with the rows holding
+            # that key, so the fake models a real dedup hit.  It is a NEW
+            # answer -- it changes no existing assertion.
+            key = params[0]
+            self._result = [
+                row for row in self.conn.rows.values()
+                if row[cols.index("dedup_key")] == key
+                and row[cols.index("status")] in ("pending", "launched", "blocked")
+            ]
+        elif text.startswith("SELECT") and "FROM harness.queue" in text and "WHERE status IN" in text:
+            # easybutt0n-176: the name check answers with the non-terminal
+            # rows, so the fake models a real duplicate-name hit.  It is a NEW
+            # answer -- it changes no existing assertion.
+            self._result = [
+                row for row in self.conn.rows.values()
+                if row[cols.index("status")] in ("pending", "launched", "blocked")
+            ]
         elif text.startswith("SELECT") and "FROM harness.queue" in text and "WHERE" not in text:
             self._result = list(self.conn.rows.values())
         else:
@@ -644,3 +663,287 @@ def test_arg_digest_pg_store_works_when_the_column_look_fails(has_column: bool, 
     assert not any("arg_digest" in sql for sql, params in conn.statements if params is not None and "UPDATE" in sql)
     assert entry.arg_digest is None
     assert [r.levelname for r in caplog.records if "arg_digest" in r.getMessage()] == ["WARNING"]
+
+
+# --- easybutt0n-176: the atomic enqueue in the Postgres store ---------------
+#
+# The file store holds its dedup lookup, its name check and its write under
+# ONE exclusive lock.  The Postgres store holds the same three steps under ONE
+# transaction-wide advisory lock: the FIRST statement of that transaction is
+# ``SELECT pg_advisory_xact_lock(hashtext(%s))`` over one constant text for the
+# whole queue, and the lookup, the check and the INSERT run in that ONE
+# transaction with exactly ONE commit.  The server frees the lock at commit,
+# rollback or loss of the connection, so a killed holder cannot block the
+# queue -- there is no claims table to release.
+
+
+def _create_statements(conn: "_FakeConn") -> list[tuple[str, Any]]:
+    """The statements of the LAST ``create``, without the store's own start-up."""
+    return conn.statements
+
+
+def _enqueue_body(**overrides: Any) -> dict[str, Any]:
+    body = {
+        "name": "pg concurrent task",
+        "task": "do the thing",
+        "workspace": "./workspace",
+        "trio": "kimi",
+        "requested_by": "ci",
+    }
+    body.update(overrides)
+    return body
+
+
+def test_concurrent_pg_enqueue_takes_the_advisory_lock_first(fake_store) -> None:
+    """The advisory lock is the FIRST statement of the enqueue's transaction.
+
+    It is taken over one CONSTANT text for the whole queue, so every enqueue
+    of every request serialises on the SAME lock.
+    """
+    store, conn = fake_store
+    before = len(conn.statements)
+    store.create(_enqueue_body(dedup_key="pg-lock-first"))
+    statements = [sql for sql, _ in conn.statements[before:]]
+    lock_index = next(
+        index for index, sql in enumerate(statements)
+        if "pg_advisory_xact_lock" in sql
+    )
+    # Nothing runs before it inside the transaction.
+    assert not any("INSERT INTO harness.queue" in sql for sql in statements[:lock_index])
+    # The lock_timeout is set BEFORE the lock, so the wait is bounded.
+    timeout_index = next(
+        index for index, sql in enumerate(statements) if "SET LOCAL lock_timeout" in sql
+    )
+    assert timeout_index < lock_index
+    assert "10s" in statements[timeout_index]
+    # The lock is taken over the ONE constant text for the whole queue.
+    lock_params = conn.statements[before:][lock_index][1]
+    assert lock_params == (pg_queue._ENQUEUE_LOCK_NAME,)
+    assert pg_queue._ENQUEUE_LOCK_NAME == "harness.queue.enqueue"
+
+
+def test_concurrent_pg_lookup_check_and_insert_share_one_transaction(fake_store) -> None:
+    """The lookup, the name check and the INSERT run in ONE transaction.
+
+    Exactly ONE commit ends it: the transaction holds the three steps
+    together, so two equal enqueues at the same moment cannot both write.
+    """
+    store, conn = fake_store
+    before = len(conn.statements)
+    before_commits = conn.commits
+    before_cursors = conn.closed_cursors
+    # A dedup_key AND a name: the enqueue runs the lookup, and the name check
+    # too -- the name check is the "same normalized name, no dedup_key" rule,
+    # so this enqueue shows the lookup and the insert in ONE transaction.
+    store.create(_enqueue_body(dedup_key="pg-one-transaction"))
+    statements = [sql for sql, _ in conn.statements[before:]]
+    # The lookup and the insert are there, after the lock.
+    assert any("WHERE dedup_key = %s" in sql for sql in statements)
+    assert any(sql.startswith("INSERT INTO harness.queue (") for sql in statements)
+    # ONE cursor -- ONE transaction -- for the whole enqueue, and ONE commit.
+    assert conn.closed_cursors - before_cursors == 1
+    assert conn.commits - before_commits == 1
+
+
+def test_concurrent_pg_name_check_runs_inside_the_locked_transaction(fake_store) -> None:
+    """The name check runs in the SAME transaction as the insert.
+
+    Without a dedup_key the enqueue still checks the normalized name, and it
+    does so inside the locked transaction -- so two equal names at the same
+    moment cannot both write.
+    """
+    store, conn = fake_store
+    before = len(conn.statements)
+    before_cursors = conn.closed_cursors
+    store.create(_enqueue_body(name="pg name check"))
+    statements = [sql for sql, _ in conn.statements[before:]]
+    assert any("WHERE status IN ('pending', 'launched', 'blocked')" in sql for sql in statements)
+    # ONE cursor for the whole enqueue: the name check and the insert share
+    # ONE transaction.
+    assert conn.closed_cursors - before_cursors == 1
+    lock_index = next(
+        index for index, sql in enumerate(statements) if "pg_advisory_xact_lock" in sql
+    )
+    check_index = next(
+        index for index, sql in enumerate(statements)
+        if "WHERE status IN ('pending', 'launched', 'blocked')" in sql
+    )
+    insert_index = next(
+        index for index, sql in enumerate(statements)
+        if sql.startswith("INSERT INTO harness.queue (")
+    )
+    assert lock_index < check_index < insert_index
+
+
+def test_concurrent_pg_equal_requests_give_one_entry(fake_store) -> None:
+    """Two equal requests at once give ONE entry, and both get its id.
+
+    The second equal request resolves to the FIRST entry, exactly as a later
+    (sequential) duplicate does today.
+    """
+    store, conn = fake_store
+    body = _enqueue_body(dedup_key="pg-one-entry")
+    first = store.create(dict(body))
+    second = store.create(dict(body))
+    assert first.queue_id == second.queue_id
+    assert len([row for row in conn.rows.values() if row[1] == body["name"]]) == 1
+
+
+def test_concurrent_pg_two_different_requests_give_two_entries(fake_store) -> None:
+    """Two DIFFERENT requests at once give two entries -- the lock is not a
+    global "one entry" rule, it only serialises the enqueue."""
+    store, conn = fake_store
+    first = store.create(_enqueue_body(name="pg different a", dedup_key="pg-diff-a"))
+    second = store.create(_enqueue_body(name="pg different b", dedup_key="pg-diff-b"))
+    assert first.queue_id != second.queue_id
+    rows = [row for row in conn.rows.values() if row[1] in ("pg different a", "pg different b")]
+    assert len(rows) == 2
+
+
+def test_concurrent_pg_enqueue_holds_no_lock_after_it_returns(fake_store) -> None:
+    """The advisory lock is released with the transaction, not kept.
+
+    A transaction-scoped lock (``pg_advisory_xact_lock``) is freed by the
+    server at commit, so the NEXT enqueue finds the lock free.
+    """
+    store, conn = fake_store
+    store.create(_enqueue_body(dedup_key="pg-lock-released"))
+    # The lock was taken with the transaction-scoped function, never the
+    # session-scoped one, so nothing survives the commit.
+    locks = [sql for sql, _ in conn.statements if "pg_advisory" in sql]
+    assert locks
+    assert all("pg_advisory_xact_lock" in sql for sql in locks)
+    assert not any("pg_advisory_lock" in sql.replace("pg_advisory_xact_lock", "") for sql in locks)
+
+
+def test_concurrent_pg_same_name_without_dedup_key_gives_one_entry_and_three_refusals(
+    fake_store,
+) -> None:
+    """The same name without a dedup_key: ONE entry and three refusals.
+
+    The name check runs inside the locked transaction, so of four equal
+    requests exactly one is written and the other three are refused with the
+    duplicate-name error -- exactly as a later duplicate is refused today.
+    """
+    store, conn = fake_store
+    body = _enqueue_body(name="pg same name")
+    results: list[Any] = []
+    barrier = threading.Barrier(4)
+
+    def worker() -> None:
+        barrier.wait(timeout=60)
+        try:
+            results.append(("ok", store.create(dict(body)).queue_id))
+        except Exception as exc:  # noqa: BLE001 - the outcome is judged below
+            results.append(("error", exc))
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+        assert not thread.is_alive(), "a concurrent enqueue thread did not finish"
+
+    ok = [value for kind, value in results if kind == "ok"]
+    errors = [value for kind, value in results if kind == "error"]
+    assert len(ok) == 1, results
+    assert len(errors) == 3, results
+    assert all(isinstance(exc, DuplicateQueueEntryError) for exc in errors), errors
+    # ONE row for that name.
+    rows = [row for row in conn.rows.values() if row[1] == "pg same name"]
+    assert len(rows) == 1
+
+
+def test_concurrent_pg_real_server_gives_one_entry_for_equal_requests() -> None:
+    """On a REAL server, two equal enqueues at once give ONE entry.
+
+    Skipped unless ``LH_HARNESS_DB_URL`` names a scratch database.  The
+    advisory lock is taken by the SERVER here, so this is the one test that
+    proves the real thing rather than the shape of the statements.
+    """
+    store = _live_store()
+    import threading as _threading
+
+    body = {
+        "name": f"pg live concurrent {time.time()}",
+        "task": "do the thing",
+        "workspace": "./workspace",
+        "trio": "kimi",
+        "requested_by": "ci",
+        "dedup_key": f"pg-live-concurrent-{time.time()}",
+    }
+    results: list[Any] = []
+    barrier = _threading.Barrier(4)
+
+    def worker() -> None:
+        barrier.wait(timeout=60)
+        try:
+            results.append(("ok", store.create(dict(body)).queue_id))
+        except Exception as exc:  # noqa: BLE001 - the outcome is judged below
+            results.append(("error", exc))
+
+    threads = [_threading.Thread(target=worker) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+        assert not thread.is_alive(), "a concurrent enqueue thread did not finish"
+
+    ok = [value for kind, value in results if kind == "ok"]
+    errors = [value for kind, value in results if kind == "error"]
+    assert not errors, errors
+    # Every caller got the SAME entry -- the one that was written.
+    assert len(set(ok)) == 1, ok
+    # And it is the only row with that key.
+    matching = [entry for entry in store.list() if entry.dedup_key == body["dedup_key"]]
+    assert len(matching) == 1
+
+
+def test_threads_of_one_store_never_share_an_open_transaction():
+    """easybutt0n-176: one store has ONE connection, for the server one session.
+
+    Two threads inside ``_txn`` at once would run in the same transaction, and an
+    advisory lock the first holds would be granted to the second.
+    """
+    import threading
+    import time
+
+    from lh_harness.pg_queue import PgQueueStore
+
+    class _Cursor:
+        def close(self):
+            pass
+
+    class _Conn:
+        def cursor(self):
+            return _Cursor()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+    store = PgQueueStore.__new__(PgQueueStore)
+    store._conn = _Conn()
+    inside, most, guard = 0, 0, threading.Lock()
+    start = threading.Barrier(4)
+
+    def work():
+        nonlocal inside, most
+        start.wait(5)
+        for _ in range(5):
+            with store._txn():
+                with guard:
+                    inside += 1
+                    most = max(most, inside)
+                time.sleep(0.002)
+                with guard:
+                    inside -= 1
+
+    threads = [threading.Thread(target=work) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert most == 1

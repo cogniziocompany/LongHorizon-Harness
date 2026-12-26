@@ -666,3 +666,369 @@ def test_arg_digest_is_none_for_a_retry_of_an_old_entry(tmp_path: Path) -> None:
     assert successor.arg_digest is None
 
 
+# ---------------------------------------------------------------------------
+# easybutt0n-176: atomic enqueue in the FILE store.
+#
+# Two equal enqueues at the SAME MOMENT must yield exactly ONE queue entry.
+# Before the lock, the dedup lookup, the normalized-name check and the write
+# were three separate steps with nothing holding them together, so callers
+# that all missed the lookup before any of them wrote each minted an entry.
+#
+# The tests below drive the REAL store: real threads, real processes, a real
+# SIGKILL, and the real lock file.
+# ---------------------------------------------------------------------------
+
+import multiprocessing  # noqa: E402
+import os  # noqa: E402
+import signal  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+
+from lh_harness import queue as queue_module  # noqa: E402
+from lh_harness.queue import (  # noqa: E402
+    DuplicateQueueEntryError,
+    _ENQUEUE_LOCK_FILE,
+    _ENQUEUE_LOCK_TIMEOUT_SECONDS,
+)
+
+
+def _concurrent_body(**overrides):
+    body = {
+        "name": "concurrent-task",
+        "task": "do the thing",
+        "workspace": "./workspace",
+        "trio": "kimi",
+        "requested_by": "ci",
+    }
+    body.update(overrides)
+    return body
+
+
+def _concurrent_rounds(rounds: int, workers: int, make_body, check):
+    """Run ``rounds`` rounds of ``workers`` simultaneous equal enqueues.
+
+    Every round starts from a FRESH dedup key: with the same key every round
+    after the first would find the entry the first round left behind and
+    correctly return it, which would hide the race instead of measuring it.
+    Each round is checked on its own (``check``), because a round with its own
+    key legitimately leaves its own entry behind.
+
+    ``check(round_index, ids, errors)`` sees the ids the callers GOT and the
+    errors the callers were refused with -- a refusal is a correct outcome for
+    the duplicate-name case, so the helper does not judge them.
+    """
+    for round_index in range(rounds):
+        body = make_body(round_index)
+        barrier = threading.Barrier(workers)
+        ids: list[str] = []
+        errors: list[str] = []
+
+        def worker() -> None:
+            try:
+                barrier.wait(timeout=60)
+                ids.append(store.create(dict(body)).queue_id)
+            except Exception as exc:  # noqa: BLE001 - reported below, not swallowed
+                errors.append(f"{type(exc).__name__}: {exc}")
+
+        store = QueueStore(root)
+        threads = [threading.Thread(target=worker) for _ in range(workers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+            assert not thread.is_alive(), "a concurrent enqueue thread did not finish"
+        check(round_index, ids, errors)
+
+
+def test_concurrent_equal_enqueues_make_one_entry_across_threads(tmp_path: Path) -> None:
+    """Four threads, ONE equal enqueue each, at the same moment: ONE entry.
+
+    Every one of the four callers must get THAT entry back -- the second
+    equal request resolves to the first entry, exactly as a later (sequential)
+    duplicate does today.
+    """
+    global root, store
+    root = _fixture(tmp_path)
+    store = QueueStore(root)
+
+    def check(round_index: int, ids: list[str], errors: list[str]) -> None:
+        assert not errors, errors
+        entries = [e for e in QueueStore(root).list() if e.dedup_key == f"concurrent-key-{round_index}"]
+        assert len(entries) == 1, (
+            f"round {round_index}: one equal enqueue must make ONE entry, "
+            f"got {len(entries)}: {[e.queue_id for e in entries]}"
+        )
+        assert len(set(ids)) == 1, (
+            f"round {round_index}: all four callers must get the SAME entry id, "
+            f"got {ids}"
+        )
+        assert ids[0] == entries[0].queue_id
+
+    _concurrent_rounds(
+        20, 4, lambda i: _concurrent_body(dedup_key=f"concurrent-key-{i}"), check
+    )
+
+
+def test_concurrent_equal_enqueues_make_one_entry_across_processes(tmp_path: Path) -> None:
+    """THREE REAL PROCESSES, one equal enqueue each: ONE entry.
+
+    The processes are real (``subprocess``, one interpreter each), so the lock
+    has to hold between PROCESSES, not only between threads.
+    """
+    root = _fixture(tmp_path)
+    script = """
+import json, sys
+sys.path.insert(0, {src!r})
+from lh_harness.queue import QueueStore
+store = QueueStore({root!r})
+entry = store.create(json.loads({body!r}))
+print(entry.queue_id)
+"""
+    src = str(Path(queue_module.__file__).resolve().parents[1])
+    for round_index in range(5):
+        body = _concurrent_body(dedup_key=f"concurrent-proc-key-{round_index}")
+        code = script.format(src=src, root=str(root), body=json.dumps(body))
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", code],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for _ in range(3)
+        ]
+        ids = []
+        for proc in procs:
+            out, err = proc.communicate(timeout=120)
+            assert proc.returncode == 0, err
+            ids.append(out.strip())
+        entries = [
+            e
+            for e in QueueStore(root).list()
+            if e.dedup_key == f"concurrent-proc-key-{round_index}"
+        ]
+        assert len(entries) == 1, (
+            f"round {round_index}: three equal enqueues in three processes must "
+            f"make ONE entry, got {len(entries)}: {[e.queue_id for e in entries]}"
+        )
+        assert len(set(ids)) == 1, (
+            f"round {round_index}: all three processes must get the SAME entry id, "
+            f"got {ids}"
+        )
+        assert ids[0] == entries[0].queue_id
+
+
+def test_concurrent_same_name_without_dedup_key_makes_one_entry_and_three_refusals(
+    tmp_path: Path,
+) -> None:
+    """The same name, no dedup_key, four threads: ONE entry and THREE refusals.
+
+    The name check is part of the same critical section as the write, so the
+    three losers are REFUSED (the duplicate-name error) -- they do not each
+    park their own copy of the same task.
+    """
+    global root, store
+    root = _fixture(tmp_path)
+    store = QueueStore(root)
+
+    def check(round_index: int, ids: list[str], errors: list[str]) -> None:
+        entries = [
+            e for e in QueueStore(root).list() if e.name == f"same-name-{round_index}"
+        ]
+        assert len(entries) == 1, (
+            f"round {round_index}: one name must make ONE entry, got {len(entries)}"
+        )
+        # Exactly ONE caller won; the other three were REFUSED (not failed).
+        assert len(ids) == 1, (
+            f"round {round_index}: exactly one caller may create the entry, "
+            f"got {len(ids)} winners"
+        )
+        assert len(errors) == 3, (
+            f"round {round_index}: the other three callers must be refused, "
+            f"got {len(errors)} refusals"
+        )
+        assert all("DuplicateQueueEntryError" in err for err in errors), errors
+
+    _concurrent_rounds(20, 4, lambda i: _concurrent_body(name=f"same-name-{i}"), check)
+
+
+def test_concurrent_same_name_refusals_are_the_duplicate_name_error(
+    tmp_path: Path,
+) -> None:
+    """The three losers are refused with the duplicate-name error, not a crash."""
+    global root, store
+    root = _fixture(tmp_path)
+    store = QueueStore(root)
+
+    body = _concurrent_body(name="refused-name")
+    barrier = threading.Barrier(4)
+    refused: list[str] = []
+    created: list[str] = []
+
+    def worker() -> None:
+        barrier.wait(timeout=60)
+        try:
+            created.append(store.create(dict(body)).queue_id)
+        except DuplicateQueueEntryError:
+            refused.append("duplicate")
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert len(created) == 1
+    assert len(refused) == 3
+    assert len(QueueStore(root).list()) == 1
+
+
+def test_concurrent_sigkilled_lock_holder_does_not_block_the_next_enqueue(
+    tmp_path: Path,
+) -> None:
+    """A holder killed with SIGKILL releases the lock: the next enqueue works.
+
+    The kernel drops an ``flock`` when the holder dies, so a crashed enqueue
+    cannot wedge the queue for ever.
+    """
+    root = _fixture(tmp_path)
+    QueueStore(root).create(_concurrent_body(name="warmup"))
+    lock_path = root / "queue" / _ENQUEUE_LOCK_FILE
+    assert lock_path.is_file(), "the enqueue lock file must exist in the queue dir"
+
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import fcntl, os, sys, time\n"
+                "path = sys.argv[1]\n"
+                "handle = open(path, 'a+b')\n"
+                "fcntl.flock(handle.fileno(), fcntl.LOCK_EX)\n"
+                "print('locked', flush=True)\n"
+                "time.sleep(300)\n"
+            ),
+            str(lock_path),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "locked"
+        # The holder owns the lock: the enqueue below would have to wait for it.
+        assert lock_path.is_file()
+        os.kill(holder.pid, signal.SIGKILL)
+        holder.wait(timeout=30)
+    finally:
+        if holder.poll() is None:  # pragma: no cover - the kill above lands first
+            holder.kill()
+            holder.wait(timeout=30)
+
+    # The killed holder's lock is gone: a fresh enqueue succeeds promptly.
+    start = time.monotonic()
+    entry = QueueStore(root).create(_concurrent_body(name="after-kill"))
+    elapsed = time.monotonic() - start
+    assert entry.queue_id.startswith("q-")
+    assert elapsed < 5.0, (
+        f"the enqueue after a SIGKILLed holder took {elapsed:.2f}s -- the lock "
+        "was not released by the kernel"
+    )
+
+
+def test_concurrent_enqueue_under_a_held_lock_refuses_after_the_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lock held by somebody ELSE refuses the enqueue -- after the limit.
+
+    The limit is a module constant, set to 0.2 s HERE so the test is quick;
+    the refusal is the SAME error type the caller already turns into a 503.
+    """
+    root = _fixture(tmp_path)
+    # The lock file has to exist before the holder opens it.
+    lock_path = root / "queue" / _ENQUEUE_LOCK_FILE
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.touch()
+
+    monkeypatch.setattr(queue_module, "_ENQUEUE_LOCK_TIMEOUT_SECONDS", 0.2)
+
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import fcntl, sys, time\n"
+                "handle = open(sys.argv[1], 'a+b')\n"
+                "fcntl.flock(handle.fileno(), fcntl.LOCK_EX)\n"
+                "print('locked', flush=True)\n"
+                "time.sleep(300)\n"
+            ),
+            str(lock_path),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "locked"
+        start = time.monotonic()
+        with pytest.raises(Exception) as caught:
+            QueueStore(root).create(_concurrent_body(name="blocked"))
+        elapsed = time.monotonic() - start
+    finally:
+        holder.kill()
+        holder.wait(timeout=30)
+
+    # The refusal is the 503-shaped HTTPException every transient refusal uses
+    # (the REST route propagates it, the MCP dispatcher maps it to code 503).
+    assert getattr(caught.value, "status_code", None) == 503
+    assert isinstance(getattr(caught.value, "detail", ""), str)
+    assert "lock" in str(caught.value.detail).lower()
+    assert elapsed >= 0.2, (
+        f"the refusal came after {elapsed:.3f}s -- it must wait for the limit"
+    )
+    assert elapsed < 5.0, "the refusal must not wait forever"
+
+
+def test_concurrent_lock_file_is_never_read_as_a_queue_entry(tmp_path: Path) -> None:
+    """The lock file is invisible to every reader, counter and launcher."""
+    root = _fixture(tmp_path)
+    store = QueueStore(root)
+    entry = store.create(_concurrent_body(name="visible"))
+    lock_path = root / "queue" / _ENQUEUE_LOCK_FILE
+    assert lock_path.is_file(), "the enqueue lock file must exist in the queue dir"
+
+    # Not a listed entry, not a counted entry, not a readable entry.
+    listed = store.list()
+    assert [e.queue_id for e in listed] == [entry.queue_id]
+    counts = store.counts()
+    assert counts["pending"] == 1
+    assert sum(counts.values()) == 1
+    assert store.get(lock_path.stem) is None
+    # The lock file is not a JSON entry file either.
+    assert not lock_path.name.endswith(".json")
+
+
+def test_concurrent_enqueue_keeps_the_dedup_and_name_semantics(tmp_path: Path) -> None:
+    """Behaviour for a caller is unchanged: the FIRST entry comes back.
+
+    The second equal request gets the first entry (not a second one), and a
+    different request with the same name is refused as today.
+    """
+    root = _fixture(tmp_path)
+    store = QueueStore(root)
+    body = _concurrent_body(dedup_key="same-key", name="same-name")
+    first = store.create(dict(body))
+    second = store.create(dict(body))
+    assert second.queue_id == first.queue_id
+    assert len(store.list()) == 1
+
+    # A DIFFERENT request with the same name is refused as today.  It carries
+    # no dedup_key: an explicit key marks deliberate parallel work on one name
+    # and skips the name check (that is today's rule, unchanged here).
+    other = _concurrent_body(name="same-name")
+    with pytest.raises(DuplicateQueueEntryError):
+        store.create(other)
+
+
