@@ -31,18 +31,6 @@ jobs:
     name: build + test (pytest)
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    # easybutt0n-489: a scratch server for the live Postgres tests. No password:
-    # it lives only inside this job and holds only made-up rows.
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s --health-timeout 5s --health-retries 12
     steps:
       - name: Checkout
         uses: actions/checkout@v4
