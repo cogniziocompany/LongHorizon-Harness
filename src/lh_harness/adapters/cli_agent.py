@@ -13,6 +13,7 @@ from pathlib import PurePath
 
 from .. import role_isolation
 from ..credential_mask import mask_credentials
+from ..experience.redact import _mask_cut_private_keys, _mask_private_key_blocks
 from ..mcp_profiles import gateway_key_scrub_needed, scrub_foreign_gateway_keys
 from ..environment.base import Environment
 from ..environment.remote_files import write_remote_text
@@ -74,12 +75,34 @@ _SECRET_NAME = r"(?:API[_-]?KEY|AUTH[_-]?TOKEN|ACCESS[_-]?TOKEN|SECRET|PASSWORD|
 _SECRET_VALUE = r"(?:'[^']*'|\"[^\"]*\"|\S+)"
 _SECRET_PATTERNS = (
     re.compile(rf"\b([A-Za-z0-9_]*{_SECRET_NAME}\s*=){_SECRET_VALUE}", re.I),
-    re.compile(rf"(--[A-Za-z0-9-]*{_SECRET_NAME}[= ]){_SECRET_VALUE}", re.I),
     # Credentials embedded in a URL: https://x-access-token:<tok>@host, https://user:<pw>@host
     # The scheme starts only where a run of its characters starts: from every inner
     # dot or hyphen the search would walk the whole run again.
     re.compile(r"((?<![a-z0-9+.-])[a-z0-9+.-]+://[^\s/:@]+:)[^\s/@]+(?=@)", re.I),
 )
+# ``--name=value`` and ``--name value``.  Found from the END of the name: a search
+# that starts at every ``--`` walks a run of dashes again and again, and 24000
+# dashes took 8 seconds.
+_FLAG_NAME_END = re.compile(rf"{_SECRET_NAME}[= ]", re.I)
+_FLAG_VALUE = re.compile(_SECRET_VALUE)
+_FLAG_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-")
+
+
+def _mask_flag_values(text: str) -> str:
+    parts, done = [], 0
+    for name in _FLAG_NAME_END.finditer(text):
+        if name.start() < done:
+            continue  # inside a value that is masked already
+        start = name.start()
+        while start > done and text[start - 1] in _FLAG_CHARS:
+            start -= 1
+        value = _FLAG_VALUE.match(text, name.end()) if "--" in text[start:name.start()] else None
+        if value:
+            parts += [text[done:name.end()], "***REDACTED***"]
+            done = value.end()
+    return "".join(parts) + text[done:]
+
+
 # Bare token shapes with no NAME= in front. Deliberately NOT experience.redact's
 # long-hex rule: transcripts quote sha256 digests and 40-char commit ids.
 _BARE_TOKEN_PATTERNS = (
@@ -91,11 +114,15 @@ _BEARER_PATTERN = re.compile(r"(\bbearer\b[ \t]*[:=]?[ \t]*[\"']?)[A-Za-z0-9][A-
 
 def redact_secrets(text: str) -> str:
     """Mask credential values in text before it is logged or shown to a role."""
-    for pattern in _SECRET_PATTERNS:
-        text = pattern.sub(r"\1***REDACTED***", text)
+    # Private keys by the two rules of experience.redact, one place for both: whole
+    # blocks first, a key whose end was cut off after everything else.
+    text = _mask_private_key_blocks(text)
+    text = _SECRET_PATTERNS[0].sub(r"\1***REDACTED***", text)
+    text = _mask_flag_values(text)
+    text = _SECRET_PATTERNS[1].sub(r"\1***REDACTED***", text)
     for pattern in _BARE_TOKEN_PATTERNS:
         text = pattern.sub("***REDACTED***", text)
-    return _BEARER_PATTERN.sub(r"\1***REDACTED***", text)
+    return _mask_cut_private_keys(_BEARER_PATTERN.sub(r"\1***REDACTED***", text))
 
 
 class CommandAgentAdapter:
