@@ -882,6 +882,58 @@ def test_outcome_failed_when_the_effect_raises_and_the_exception_arrives(tmp_pat
     assert "the effect exploded" in reason
 
 
+def _reason_after(tmp_path: Path, exc: BaseException) -> str:
+    gate = _gate(tmp_path)
+    gate.declare_caller("overseer1", family="overseer")
+    gate.store.acquire("overseer", "overseer1", reason="initial", ttl_seconds=300.0)
+    action_id = str(uuid.uuid4())
+
+    def boom() -> None:
+        raise exc
+
+    with pytest.raises(type(exc)) as caught:
+        gate.run_effect(
+            caller="overseer1", family="overseer", observed_epoch=1, action_id=action_id, effect=boom
+        )
+    assert caught.value is exc
+    assert gate.store.outcome_of(family="overseer", caller="overseer1", action_id=action_id) == "failed"
+    reason = gate.store.reason_of(family="overseer", caller="overseer1", action_id=action_id)
+    assert reason is not None
+    return reason
+
+
+def test_outcome_reason_masks_key_shapes_and_is_one_line(tmp_path: Path) -> None:
+    made_up = "sk-" + "Ab1" * 8
+    reason = _reason_after(tmp_path, RuntimeError("401 for " + made_up + "\nsecond\r\n\tline"))
+    assert made_up not in reason and "Ab1Ab1" not in reason
+    assert reason.startswith("RuntimeError: 401 for ")
+    assert reason.endswith("second line")
+    assert len(reason.splitlines()) == 1
+
+
+def test_outcome_reason_masks_a_held_value(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "plain words only 77")
+    reason = _reason_after(tmp_path, RuntimeError("sent plain words only 77 upstream"))
+    assert "plain words only 77" not in reason
+    assert reason.startswith("RuntimeError: sent ") and reason.endswith(" upstream")
+
+
+def test_outcome_reason_is_masked_before_it_is_cut(tmp_path: Path) -> None:
+    made_up = "sk-" + "Ab1" * 8
+    front = "x" * (200 - len("RuntimeError: ") - 10)
+    reason = _reason_after(tmp_path, RuntimeError(front + " " + made_up))
+    assert len(reason) <= 200
+    assert "sk-" not in reason
+
+
+def test_outcome_reason_of_an_unreadable_exception(tmp_path: Path) -> None:
+    class Unreadable(RuntimeError):
+        def __str__(self) -> str:
+            raise ValueError("no text")
+
+    assert _reason_after(tmp_path, Unreadable()) == "Unreadable: message not readable"
+
+
 def test_outcome_done_when_the_effect_succeeds(tmp_path: Path) -> None:
     """The effect returns: the outcome is done and the value is returned."""
     gate = _gate(tmp_path)

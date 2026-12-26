@@ -36,6 +36,9 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
+from .credential_mask import mask_credentials
+from .experience.redact import redact_text
+
 logger = logging.getLogger(__name__)
 
 # The three family names Paxton defined.  Anything else is rejected.
@@ -846,7 +849,7 @@ class LeaseGate:
         try:
             value = effect()
         except BaseException as exc:
-            write("failed", f"{type(exc).__name__}: {exc}"[:_OUTCOME_REASON_MAX])
+            write("failed", _failure_reason(exc))
             raise
         write("done", reason)
         return result, value
@@ -874,6 +877,19 @@ def is_enabled() -> bool:
 
 
 _CALLER_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+
+
+def _failure_reason(exc: BaseException) -> str:
+    """The stored reason of a failed effect: masked, on one line, cut last.
+
+    Cutting first could leave the front half of a key that no rule matches.
+    """
+    name = type(exc).__name__
+    try:
+        text = " ".join(redact_text(mask_credentials(str(exc))).split())
+    except Exception:  # noqa: BLE001 - the effect's own exception must arrive
+        text = "message not readable"
+    return f"{name}: {text}"[:_OUTCOME_REASON_MAX]
 
 
 def _validate_holder(holder: str) -> None:
