@@ -2235,6 +2235,7 @@ def _write_terminal_failure(
     abort_reason: str,
     progress: _RunProgress | None = None,
     replace_terminal: bool = False,
+    preserve_finished: bool = False,
 ) -> dict[str, Any]:
     """Best-effort local crash report and terminal event for the worker.
 
@@ -2247,6 +2248,13 @@ def _write_terminal_failure(
     outcome -- a restore that was refused -- where the earlier report of the
     run being resumed must not survive and hide the refusal.  Every other
     caller keeps the default, which preserves an existing terminal report.
+
+    ``preserve_finished`` is the easybutt0n-171 fix 1 guard (CHECK 4): a
+    failure that REPLACES a report may not take a FINISHED result with it.
+    A prior ``complete``/``completed`` report survives byte-identical and
+    the failure is recorded beside it in the event log; every other prior
+    status is replaced, with its ``rounds`` and ``final_response`` carried
+    over.
     """
 
     log_dir = Path(getattr(config, "log_dir", "./lh_harness"))
@@ -2262,6 +2270,35 @@ def _write_terminal_failure(
                 existing = parsed_existing
         except json.JSONDecodeError:
             pass
+    if preserve_finished and not existing.get("status"):
+        # The role-side twin is written together with the authority, but a
+        # partial write can leave only one, so it is the fallback.
+        role_text = _read_local_bounded(role_report_path, _MAX_FAILURE_REPORT_BYTES)
+        if role_text is not None:
+            try:
+                parsed_role = json.loads(role_text)
+                if isinstance(parsed_role, dict):
+                    existing = parsed_role
+            except json.JSONDecodeError:
+                pass
+    if preserve_finished and existing.get("status") in {"complete", "completed"}:
+        # The prior run FINISHED.  Its report must survive this failure
+        # untouched -- both files stay byte-identical -- so the failure is
+        # recorded beside it instead of on top of it.
+        try:
+            _append_event(
+                role_dir / "events.jsonl",
+                "role_harness_failed",
+                {"status": status, "reason": reason, "abort_reason": abort_reason,
+                 "exception_type": type(exc).__name__, "prior_report_preserved": True},
+            )
+        except OSError:
+            logger.debug("terminal failure event append failed", exc_info=True)
+        preserved = dict(existing)
+        preserved["abort_reason"] = abort_reason
+        preserved["failure_reason"] = reason
+        preserved["error"] = reason
+        return preserved
     if (
         not replace_terminal
         and isinstance(existing, dict)
@@ -2322,6 +2359,18 @@ def _write_terminal_failure(
                 ),
             }
         )
+    # easybutt0n-171 fix 1 (CHECK 4): a report that REPLACES an unfinished one
+    # must not also erase the work that report recorded.  The in-memory
+    # progress is empty on the refusal path, so the prior report's rounds and
+    # final response are carried over.  A live progress wins: it is newer.
+    if replace_terminal and existing:
+        prior_rounds = existing.get("rounds")
+        if not report.get("rounds") and isinstance(prior_rounds, list):
+            report["rounds"] = prior_rounds
+            report["rounds_run"] = len(prior_rounds)
+        prior_final = existing.get("final_response")
+        if not report.get("final_response") and isinstance(prior_final, str):
+            report["final_response"] = prior_final
     # easybutt0n-415: the crash report carries the in-memory rounds and the
     # exception traceback, either of which can echo a credential.  Mask the
     # structured report (not just the encoded text) so the value returned to
@@ -3120,7 +3169,15 @@ def _native_restore_failed(
     exc: BaseException,
     progress: _RunProgress | None,
 ) -> dict[str, Any]:
-    """The fail-closed return of a refused native checkpoint chain."""
+    """The fail-closed return of a refused native checkpoint chain.
+
+    easybutt0n-171 fix 1 (CHECK 4): failing closed means refusing to CONTINUE,
+    not erasing what already completed.  ``preserve_finished`` keeps a prior
+    ``complete``/``completed`` report byte-identical and records the refusal
+    beside it; every other prior status is replaced, with the prior report's
+    ``rounds`` and ``final_response`` carried over.
+    """
+
     logger.exception("native checkpoint chain refused: %s", exc)
     return _write_terminal_failure(
         config,
@@ -3131,6 +3188,7 @@ def _native_restore_failed(
         abort_reason="native_checkpoint_restore_failed",
         progress=progress,
         replace_terminal=True,
+        preserve_finished=True,
     )
 
 

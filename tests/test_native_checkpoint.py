@@ -441,3 +441,197 @@ async def test_handoff_refuses_a_narrowed_schema_set(
         assert report["abort_reason"] == "native_checkpoint_restore_failed"
         assert "schema set does not match the pinned set" in report["failure_reason"]
         assert agent.prompts == [], f"[{label}] no agent was prompted"
+
+
+# --------------------------------------------------------------------------
+# Tests 5-7: a refusal never erases a finished result (easybutt0n-171 fix 1)
+#
+# The reviewer's CHECK 4 measured the fault: ``_native_restore_failed`` called
+# ``_write_terminal_failure`` with ``replace_terminal=True``, which stepped
+# around the guard that keeps an existing terminal report.  A run that
+# FINISHED well and was then resumed with a refused chain lost its
+# ``final_response`` and every round, in BOTH ``logs/report.json`` and
+# ``role_orchestration/report.json``.
+#
+# These three tests pin the repaired behaviour.  Their names all contain the
+# word "refusal".
+# --------------------------------------------------------------------------
+
+#: A manager reply that ends the run: the completion authority accepts it
+#: because the previous auditor report was clean.
+_DONE = "Next: done\n\nCurrent Task State:\nfinished\n\nPlan:\nstop"
+
+#: One clean round that ENDS the run: the manager asks for a CLI round, the
+#: auditor accepts it, and the manager then says "Next: done" -- the
+#: completion authority accepts that, so the run's report reads ``complete``.
+_ONE_CLEAN_ROUND_DONE = [_PLAN, _EXECUTED, _CLEAN_AUDIT, _DONE]
+
+
+def _report_path(run_dir: Path) -> Path:
+    return run_dir / "logs" / "report.json"
+
+
+def _role_report_path(run_dir: Path) -> Path:
+    return run_dir / "logs" / "role_orchestration" / "report.json"
+
+
+def _tamper_last_delta(run_dir: Path) -> None:
+    """Alter the last delta line in place, keeping its identity intact."""
+
+    path = _native_dir(run_dir) / "deltas.jsonl"
+    lines = path.read_text(encoding="utf-8").splitlines()
+    last = json.loads(lines[-1])
+    last["changes"] = {
+        "round_1": asdict(_round_record(1, plan_text="tampered")),
+    }
+    lines[-1] = json.dumps(last, ensure_ascii=False)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_refusal_keeps_a_finished_report_byte_identical(tmp_path: Path) -> None:
+    """A refusal over a FINISHED report changes neither file, and prompts nobody.
+
+    The prior run finished (``complete``), its chain is then refused, and the
+    refusal must not take the finished result with it: both report files stay
+    byte-identical, the refusal is recorded beside them in the event log, the
+    caller still gets a refused result and NO agent is prompted.
+    """
+
+    report, _agent = await _run_manager(
+        tmp_path, resume=False, replies=list(_ONE_CLEAN_ROUND_DONE)
+    )
+    assert report["status"] == "complete", "the prior run really did finish"
+    assert report["rounds_run"] >= 1
+
+    before_report = _report_path(tmp_path).read_bytes()
+    before_role_report = _role_report_path(tmp_path).read_bytes()
+
+    _tamper_last_delta(tmp_path)
+
+    refusal, agent = await _run_manager(tmp_path, resume=True, replies=[])
+
+    # Both files are byte-identical: the finished result survives.
+    assert _report_path(tmp_path).read_bytes() == before_report, (
+        "the refusal did not touch logs/report.json"
+    )
+    assert _role_report_path(tmp_path).read_bytes() == before_role_report, (
+        "the refusal did not touch role_orchestration/report.json"
+    )
+
+    # The refusal is recorded beside the untouched reports.
+    events = [
+        json.loads(line)
+        for line in (_role_dir(tmp_path) / "events.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    refusals = [
+        item
+        for item in events
+        if item.get("event") == "role_harness_failed"
+        and item.get("abort_reason") == "native_checkpoint_restore_failed"
+    ]
+    assert refusals, "the refusal was recorded in the event log"
+    assert refusals[-1].get("prior_report_preserved") is True
+
+    # The caller still gets a refused result, and nothing was prompted.
+    assert refusal["abort_reason"] == "native_checkpoint_restore_failed"
+    assert "native checkpoint restore failed" in refusal["failure_reason"]
+    assert agent.prompts == [], "no agent was prompted"
+
+
+@pytest.mark.asyncio
+async def test_refusal_after_an_enospc_delta_keeps_a_finished_report(
+    tmp_path: Path,
+) -> None:
+    """The no-tampering path: a failed delta write, then an ordinary resume.
+
+    Section 4 of the design says a P2 write failure is not fail-closed: the
+    exception is caught and logged and the run continues, so the run FINISHES
+    with a chain that holds fewer deltas than ledger rows.  The next ordinary
+    resume refuses that chain -- and that refusal must still not take the
+    finished result with it.
+    """
+
+    import lh_harness.manager as manager_module
+
+    # The delta append raises OSError(ENOSPC): the run logs it and continues.
+    original_append = manager_module._append_native_delta
+
+    def _failing_append(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    manager_module._append_native_delta = _failing_append
+    try:
+        report, _agent = await _run_manager(
+            tmp_path, resume=False, replies=list(_ONE_CLEAN_ROUND_DONE)
+        )
+    finally:
+        manager_module._append_native_delta = original_append
+
+    assert report["status"] == "complete", (
+        "the write failure is not fail-closed: the run still finishes"
+    )
+
+    before_report = _report_path(tmp_path).read_bytes()
+    before_role_report = _role_report_path(tmp_path).read_bytes()
+
+    # The ordinary resume refuses the chain ...
+    refusal, agent = await _run_manager(tmp_path, resume=True, replies=[])
+    assert refusal["abort_reason"] == "native_checkpoint_restore_failed", (
+        "the ordinary resume refuses the incomplete chain"
+    )
+
+    # ... and the finished report survives the refusal byte-identical.
+    assert _report_path(tmp_path).read_bytes() == before_report, (
+        "the refusal did not touch logs/report.json"
+    )
+    assert _role_report_path(tmp_path).read_bytes() == before_role_report, (
+        "the refusal did not touch role_orchestration/report.json"
+    )
+    assert agent.prompts == [], "no agent was prompted"
+
+
+@pytest.mark.asyncio
+async def test_refusal_carries_over_an_incomplete_report(tmp_path: Path) -> None:
+    """A refusal over an UNFINISHED report keeps its rounds and final response.
+
+    The prior run did not finish, so the refusal may write its failed report.
+    It must still carry the prior report's ``rounds`` and ``final_response``
+    over instead of replacing them with empty values, and the report reads
+    ``failed``.
+    """
+
+    report, _agent = await _run_manager(
+        tmp_path, resume=False, replies=list(_TWO_CLEAN_ROUNDS)
+    )
+    assert report["status"] == "incomplete", "the prior run did not finish"
+    prior_rounds = report["rounds"]
+    prior_final_response = report["final_response"]
+    assert prior_rounds, "the prior run recorded its rounds"
+    assert prior_final_response, "the prior run recorded a final response"
+
+    _tamper_last_delta(tmp_path)
+
+    refusal, agent = await _run_manager(tmp_path, resume=True, replies=[])
+
+    assert refusal["status"] == "failed", "the refusal reads failed"
+    assert refusal["abort_reason"] == "native_checkpoint_restore_failed"
+    assert refusal["rounds"] == prior_rounds, (
+        "the prior report's rounds were carried over, not replaced by []"
+    )
+    assert refusal["final_response"] == prior_final_response, (
+        "the prior report's final response was carried over, not replaced by ''"
+    )
+    assert refusal["rounds_run"] == len(prior_rounds)
+
+    # The written report carries them too.
+    written = _read_json(_report_path(tmp_path))
+    assert written["status"] == "failed"
+    assert written["rounds"] == prior_rounds
+    assert written["final_response"] == prior_final_response
+    assert _read_json(_role_report_path(tmp_path))["rounds"] == prior_rounds
+
+    assert agent.prompts == [], "no agent was prompted"
