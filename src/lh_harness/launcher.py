@@ -3339,14 +3339,17 @@ class Launcher:
                     "cause": cause,
                     "attempt": successor.attempt,
                 }
-                if target:
-                    payload.update(from_trio=failed_entry.trio, to_trio=target)
+                # easybutt0n-176: the successor may be one that was already
+                # there, so the event tells what the ENTRY has, not what this
+                # call asked for.
+                if successor.trio != failed_entry.trio:
+                    payload.update(from_trio=failed_entry.trio, to_trio=successor.trio)
                 if fallback_refusal:
                     payload["fallback_refused"] = fallback_refusal
-                if backoff is not None:
-                    payload["not_before"] = backoff[0]
-                    payload["not_before_utc"] = _format_utc(backoff[0])
-                    payload["wait_reason"] = backoff[1]
+                if successor.not_before is not None:
+                    payload["not_before"] = successor.not_before
+                    payload["not_before_utc"] = _format_utc(successor.not_before)
+                    payload["wait_reason"] = successor.wait_reason
                 self._emit_service_event("queue.requeued", payload)
         except ValueError as exc:
             # Log but don't fail the launcher tick

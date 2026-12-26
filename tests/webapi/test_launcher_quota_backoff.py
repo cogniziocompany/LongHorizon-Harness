@@ -154,6 +154,26 @@ def test_rate_limited_launch_failure_retry_waits_30_minutes(env) -> None:
     assert payload["wait_reason"] == "provider_rate_limit"
 
 
+def test_requeued_event_tells_what_the_successor_has_not_what_was_asked(env) -> None:
+    """easybutt0n-176: the live successor of an earlier caller is reported as it is."""
+    root, store, supervisor, clock, make = env
+    first, second = _enqueue(store, "one"), _enqueue(store, "two")
+    for entry in (first, second):
+        store.mark_failed(entry.queue_id, "failed")
+    plain = store.requeue(first.queue_id, "executor timeout")
+    moved = store.requeue(second.queue_id, "executor timeout", fallback_trio="qwen")
+
+    launcher = make()
+    launcher._handle_retry(store.get(first.queue_id), "provider_rate_limit")
+    launcher._handle_retry(store.get(second.queue_id), "executor timeout")
+
+    a, b = _requeued_events(root)
+    assert a["successor"] == plain.queue_id
+    assert "not_before" not in a and "wait_reason" not in a and "to_trio" not in a
+    assert b["successor"] == moved.queue_id
+    assert (b["from_trio"], b["to_trio"]) == ("kimi", "qwen")
+
+
 def test_provider_quota_report_retry_waits_and_second_retry_waits_90_minutes(env) -> None:
     root, store, supervisor, clock, make = env
     launcher = make()
