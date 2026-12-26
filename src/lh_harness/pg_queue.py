@@ -849,8 +849,9 @@ class PgQueueStore:
         """Coerce a Postgres row value to the type QueueEntry expects.
 
         ``None`` (SQL NULL) round-trips to the dataclass default: ``None`` for
-        the optional string/list columns, and ``0.0`` for the timestamp columns
-        so arithmetic never sees a NULL.
+        the optional columns, ``launched_at`` and ``last_checked_at`` included
+        (not launched is not "launched at 0"), and ``0.0`` for the columns every
+        entry has.
         """
         if column == "roles":
             # R9: the JSONB pin set -- psycopg decodes it to a dict itself;
@@ -912,7 +913,7 @@ class PgQueueStore:
             except (json.JSONDecodeError, TypeError):
                 return []
             return parsed if isinstance(parsed, list) else []
-        if column in {"max_rounds", "priority", "created_at", "updated_at", "launched_at", "last_checked_at"}:
+        if column in {"max_rounds", "priority", "created_at", "updated_at"}:
             return value if value is not None else 0.0
         if column == "attempt":
             return value if isinstance(value, int) and not isinstance(value, bool) and value >= 1 else 1
