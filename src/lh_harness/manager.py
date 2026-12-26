@@ -300,11 +300,25 @@ async def _run_impl(
     mid_round_resume_phases: frozenset[str] = frozenset()
 
     if resume:
+        # easybutt0n-171 stage 4 slice 2 (C1): under the flag the native
+        # chain is validated BEFORE the loop state is rebuilt.  The chain is
+        # the source of truth; the ledger is only a cross-check.  A refused
+        # chain ends the run -- fail closed, no prompt to any agent.
+        native_chain_rounds: list[ManagedRound] | None = None
+        if getattr(config, "native_checkpoint", False):
+            try:
+                native_chain_rounds = _load_native_chain(role_dir)
+            except (ValueError, OSError) as exc:
+                # ``IncompleteContext`` is a ``ValueError``.
+                return _native_restore_failed(config, task, exc, _run_progress)
         # A resumed worker reopens the same ledger, so the loop continues from
         # the recorded rounds instead of restarting at 1.  The Manager prompt is
         # rebuilt entirely from task + rounds + task state + contract, so
         # replaying the ledger restores the full planning context.
-        rounds.extend(_recorded_rounds(role_dir))
+        if native_chain_rounds is not None:
+            rounds.extend(native_chain_rounds)
+        else:
+            rounds.extend(_recorded_rounds(role_dir))
         if rounds:
             round_index = rounds[-1].round_index
             last_plan = rounds[-1].plan_text
@@ -361,6 +375,13 @@ async def _run_impl(
             ),
         },
     )
+    # easybutt0n-171 stage 4 slice 2 (P1): the base checkpoint and the sealed
+    # handoff are written at the start of a FRESH run.  A resumed run does not
+    # write a base: its chain is validated instead (C1, above).  Off runs
+    # write nothing here and import nothing from the manifest library.
+    if not resume and getattr(config, "native_checkpoint", False):
+        _write_native_base(role_dir, task)
+
     if resume:
         _append_event(
             events_path,
@@ -2217,6 +2238,7 @@ def _write_terminal_failure(
     exc: BaseException,
     abort_reason: str,
     progress: _RunProgress | None = None,
+    replace_terminal: bool = False,
 ) -> dict[str, Any]:
     """Best-effort local crash report and terminal event for the worker.
 
@@ -2224,6 +2246,11 @@ def _write_terminal_failure(
     loop is already unwinding, and a small local write is more reliable than
     scheduling another coroutine that may never run.  The report is bounded so
     an enormous traceback cannot become a second DoS vector.
+
+    ``replace_terminal`` is for a failure that IS the run's authoritative
+    outcome -- a restore that was refused -- where the earlier report of the
+    run being resumed must not survive and hide the refusal.  Every other
+    caller keeps the default, which preserves an existing terminal report.
     """
 
     log_dir = Path(getattr(config, "log_dir", "./lh_harness"))
@@ -2239,7 +2266,11 @@ def _write_terminal_failure(
                 existing = parsed_existing
         except json.JSONDecodeError:
             pass
-    if isinstance(existing, dict) and existing.get("status") in {"complete", "completed", "cancelled", "failed", "blocked", "incomplete"}:
+    if (
+        not replace_terminal
+        and isinstance(existing, dict)
+        and existing.get("status") in {"complete", "completed", "cancelled", "failed", "blocked", "incomplete"}
+    ):
         # A failure during a post-report remote sync must not erase a valid
         # local authority.  The supervisor can still use the existing report.
         return existing
@@ -2869,6 +2900,330 @@ _ROUTE_VALUES = frozenset(
 )
 
 
+# --------------------------------------------------------------------------
+# Native checkpoint chain (easybutt0n-171 stage 4, slice 2)
+#
+# The manifest library is imported LAZILY, inside the helpers that need it,
+# so an off run never imports it and never creates a file under
+# ``role_dir/native_checkpoint/``.  Off means exactly today's behaviour.
+# --------------------------------------------------------------------------
+
+#: The pinned mandatory state schema set.  A module-level constant, so no
+#: producer code path can construct a different set: a change to it is a
+#: version bump of the id below, never an in-place edit.
+NATIVE_STATE_SCHEMAS: dict[str, dict[str, Any]] = {
+    "task": {"type": "string", "min_length": 1},
+    "rounds": {"type": "object"},
+}
+
+#: The versioned id of the pinned schema set above, carried in the scope's
+#: ``policy_revision`` next to the set's canonical digest.
+NATIVE_STATE_SCHEMAS_ID = "native-state-schemas/v1"
+
+#: The tenant the native chain runs under.
+_NATIVE_TENANT_ID = "lh-harness"
+
+
+def _native_scope(task: str) -> dict[str, Any]:
+    """The scope every native link of one run carries.
+
+    ``policy_revision`` names the pinned schema set's versioned id AND its
+    canonical digest; the library treats it as an opaque string, so the
+    load-bearing schema check lives in the consumer.
+    """
+
+    from .checkpoint import document_digest
+
+    return {
+        "tenant_id": _NATIVE_TENANT_ID,
+        "task_id": hashlib.sha256(task.encode("utf-8")).hexdigest(),
+        "policy_revision": (
+            f"{NATIVE_STATE_SCHEMAS_ID}:{document_digest(NATIVE_STATE_SCHEMAS)}"
+        ),
+    }
+
+
+def _native_handoff_document(
+    scope: dict[str, Any],
+    expected_base: dict[str, Any],
+    expected_terminal: dict[str, Any],
+) -> dict[str, Any]:
+    """Render the sealed handoff by hand.
+
+    ``TrustedHandoff`` has no ``as_document()``, so it is written out literally
+    in the order and spelling ``from_document`` reads.  It carries no
+    ``config_in_force``: the native handoff does not bind retention yet.
+    """
+
+    from .checkpoint import SCHEMA_ID
+
+    return {
+        "schema": SCHEMA_ID,
+        "scope": dict(scope),
+        "required_state_schemas": {
+            key: dict(value) for key, value in NATIVE_STATE_SCHEMAS.items()
+        },
+        "expected_base": dict(expected_base),
+        "expected_terminal": dict(expected_terminal),
+    }
+
+
+def _native_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Write one native chain file atomically."""
+
+    _atomic_bytes_write(
+        path,
+        json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
+    )
+
+
+def _native_read_json(path: Path, what: str) -> dict[str, Any]:
+    """Read one native chain file; a missing or torn file is a refusal."""
+
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"native checkpoint {what} is unreadable: {exc}") from exc
+    try:
+        document = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"native checkpoint {what} is not valid json: {exc}") from exc
+    if not isinstance(document, dict):
+        raise ValueError(f"native checkpoint {what} is not an object")
+    return document
+
+
+def _native_read_chain(
+    scope_dir: Path,
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    """Read the three native chain files: the base, the delta log, the handoff."""
+
+    base_document = _native_read_json(scope_dir / "base.json", "base")
+    handoff_document = _native_read_json(scope_dir / "handoff.json", "handoff")
+    deltas: list[dict[str, Any]] = []
+    deltas_path = scope_dir / "deltas.jsonl"
+    try:
+        raw = deltas_path.read_text(encoding="utf-8") if deltas_path.is_file() else ""
+    except OSError as exc:
+        raise ValueError(f"native checkpoint delta log is unreadable: {exc}") from exc
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            payload = json.loads(line)
+        except ValueError as exc:
+            raise ValueError(f"native checkpoint delta is not valid json: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("native checkpoint delta is not an object")
+        deltas.append(payload)
+    return base_document, deltas, handoff_document
+
+
+def _write_native_base(role_dir: Path, task: str) -> dict[str, Any]:
+    """Write the chain's base checkpoint and seal the handoff over it.
+
+    The base carries the task text and an empty ``rounds`` object; the round
+    records live in their own ``round_<n>`` sibling keys, so the ``rounds``
+    path stays an empty object for the life of the chain.  The zero-delta
+    chain is validated by the library as the producer's own self-check, so a
+    base that cannot validate is never written.
+    """
+
+    from .checkpoint import CheckpointManifest, TrustedHandoff, validate_chain
+
+    scope = _native_scope(task)
+    base = CheckpointManifest(
+        checkpoint_id=f"cp-{role_dir.parents[1].name}",
+        sequence=0,
+        state={"task": task, "rounds": {}},
+        scope=scope,
+        cursor={"round": 0},
+    ).with_digest()
+    base_document = base.as_document()
+    handoff_document = _native_handoff_document(
+        scope,
+        {
+            "checkpoint_id": base.checkpoint_id,
+            "sequence": base.sequence,
+            "digest": base.digest,
+        },
+        {
+            "delta_id": base.checkpoint_id,
+            "sequence": 0,
+            "digest": base.digest,
+        },
+    )
+    # The producer's self-check: the zero-delta chain must validate against
+    # the handoff it is about to seal.
+    validate_chain(base, [], handoff=TrustedHandoff.from_document(handoff_document))
+    scope_dir = role_dir / "native_checkpoint"
+    _ensure_dir_nofollow(scope_dir)
+    _native_write_json(scope_dir / "base.json", base_document)
+    _native_write_json(scope_dir / "handoff.json", handoff_document)
+    return base_document
+
+
+def _append_native_delta(role_dir: Path, record: ManagedRound) -> dict[str, Any]:
+    """Append one delta for a completed round and re-seal the handoff.
+
+    The delta carries the round's record under the sibling key ``round_<n>``;
+    it never replaces the whole ``rounds`` object.  The scope and the previous
+    link are read back from the files on disk, which are the only authorities.
+    """
+
+    from .checkpoint import DeltaManifest
+
+    scope_dir = role_dir / "native_checkpoint"
+    base_document, deltas, _handoff = _native_read_chain(scope_dir)
+    scope = {
+        key: base_document[key]
+        for key in ("tenant_id", "task_id", "policy_revision")
+        if key in base_document
+    }
+    previous_id = base_document["checkpoint_id"]
+    previous_digest = base_document["digest"]
+    for delta in deltas:
+        if isinstance(delta.get("delta_id"), str):
+            previous_id = delta["delta_id"]
+            digest = delta.get("digest")
+            if isinstance(digest, str):
+                previous_digest = digest
+    delta = DeltaManifest(
+        delta_id=f"d-{record.round_index}",
+        sequence=record.round_index,
+        base_checkpoint_id=previous_id,
+        predecessor_digest=previous_digest,
+        changes={f"round_{record.round_index}": asdict(record)},
+        scope=scope,
+    ).with_digest()
+    delta_document = delta.as_document()
+    _ensure_dir_nofollow(scope_dir)
+    _append_jsonl_nofollow(scope_dir / "deltas.jsonl", delta_document)
+    # The base triple names the base that is on disk; the terminal triple
+    # names the delta just appended.
+    handoff_document = _native_handoff_document(
+        scope,
+        {
+            "checkpoint_id": base_document["checkpoint_id"],
+            "sequence": base_document.get("sequence", 0),
+            "digest": base_document["digest"],
+        },
+        {
+            "delta_id": delta.delta_id,
+            "sequence": delta.sequence,
+            "digest": delta.digest,
+        },
+    )
+    _native_write_json(scope_dir / "handoff.json", handoff_document)
+    return delta_document
+
+
+def _native_chain_rounds(deltas: list[dict[str, Any]]) -> list[ManagedRound]:
+    """Rebuild the finished rounds from the VALIDATED chain's deltas.
+
+    Each delta carries its round's record under the sibling key ``round_<n>``;
+    the base's ``rounds`` object stays empty for the life of the chain, so
+    the rebuilt round list comes from those sibling keys.
+    """
+
+    rebuilt: list[ManagedRound] = []
+    for delta in deltas:
+        changes = delta.get("changes")
+        if not isinstance(changes, dict):
+            continue
+        for key in sorted(changes):
+            payload = changes.get(key)
+            if key.startswith("round_") and isinstance(payload, dict):
+                rebuilt.append(_managed_round_from_dict(payload))
+    rebuilt.sort(key=lambda item: item.round_index)
+    return rebuilt
+
+
+def _require_native_schema_set(handoff_document: dict[str, Any]) -> None:
+    """The consumer's own schema-set check, run BEFORE ``validate_chain``.
+
+    The library compares no schema-set digest, so a producer that narrows the
+    set would be accepted.  The consumer compares the digest of the PINNED set
+    against the digest of the set INLINED in the handoff it is about to
+    validate -- against the inlined set, not against the producer-controlled
+    digest inside ``policy_revision``, which is what makes it load-bearing.
+    """
+
+    from .checkpoint import IncompleteContext, document_digest
+
+    inlined = handoff_document.get("required_state_schemas")
+    if not isinstance(inlined, dict):
+        raise IncompleteContext("native checkpoint handoff carries no schema set")
+    if document_digest(inlined) != document_digest(NATIVE_STATE_SCHEMAS):
+        raise IncompleteContext(
+            "native checkpoint schema set does not match the pinned set"
+        )
+
+
+def _load_native_chain(role_dir: Path) -> list[ManagedRound]:
+    """Load, schema-check and validate the native chain; return its rounds.
+
+    The order is load -> the consumer's own schema-set check -> the library's
+    ``validate_chain``, so a narrowed set is refused before any library call
+    is made.  The chain is the source of truth: the rounds come from the
+    VALIDATED deltas, and the ledger is only a cross-check of their number.
+    Every failure raises: there is no fallback to the bare ledger.
+    """
+
+    from .checkpoint import TrustedHandoff, validate_chain
+
+    base_document, deltas, handoff_document = _native_read_chain(
+        role_dir / "native_checkpoint"
+    )
+    # The consumer's own check, BEFORE the library is called at all.
+    _require_native_schema_set(handoff_document)
+    summary = validate_chain(
+        base_document,
+        deltas,
+        handoff=TrustedHandoff.from_document(handoff_document),
+    )
+    rebuilt = _native_chain_rounds(deltas)
+    if len(rebuilt) != summary.terminal_sequence:
+        raise ValueError(
+            "native checkpoint chain does not cover every recorded round: "
+            f"{len(rebuilt)} rebuilt vs {summary.terminal_sequence} validated"
+        )
+    ledger_rounds = _recorded_rounds(role_dir)
+    if len(ledger_rounds) != len(rebuilt):
+        raise ValueError(
+            "native checkpoint chain does not match the recorded ledger: "
+            f"{len(rebuilt)} rebuilt vs {len(ledger_rounds)} recorded"
+        )
+    return rebuilt
+
+
+def _native_restore_failed(
+    config: HarnessConfig,
+    task: str,
+    exc: BaseException,
+    progress: _RunProgress | None,
+) -> dict[str, Any]:
+    """The fail-closed return of a refused native checkpoint chain.
+
+    ``status`` ``failed``, ``abort_reason`` ``native_checkpoint_restore_failed``,
+    and no prompt to any agent: the loop never starts, so no round is planned,
+    executed or replayed.  There is no fallback to the bare ledger.
+    """
+
+    logger.exception("native checkpoint chain refused: %s", exc)
+    return _write_terminal_failure(
+        config,
+        task,
+        status="failed",
+        reason=f"native checkpoint restore failed: {exc}",
+        exc=exc,
+        abort_reason="native_checkpoint_restore_failed",
+        progress=progress,
+        replace_terminal=True,
+    )
+
+
 def _recorded_rounds(role_dir: Path) -> list[ManagedRound]:
     """Rebuild the finished rounds of an interrupted run from its own ledger.
 
@@ -3218,6 +3573,20 @@ async def _record_round(
     checkpoint_path = _round_checkpoint_path(role_dir, record.round_index)
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     _write_local(checkpoint_path, json.dumps(checkpoint, ensure_ascii=False, indent=2))
+    # easybutt0n-171 stage 4 slice 2 (P2): one delta per COMPLETED round, at
+    # the boundary where the round's effect is already durable.  A write
+    # failure here is NOT fail-closed: the next resume sees a chain shorter
+    # than the ledger and refuses at C1's cross-check.
+    if getattr(config, "native_checkpoint", False):
+        try:
+            _append_native_delta(role_dir, record)
+        except Exception:
+            # The round's effect is already durable, so the run continues.
+            # The failure is logged, never swallowed silently.
+            logger.exception(
+                "native checkpoint delta for round %s could not be written",
+                record.round_index,
+            )
     _append_event(events_path, "managed_round_recorded", masked_record)
     # Push the complete round content (artifacts + trajectories) to fleet-admin
     # when configured.  This is intentionally best-effort and must never delay
