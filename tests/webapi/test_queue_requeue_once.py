@@ -35,15 +35,18 @@ def _failed(store):
 
 
 def test_requeue_at_the_same_moment_makes_one_successor(store) -> None:
+    # A store per caller: threads of ONE Postgres store take turns on its
+    # connection anyway, and would hide a missing lock on the server.
+    callers = [PgQueueStore(store.database_url) for _ in range(4)] if isinstance(store, PgQueueStore) else [store] * 4
     for _ in range(8):
         queue_id = _failed(store)
         barrier, got = threading.Barrier(4), []
 
-        def ask():
+        def ask(caller):
             barrier.wait(5)
-            got.append(store.requeue(queue_id, "executor timeout").queue_id)
+            got.append(caller.requeue(queue_id, "executor timeout").queue_id)
 
-        threads = [threading.Thread(target=ask) for _ in range(4)]
+        threads = [threading.Thread(target=ask, args=(caller,)) for caller in callers]
         for thread in threads:
             thread.start()
         for thread in threads:
