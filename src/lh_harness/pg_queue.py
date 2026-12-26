@@ -584,16 +584,18 @@ class PgQueueStore:
                 raise OperationalError(f"could not read migration {name}: {exc}") from exc
         return sqls
 
-    def _row_to_entry(self, row: tuple[Any, ...]) -> QueueEntry | None:
+    def _row_to_entry(self, row: tuple[Any, ...], *, for_resume: bool = False) -> QueueEntry | None:
         """Build a QueueEntry from a fetched row, rejecting anything malformed."""
         from .queue import QueueEntry, _VALID_STATUS  # lazy: see TYPE_CHECKING note
 
-        values = [self._cast(row[index], column) for index, column in enumerate(_QUEUE_COLUMNS)]
         try:
+            values = [self._cast(row[index], column) for index, column in enumerate(_QUEUE_COLUMNS)]
             entry = QueueEntry.from_dict(dict(zip(_QUEUE_COLUMNS, values)))
-        except (TypeError, ValueError):
-            return None
-        if entry.status not in _VALID_STATUS:
+            if entry.status not in _VALID_STATUS:
+                raise ValueError("unknown queue entry status")
+        except (IndexError, TypeError, ValueError) as exc:
+            if for_resume:
+                raise ValueError("unreadable queue entry row") from exc
             return None
         return entry
 
@@ -782,6 +784,24 @@ class PgQueueStore:
         if row is None:
             return None
         return self._row_to_entry(row)
+
+    def get_for_resume(self, queue_id: str) -> QueueEntry | None:
+        """A malformed persisted row is unreadable, never an absent profile."""
+        try:
+            with self._txn() as txn:
+                txn.execute(
+                    f"SELECT {_comma_select(_QUEUE_COLUMNS)} FROM harness.queue WHERE queue_id = %s",
+                    (queue_id,),
+                )
+                row = txn.fetchone()
+        except Exception as exc:
+            raise OperationalError(f"could not read queue entry: {exc}") from exc
+        if row is None:
+            return None
+        try:
+            return self._row_to_entry(row, for_resume=True)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"unreadable queue entry {queue_id!r}") from exc
 
     @staticmethod
     def _cast(value: Any, column: str) -> Any:

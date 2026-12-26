@@ -1411,6 +1411,16 @@ _ARG_DIGEST_EXCLUDED_FIELDS = frozenset(
 # The requester keys that carry the SESSION identity rather than the work.
 _ARG_DIGEST_EXCLUDED_REQUESTER_KEYS = frozenset({"session_id", "session_ref"})
 
+# The requester keys the SERVER stamps on after the request was read: the
+# client address the API saw and the verified caller.  They are observations
+# of WHO called, not part of WHAT was asked, and they differ between two
+# identical requests from different clients -- covering them would give two
+# identical requests two different digests, which is exactly what the digest
+# must not do.
+_ARG_DIGEST_EXCLUDED_REQUESTER_KEYS = frozenset(
+    {"session_id", "session_ref", "observed_addr", "verified_caller"}
+)
+
 
 def compute_arg_digest(request: dict[str, Any]) -> str:
     """The 64-hex-character digest of a normalized queue request.
@@ -1421,20 +1431,26 @@ def compute_arg_digest(request: dict[str, Any]) -> str:
     the SERVER over the request it actually normalized, so a caller can never
     lie about what it asked for.
 
-    COVERED FIELDS -- the request fields that decide the work:
+    COVERED FIELDS -- the request fields that decide the work, that is every
+    field of the normalized request (``_normalize_request``):
 
-    ``node``, ``name``, ``task``, ``workspace``, ``max_rounds``, ``trio``,
-    ``model``, ``roles``, ``priority``, ``branch``, ``continue_branch``,
+    ``name``, ``task``, ``workspace``, ``max_rounds``, ``trio``, ``model``,
+    ``roles``, ``priority``, ``branch``, ``continue_branch``,
     ``base_check``, ``requested_by``, ``requested_by_claimed``,
-    ``dedup_key``, ``requester`` (minus its session keys),
+    ``dedup_key``, ``requester`` (minus its session and observation keys),
     ``time_limit_minutes``, ``gtm_manager``, ``work_origin``,
     ``on_finish``, ``result_files``.
+
+    There is no ``node`` field in the request: the node is where the entry
+    runs, not what was asked, so it is not part of the request and not part
+    of the digest.
 
     NOT COVERED -- the fields that legitimately differ between two identical
     requests: the ``queue_id``, the timestamps (``created_at``,
     ``updated_at``, ``launched_at``, ``last_checked_at``), the entry's
-    ``status``, and the requester's session (``requester.session_id`` /
-    ``requester.session_ref``).
+    ``status``, the requester's session (``requester.session_id`` /
+    ``requester.session_ref``) and the server's own observation stamps
+    (``requester.observed_addr`` / ``requester.verified_caller``).
 
     The form is the one the run supervisor already uses for its idempotency
     fingerprint (``supervisor/service.py::create_run``): a sha256 over
@@ -1448,8 +1464,9 @@ def compute_arg_digest(request: dict[str, Any]) -> str:
         if key in _ARG_DIGEST_EXCLUDED_FIELDS:
             continue
         if key == "requester" and isinstance(value, dict):
-            # The requester block is covered, except its session keys: the
-            # session says WHO is asking, not WHAT was asked.
+            # The requester block is covered, except its session keys and the
+            # server's observation stamps: the session says WHO is asking,
+            # not WHAT was asked.
             value = {
                 sub_key: sub_value
                 for sub_key, sub_value in value.items()
@@ -1637,11 +1654,38 @@ def _normalize_request(
     }
 
 
+def _trio_profile_value(
+    spec: dict[str, Any], key: str, *, trio: object, project_config_path: object = None
+) -> str | None:
+    """One trio profile field through the ONE parser (easybutt0n-440, B1/B2).
+
+    An absent key or a null is unset (``None``); anything else somebody wrote
+    is a known profile name, returned byte for byte as written, or the
+    parser's ``ValueError`` carrying the reason -- never trimmed, never
+    blank-as-unset, never coerced from another type.  ``project_config_path``
+    is the config file whose known names apply (the one the trios came from).
+    """
+    from .mcp_profiles import _UNSET, parse_profile_value
+
+    return parse_profile_value(
+        "trio",
+        spec.get(key, _UNSET),
+        source=f"queue trio {trio!r} {key}",
+        project_config_path=project_config_path,  # type: ignore[arg-type]
+    )
+
+
 def queue_config_from_config(config: dict[str, Any]) -> dict[str, Any]:
     """Extract queue sections from a loaded project config."""
 
     queue = config.get("queue", {}) if isinstance(config, dict) else {}
     trios = queue.get("trios", {}) if isinstance(queue, dict) else {}
+    # easybutt0n-440 (B5): ``load_run_defaults`` records the file it parsed the
+    # trios from (``queue._source``); the trio profiles are checked against
+    # THAT file's known names, so a profile the config defines itself
+    # (``[run.mcp_profiles.<name>]``) is known here exactly as it was there.
+    # Without it (a hand-built dict) the ambient project config decides.
+    queue_source = queue.get("_source") if isinstance(queue, dict) else None
     capacity = queue.get("capacity", {}) if isinstance(queue, dict) else {}
     # Paxton's standing rule (2026-10-12): the kimi (synthetic) and glm
     # (cloud) trios and the auditor model are never modified at runtime.
@@ -1676,14 +1720,23 @@ def queue_config_from_config(config: dict[str, Any]) -> dict[str, Any]:
             continue
         agent = str(spec.get("agent", "")).strip()
         model = str(spec.get("model", "")).strip() or None
-        mcp_profile = str(spec.get("mcp_profile", "")).strip() or None
+        # easybutt0n-440 (PR 286 review, B1/B2): a trio's profile is a WRITTEN
+        # value like every other; it goes through the ONE parser
+        # (``mcp_profiles.parse_profile_value``) -- never trimmed here, never
+        # read as "not set" because it is blank, never stringified from a list
+        # or a number.  Only an absent key or a null is unset.  A refusal
+        # raises out of this function (a ``ValueError``): the web API re-raises
+        # it at startup instead of quietly scheduling on the default config,
+        # and the launcher's own config load never reaches a launch with it.
+        mcp_profile = _trio_profile_value(spec, "mcp_profile", trio=name, project_config_path=queue_source)
+        auditor_mcp_profile = _trio_profile_value(spec, "auditor_mcp_profile", trio=name, project_config_path=queue_source)
         if not agent:
             continue
         normalized_trios[name] = {
             "agent": agent,
             "model": model,
             "mcp_profile": mcp_profile,
-            "auditor_mcp_profile": str(spec.get("auditor_mcp_profile", "")).strip() or None,
+            "auditor_mcp_profile": auditor_mcp_profile,
         }
         # Per-role overrides (<role>_agent / <role>_model) ride along so the
         # launcher can build a mixed trio such as zaiq (z.ai manager and
@@ -1979,6 +2032,23 @@ class QueueStore:
             raise ValueError("invalid queue id")
         return self._root / f"{queue_id}.json"
 
+    def _refuse_bad_trio_profile(self, trio: object) -> None:
+        """Refuse an enqueue against a configured trio whose profile the ONE
+        parser refuses (easybutt0n-440, B1/B2).  See ``create``."""
+        if self._config is None or not isinstance(trio, str):
+            return
+        trios = self._config.get("trios") if isinstance(self._config, dict) else None
+        spec = trios.get(trio) if isinstance(trios, dict) else None
+        if not isinstance(spec, dict):
+            return
+        # A config that came through ``queue_config_from_config`` already had
+        # every trio profile parsed against its own file's known names; what
+        # reaches the store unparsed is a hand-built / hand-edited dict, for
+        # which the ambient project-config resolution is the one source.
+        for key in ("mcp_profile", "auditor_mcp_profile"):
+            if key in spec:
+                _trio_profile_value(spec, key, trio=trio)
+
     def _write(self, entry: QueueEntry) -> None:
         payload = json.dumps(entry.to_dict(), ensure_ascii=False, sort_keys=True, indent=2)
         _atomic_bytes_write(self._path(entry.queue_id), payload.encode("utf-8"))
@@ -2087,6 +2157,15 @@ class QueueStore:
                 raise DuplicateQueueEntryError(dup)
         queue_id = f"q-{uuid.uuid4().hex[:16]}"
         now = _now()
+        # easybutt0n-440 (PR 286 review, B1/B2): an entry is accepted against a
+        # trio whose profile somebody wrote only if the ONE parser accepts that
+        # profile.  A padded, blank, wrongly typed or unknown trio profile is
+        # refused HERE, before the entry exists -- the queue never parks work
+        # on a trio that could not launch it, and the refusal carries the
+        # reason (a ``ValueError`` -> 422 on the API).  A trio the config does
+        # not name is left to the launcher's own "unknown trio" skip, as before;
+        # an absent or null profile field is unset, as before.
+        self._refuse_bad_trio_profile(params.get("trio"))
         # easybutt0n-176: the digest of WHAT WAS ASKED, computed by the server
         # over the request it just normalized.  It covers the request fields
         # that decide the work and leaves out the queue id, the timestamps,
@@ -2147,6 +2226,31 @@ class QueueStore:
     def get(self, queue_id: str) -> QueueEntry | None:
         path = self._path(queue_id)
         return self._read_path(path)
+
+    def get_for_resume(self, queue_id: str) -> QueueEntry | None:
+        """Read for a pre-PR resume without hiding an entry's read failure.
+
+        Ordinary queue lookups retain their historical soft-failure behaviour;
+        resuming a run whose profile depends on this entry must instead refuse
+        when a persisted entry cannot be decoded (easybutt0n-440, B-2).
+        """
+        path = self._path(queue_id)
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as exc:
+            raise OSError(f"unreadable queue entry {queue_id!r}") from exc
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("queue entry must be a JSON object")
+            entry = QueueEntry.from_dict(data)
+            if entry.status not in _VALID_STATUS:
+                raise ValueError("unknown queue entry status")
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            raise ValueError(f"unreadable queue entry {queue_id!r}") from exc
+        return entry
 
     def _read_path(self, path: Path) -> QueueEntry | None:
         try:
@@ -2415,6 +2519,11 @@ class QueueStore:
             result_files=list(entry.result_files),
             not_before=float(not_before) if not_before is not None else None,
             wait_reason=str(wait_reason)[:64] if (not_before is not None and wait_reason) else None,
+            # easybutt0n-176: the successor is a NEW entry, so it carries a
+            # digest too -- the digest of the SAME request (a retry asks for
+            # the same work).  A successor of a legacy entry has no digest to
+            # carry and gets none: a backfill could not know what was asked.
+            arg_digest=entry.arg_digest,
         )
 
         self._write(successor)

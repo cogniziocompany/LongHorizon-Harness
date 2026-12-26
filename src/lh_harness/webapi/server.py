@@ -1453,11 +1453,11 @@ def _optional_extra_rounds(value: Any) -> int | None:
     return value
 
 
-def _body_text(value: Any, *, field: str, required: bool = False, max_chars: int = 100_000) -> str:
+def _body_text(value: Any, *, field: str, required: bool = False, max_chars: int = 100_000, strip: bool = True) -> str:
     if value is None:
         text = ""
     elif isinstance(value, str):
-        text = value.strip()
+        text = value.strip() if strip else value
     else:
         raise HTTPException(status_code=422, detail=f"{field} must be a string")
     if required and not text:
@@ -1564,6 +1564,53 @@ def _queue_run_map(
             },
         )
     return mapping
+
+
+def _queue_entry_profile_resolver(
+    queue_store: QueueStore | PgQueueStore | None,
+    launcher: Any | None,
+) -> Callable[[dict[str, Any]], dict[str, Any] | None] | None:
+    """The resume-time hook that names a run's queue entry's MCP profile.
+
+    easybutt0n-440 (PR 286 review, B-2).  Installed on the supervisor by the
+    resume route.  Given the owner record of a run that carries no profile, it
+    reads the entry the record came from (``queue_id``) out of the store this
+    API owns and returns the per-role profile pins a launch of that entry
+    would carry NOW -- ``launcher.queue_entry_role_profiles`` over the merged
+    trios the launcher holds this pass (settings-DB rows over the bootstrap
+    config).  None when there is no store, no launcher, no ``queue_id``, or
+    the entry's trio names no profile: "the entry names none".
+
+    A linked pre-PR record's missing or unreadable entry refuses the resume
+    before a worker starts; uncertainty never widens access to the default.
+    A profile the entry names that the ONE parser refuses (unknown, padded,
+    blank, wrongly typed) propagates as the parser's ``ValueError`` -- the
+    supervisor wraps it into the resume refusal; nothing here defaults it.
+    """
+    if queue_store is None or launcher is None:
+        return None
+    from ..launcher import queue_entry_role_profiles
+
+    def _resolve(owner: dict[str, Any]) -> dict[str, Any] | None:
+        queue_id = str(owner.get("queue_id") or "")
+        if not queue_id:
+            return None
+        try:
+            entry = queue_store.get_for_resume(queue_id)
+        except Exception as exc:
+            raise ValueError(
+                f"queue entry {queue_id!r} is unreadable; refusing to resume "
+                "a record with no mcp_profile -- never the default"
+            ) from exc
+        if entry is None:
+            raise ValueError(
+                f"queue entry {queue_id!r} is missing; refusing to resume "
+                "a record with no mcp_profile -- never the default"
+            )
+        trios = getattr(launcher, "_config", {}).get("trios", {})
+        return queue_entry_role_profiles(entry, trios if isinstance(trios, dict) else {})
+
+    return _resolve
 
 
 def _time_limit_view(queue_link: dict[str, Any], now: float) -> dict[str, Any] | None:
@@ -2395,6 +2442,17 @@ def create_app(
     if supervisor is not None and queue_store is not None:
         launcher = Launcher(
             supervisor, queue_store, queue_config=queue_config, probe_open_pr=probe_open_pr
+        )
+        # easybutt0n-440 (PR 286 review, B-2 / SEARCH G1+G2): the resume-time
+        # queue-entry profile hook is installed ONCE here, at app construction,
+        # so every resume path on this supervisor -- POST /api/runs/{id}/resume
+        # AND the maintenance resume (``_resume_manifest_records``, shared by
+        # POST /api/maintenance/resume and the failed-suspend cleanup) -- reads
+        # the entry's profile for a record that carries none.  Per-request
+        # installation left the maintenance path on the default with tools
+        # whenever no /api/runs resume had run yet in this process.
+        supervisor._queue_profile_resolver = _queue_entry_profile_resolver(
+            queue_store, launcher
         )
 
     # Task 235: the overseer-state tools read the migrated apparatus archive
@@ -4061,7 +4119,20 @@ def create_app(
             )
             if prompt_language not in {"en", "zh"}:
                 raise ValueError("prompt_language must be en or zh")
-            mcp_profile = _body_text(body.get("mcp_profile"), field="mcp_profile", max_chars=64) or None
+            # easybutt0n-440 (PR 286 review, B1/B2): the profile value is read
+            # RAW (never stripped here) and a blank is NOT turned into unset:
+            # the ONE parser in ``create_run`` decides -- a padded name, a
+            # blank, or a non-string is refused with the reason.  Only a
+            # missing field or JSON null is unset -- and that distinction is
+            # made HERE, on the body itself, before ``_body_text`` (which
+            # spells both as ``""``) can collapse it: ``{"mcp_profile": null}``
+            # and an absent key are unset exactly as before (``or None`` on
+            # base), ``{"mcp_profile": ""}`` is a written blank the parser
+            # refuses.
+            if "mcp_profile" not in body or body.get("mcp_profile") is None:
+                mcp_profile = None
+            else:
+                mcp_profile = _body_text(body.get("mcp_profile"), field="mcp_profile", max_chars=64, strip=False)
             youtrack_issue_id = _body_text(body.get("youtrack_issue_id"), field="youtrack_issue_id", max_chars=64) or None
             # Workspace branch guard: identical semantics to the queue
             # Launcher's launch path (task 195 / task 200).  A non-default
@@ -4777,6 +4848,16 @@ def create_app(
                     )
                 except Exception:
                     pass
+            # easybutt0n-440 (PR 286 review, B-2): a run whose owner record
+            # carries no mcp_profile (a pre-PR record) consults, on resume, the
+            # queue entry it came from -- the entry this API owns.  The entry's
+            # profile (its trio's, by the launcher's own per-role precedence)
+            # is used for BOTH the reservation and the worker argv, never the
+            # default; an entry naming a nonexistent profile is refused with
+            # the reason (the ValueError below -> 409).  A record that carries
+            # a profile never reaches this hook.  The hook itself is installed
+            # once in ``create_app`` (next to the Launcher), so it is in place
+            # here and on the maintenance resume alike.
             created = supervisor.resume(
                 run_id,
                 mode=mode,

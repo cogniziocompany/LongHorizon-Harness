@@ -23,7 +23,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .control_bus import (
     ControlBus,
@@ -165,11 +165,24 @@ def _normalise_role_configs(
     inherit a Codex model id (or vice versa).
 
     ``mcp_profile`` is accepted and resolved just enough to enforce the
-    auditor read-only invariant at the API boundary.  The worker command still
+    auditor read-only invariant at the API boundary, and -- easybutt0n-440,
+    fail closed -- to refuse a profile name that is not a known profile for
+    ANY role (``mcp_profiles.resolve_profile`` raises; no fallback to the
+    built-in default/audit).  The worker command still
     carries the explicit overrides so the CLI can perform the full precedence
     resolution against the deployment's gateway key and project config.
     """
 
+    from ..mcp_profiles import parse_profile_value
+
+    # easybutt0n-440 (B1/B2/B3): the run-level profile is parsed ONCE here, at
+    # the supervisor boundary, whatever the roles carry -- so a bad run-level
+    # value is refused even when every role has its own value, and even when
+    # there are no role configs at all.  The parsed name (not the raw value)
+    # is what the roles inherit below.
+    run_profile_name = (
+        parse_profile_value("run", mcp_profile, source="mcp_profile") if mcp_profile is not None else None
+    )
     if value is None:
         return {}
     if not isinstance(value, dict):
@@ -217,13 +230,23 @@ def _normalise_role_configs(
                     f"roles.{role}.agent {role_agent} does not accept a reasoning effort"
                 )
             result[role]["reasoning_effort"] = role_effort
-        raw_mcp_profile = raw.get("mcp_profile")
-        if raw_mcp_profile is None and mcp_profile:
-            raw_mcp_profile = mcp_profile
-        if raw_mcp_profile is not None:
-            if not isinstance(raw_mcp_profile, str) or not raw_mcp_profile.strip():
-                raise ValueError(f"roles.{role}.mcp_profile must be a non-empty string")
-            result[role]["mcp_profile"] = raw_mcp_profile.strip()
+        # easybutt0n-440 (PR 286 review, B1/B2): the role's own value, else the
+        # run-level one, goes through the ONE parser.  A missing field and null
+        # are unset; a padded, blank, list, number or boolean value is a
+        # refusal naming the role and the field -- never trimmed, never
+        # coerced.  The run-level ``mcp_profile`` is applied per role here
+        # exactly as before (a role's own value wins), and it is ALSO kept on
+        # the run record (``reservation["mcp_profile"]``) so retry / continue
+        # can re-apply it (B3).
+        raw_mcp_profile = raw.get("mcp_profile", _UNSET_PROFILE)
+        if raw_mcp_profile is _UNSET_PROFILE or raw_mcp_profile is None:
+            # absent, or JSON null (also unset): the run-level value decides,
+            # exactly the precedence used before (null is not a written name)
+            raw_mcp_profile = run_profile_name if run_profile_name is not None else _UNSET_PROFILE
+        if raw_mcp_profile is not _UNSET_PROFILE:
+            name = parse_profile_value(role, raw_mcp_profile, source=f"roles.{role}.mcp_profile")
+            if name is not None:
+                result[role]["mcp_profile"] = name
         # Resolve just enough to enforce the auditor read-only rule.  A dummy
         # gateway key keeps non-none profiles from being coerced to "none".
         from ..mcp_profiles import resolve_profile
@@ -240,6 +263,137 @@ def _normalise_role_configs(
                 "auditor roles require a read-only MCP profile"
             )
     return result
+
+
+#: Sentinel for "the field is absent" at the supervisor boundary: the parser's
+#: own ``mcp_profiles._UNSET`` (one sentinel, one meaning: absent IS unset).
+#: Imported lazily like every ``mcp_profiles`` import in the supervisor stack.
+def _unset_profile() -> object:
+    from ..mcp_profiles import _UNSET
+
+    return _UNSET
+
+
+_UNSET_PROFILE = _unset_profile()
+
+
+def role_profile_refusal(
+    role_configs: object,
+    *,
+    agent: str,
+    model: str | None,
+    mcp_profile: str | None = None,
+) -> str | None:
+    """Return the fail-closed MCP-profile refusal the launch would raise, or None.
+
+    easybutt0n-440 (PR 286 review, CHANGES): one pre-burn check for the
+    launcher, re-running exactly what ``_normalise_role_configs`` (and so
+    ``create_run``) enforces, and returning the ``ValueError`` text that
+    call would raise.  Two refusals qualify, both about the MCP profile:
+
+    * an auditor bound to a non-read-only profile (the task-234 rule);
+    * any profile VALUE the ONE parser refuses (``mcp_profiles.parse_profile_value``):
+      a padded name, a blank string, a list / number / boolean, a typo, a
+      wrong case, a removed profile -- never renamed to the built-in
+      ``default`` / ``audit`` and never trimmed (PR 286 review, B4: before,
+      only the unknown-name wording was recognised here, so a padded or
+      blank profile refused by the normaliser did not stop the launcher).
+
+    Anything else ``_normalise_role_configs`` raises (a bad agent, a bad
+    model) is not a profile refusal and is left to ``create_run`` as before.
+    Callers that resolve an entry ahead of the supervisor (the queue
+    launcher) use this to refuse before a run is reserved.
+    """
+
+    try:
+        _normalise_role_configs(
+            role_configs,
+            agent=agent,
+            model=model,
+            mcp_profile=mcp_profile,
+        )
+    except ValueError as exc:
+        message = str(exc)
+        if is_profile_refusal(message):
+            return message
+    return None
+
+
+def _owner_run_profile(owner: dict[str, Any]) -> str | None:
+    """The run-level ``mcp_profile`` an owner record carries, or None when unset.
+
+    easybutt0n-440 (PR 286 review, B3).  An old record without the key, and
+    a record with JSON null, both read as unset.  Any other value is returned
+    RAW -- the parser (``_normalise_role_configs``) decides what it is.
+    """
+    value = owner.get("mcp_profile")
+    if value is None:
+        return None
+    return value  # type: ignore[return-value]
+
+
+def _owner_has_no_profile(owner: dict[str, Any]) -> bool:
+    """True when an owner record names no MCP profile anywhere.
+
+    easybutt0n-440 (PR 286 review, B-2): the pre-PR record shape -- no
+    run-level ``mcp_profile`` (absent or null) AND no per-role
+    ``role_configs[role]["mcp_profile"]``.  Only such a record consults the
+    queue entry on resume; a record that carries a profile, in either place,
+    is authoritative exactly as before.
+    """
+    if owner.get("mcp_profile") is not None:
+        return False
+    roles = owner.get("role_configs")
+    if isinstance(roles, dict):
+        for raw in roles.values():
+            if isinstance(raw, dict) and raw.get("mcp_profile") is not None:
+                return False
+    return True
+
+
+def _merge_queue_role_profiles(
+    role_configs: dict[str, dict[str, str | None]] | None,
+    pins: dict[str, Any] | None,
+) -> dict[str, dict[str, str | None]] | None:
+    """Overlay the queue entry's per-role profile pins onto a record's roles.
+
+    easybutt0n-440 (PR 286 review, B-2).  ``pins`` is what the resolver
+    returned: ``{role: {"mcp_profile": <RAW>}}``.  The pin is placed on the
+    role as a WRITTEN value -- the same shape a queue launch hands
+    ``create_run`` (launcher ``_role_configs``) -- so ``_normalise_role_configs``
+    parses it with the ONE parser and the reservation / worker argv carry it
+    per role.  A role the record already pins keeps its own value (never
+    reached from ``_resume_once``, which calls this only for a record with no
+    profile at all; kept correct on its own terms).
+    """
+    if not pins:
+        return role_configs
+    merged: dict[str, dict[str, str | None]] = {
+        role: dict(raw) for role, raw in (role_configs or {}).items() if isinstance(raw, dict)
+    }
+    for role, pin in pins.items():
+        if not isinstance(pin, dict):
+            continue
+        value = pin.get("mcp_profile")
+        if value is None:
+            continue
+        spec = merged.setdefault(role, {})
+        if spec.get("mcp_profile") is None:
+            spec["mcp_profile"] = value  # type: ignore[assignment]
+    return merged
+
+
+def is_profile_refusal(message: str) -> bool:
+    """True for every MCP-profile refusal text the parser / normaliser raise.
+
+    easybutt0n-440 (PR 286 review, B4): the launcher's pre-start check used to
+    recognise only the unknown-name wording, so a padded, blank or wrongly
+    typed profile refused by ``_normalise_role_configs`` was NOT recognised
+    as a profile refusal and the launcher fell through to ``create_run``.
+    Every profile refusal carries ``mcp_profile``; the auditor read-only rule
+    names the auditor.  Both spellings are profile refusals.
+    """
+    return "mcp_profile" in message or ("is not read-only" in message and "auditor" in message)
 
 
 def auditor_read_only_violation(
@@ -859,6 +1013,7 @@ class RunSupervisor:
         attached_only: bool = False,
         attached_run_id: str | None = None,
         worker_memory_max: str | None = None,
+        queue_profile_resolver: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
     ) -> None:
         self.runs_root = Path(runs_root).expanduser().resolve()
         self.runs_root.mkdir(parents=True, exist_ok=True)
@@ -867,6 +1022,12 @@ class RunSupervisor:
         if attached_run_id is not None:
             self._validate_run_id(attached_run_id)
         self.attached_run_id = attached_run_id
+        # easybutt0n-440 (PR 286 review, B-2): the hook that names the queue
+        # entry's MCP profile for a resume whose owner record carries none.
+        # None (the default: CLI, embedded, a supervisor with no queue) keeps
+        # every resume byte-identical to before; the web API, which owns the
+        # queue store, installs one.  See ``_queue_entry_role_profiles``.
+        self._queue_profile_resolver = queue_profile_resolver
         # TASK 202 + 208: per-worker memory isolation.  The effective limit is
         # the explicit constructor value (already validated by the caller),
         # the LH_HARNESS_WORKER_MEMORY_MAX env override, the project config
@@ -3703,6 +3864,69 @@ class RunSupervisor:
             )
             return created
 
+    def _queue_entry_role_profiles(self, run_id: str, owner: dict[str, Any]) -> dict[str, Any] | None:
+        """The queue entry's per-role MCP profile pins for a record with none.
+
+        easybutt0n-440 (PR 286 review, B-2).  Called by resume ONLY when the
+        owner record names no profile anywhere (``_owner_has_no_profile``) --
+        the pre-PR record of the review's g2, resumed from an entry that pins
+        ``none`` and re-launched on the default with tools.  The record is
+        read first; the entry is consulted second; the default is never the
+        answer when the entry names a profile.
+
+        The resolver (``queue_profile_resolver``, installed by the web API,
+        which owns the queue store) returns ``{role: {"mcp_profile": <RAW>}}``
+        for the entry the record came from (``queue_id`` / ``trio``), or None
+        when the entry names none (an old entry, a null trio profile, no
+        entry).  Every value it returns is a WRITTEN value and goes through
+        the ONE parser (``mcp_profiles.parse_profile_value``) HERE, before
+        anything is reserved: an unknown, padded, blank or wrongly typed name
+        is refused with the parser's reason -- never the default.
+
+        Returns the pins with the parsed (known) names, or None when the
+        entry names none.  Raises ``ValueError`` on a refusal.
+        """
+        resolver = self._queue_profile_resolver
+        if resolver is None:
+            return None
+        queue_id = str(owner.get("queue_id") or "")
+        trio = str(owner.get("trio") or "")
+        try:
+            pins = resolver(owner)
+        except ValueError as exc:
+            # The resolver reads the entry's trio through the ONE parser too
+            # (launcher ``_profile_set``); its refusal gets the same context.
+            raise ValueError(
+                f"refusing to resume run {run_id}: the owner record carries no mcp_profile "
+                f"and queue entry {queue_id!r} (trio {trio!r}) names one that cannot be used -- "
+                f"{exc}; never the default"
+            ) from exc
+        if not pins:
+            return None
+        from ..mcp_profiles import parse_profile_value
+
+        resolved: dict[str, Any] = {}
+        for role in sorted(pins):
+            pin = pins[role]
+            raw = pin.get("mcp_profile") if isinstance(pin, dict) else pin
+            if raw is None:
+                continue
+            try:
+                name = parse_profile_value(
+                    role,
+                    raw,
+                    source=f"resume of run {run_id!r}: queue entry {queue_id!r} (trio {trio!r}) mcp_profile",
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    f"refusing to resume run {run_id}: the owner record carries no mcp_profile "
+                    f"and queue entry {queue_id!r} (trio {trio!r}) names one that cannot be used -- "
+                    f"{exc}; never the default"
+                ) from exc
+            if name is not None:
+                resolved[role] = {"mcp_profile": name}
+        return resolved or None
+
     def _resume_once(
         self,
         run_id: str,
@@ -3747,6 +3971,21 @@ class RunSupervisor:
             if not task.strip():
                 raise ValueError("cannot resume a run without a saved task")
             workspace = str(owner.get("workspace") or self.workspace_root)
+            # easybutt0n-440 (PR 286 review, B-2): a record that names no
+            # profile anywhere consults the queue entry it came from.  The
+            # entry's profile, when it names one, is applied per role -- the
+            # same per-role shape a queue launch hands ``create_run`` -- so the
+            # reservation AND the worker argv carry it; an entry naming a
+            # nonexistent profile refuses HERE, before any reservation, never
+            # the default.  A record with no queue entry, or an entry that
+            # names none, yields no pins and every path below is byte-identical
+            # to before.
+            entry_role_profiles = (
+                self._queue_entry_role_profiles(run_id, owner) if _owner_has_no_profile(owner) else None
+            )
+            owner_role_configs = (
+                owner.get("role_configs") if isinstance(owner.get("role_configs"), dict) else None
+            )
             # Before continuing in place, validate the latest round checkpoint.
             # A missing or tampered checkpoint is a fail-closed condition: the
             # worker would otherwise rebuild its state from an untrusted ledger.
@@ -3760,16 +3999,19 @@ class RunSupervisor:
                     task=task,
                     workspace=workspace,
                     extra_rounds=extra_rounds,
+                    role_profiles=entry_role_profiles,
                 )
             created = self._create_run_once(
                 task=task,
                 agent=str(owner.get("agent") or "codex"),
                 model=str(owner["model"]) if owner.get("model") else None,
-                role_configs=(
-                    owner.get("role_configs")
-                    if isinstance(owner.get("role_configs"), dict)
-                    else None
-                ),
+                role_configs=_merge_queue_role_profiles(owner_role_configs, entry_role_profiles),
+                # easybutt0n-440 (PR 286 review, B3): the run-level profile
+                # recorded on the owner record reaches the new run exactly as
+                # it reached the first one -- also when no per-role flag was
+                # given.  Parsed by ``_normalise_role_configs`` like any
+                # other value.
+                mcp_profile=_owner_run_profile(owner),
                 workspace=workspace,
                 max_rounds=_resume_round_budget(owner, extra_rounds),
                 prompt_language=(
@@ -3810,6 +4052,7 @@ class RunSupervisor:
         task: str,
         workspace: str,
         extra_rounds: int | None,
+        role_profiles: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Reopen a terminal run and continue its own round ledger.
 
@@ -3817,6 +4060,12 @@ class RunSupervisor:
         process picks up the finished rounds instead of replanning from scratch.
         The run directory, logs, and control bus are reused; only the resume
         generation is incremented so lifecycle idempotency keys stay distinct.
+
+        ``role_profiles`` (easybutt0n-440, PR 286 review, B-2) is the queue
+        entry's per-role profile for a record that names none; applied onto
+        the record's roles below so the normaliser, the worker argv and the
+        reservation all carry it.  None -- a record with a profile, or an
+        entry that names none -- leaves every byte as before.
         """
 
         if self.attached_only:
@@ -3830,15 +4079,21 @@ class RunSupervisor:
             raise ValueError(f"run cannot be continued: unknown agent {agent!r}")
         model = str(owner["model"]) if owner.get("model") else None
         role_configs = owner.get("role_configs") if isinstance(owner.get("role_configs"), dict) else None
+        role_configs = _merge_queue_role_profiles(role_configs, role_profiles)
         reasoning_effort = (
             str(owner.get("reasoning_effort")) if isinstance(owner.get("reasoning_effort"), str) else None
         )
         reasoning_effort = normalise_reasoning_effort(reasoning_effort) or None
+        # easybutt0n-440 (PR 286 review, B3): the run-level profile from the
+        # owner record is re-applied here -- also when no per-role flag was
+        # given -- so the continued run's worker argv carries it again.
+        run_profile = _owner_run_profile(owner)
         resolved_role_configs = _normalise_role_configs(
             role_configs,
             agent=agent,
             model=model,
             reasoning_effort=reasoning_effort,
+            mcp_profile=run_profile,
         )
         max_rounds = _resume_round_budget(owner, extra_rounds)
         workspace_path = self._resolve_workspace(workspace)
@@ -3870,6 +4125,7 @@ class RunSupervisor:
                 str(owner.get("prompt_language")) if owner.get("prompt_language") in {"en", "zh"} else "en"
             ),
             reasoning_effort=reasoning_effort,
+            mcp_profile=run_profile,
             # Task 201: a resumed run keeps the mode the guard chose at its
             # original launch (carried in the owner record), so a later
             # reader can still tell whether the round-zero workspace was

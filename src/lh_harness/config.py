@@ -104,6 +104,7 @@ _RUN_KEYS = {
     "dashboard_port",
     "allow_auditor_write_mcp",
     "experience",
+    "native_checkpoint",
     "worker_memory_max",
     "roles",
     "timeouts",
@@ -343,6 +344,12 @@ dashboard_port = 0
 # role_orchestration/experience.jsonl in the run dir at finalization. Off by
 # default; LH_HARNESS_EXPERIENCE=1 overrides in either direction.
 # experience = false
+
+# easybutt0n-171 stage 4 slice 2: the native checkpoint chain. A run that
+# writes a manifest base at start and one delta per completed round, and a
+# resume that validates the chain before rebuilding loop state. Off by
+# default; off runs write no file under role_orchestration/native_checkpoint.
+# native_checkpoint = false
 
 [run.timeouts]
 manager = 300
@@ -599,10 +606,15 @@ def load_run_defaults(path: str | Path | None = None) -> dict[str, Any]:
     run = payload.get("run", {})
     if not isinstance(run, dict):
         raise ProjectConfigError("[run] must be a TOML table")
-    result = _flatten_run_table(run)
+    result = _flatten_run_table(run, source)
     queue = payload.get("queue", {})
     if isinstance(queue, dict):
-        result["queue"] = _flatten_queue_table(queue)
+        result["queue"] = _flatten_queue_table(queue, source)
+        # easybutt0n-440 (B5): remember WHICH file these trios were parsed
+        # against, so a later re-normalisation (``queue.queue_config_from_config``)
+        # checks their profiles against the same known names -- the profiles
+        # THIS file defines -- instead of the ambient project config.
+        result["queue"]["_source"] = str(source)
     result["callers"] = _flatten_callers_table(payload.get("callers", {}), source)
     # [asks] (task A3d) is deliberately NOT parsed here: it has its own
     # loader (load_ask_grants), so a typo in it can only disable the ask
@@ -831,7 +843,7 @@ def _flatten_callers_table(callers: Any, source: Path) -> dict[str, dict[str, An
     return merged
 
 
-def _flatten_queue_table(queue: dict[str, Any]) -> dict[str, Any]:
+def _flatten_queue_table(queue: dict[str, Any], source: Path | None = None) -> dict[str, Any]:
     trios = queue.get("trios", {})
     if not isinstance(trios, dict):
         raise ProjectConfigError("[queue.trios] must be a TOML table")
@@ -891,7 +903,7 @@ def _flatten_queue_table(queue: dict[str, Any]) -> dict[str, Any]:
         normalized_trios[name] = {
             "agent": agent,
             "model": str(spec.get("model", "")).strip() or None,
-            "mcp_profile": str(spec.get("mcp_profile", "")).strip() or None,
+            "mcp_profile": _trio_profile(spec.get("mcp_profile"), source, name),
         }
         for role_key in sorted(_TRIO_ROLE_KEYS & set(spec)):
             role_value = str(spec.get(role_key, "")).strip()
@@ -1027,7 +1039,7 @@ def _flatten_queue_table(queue: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _flatten_run_table(run: dict[str, Any]) -> dict[str, Any]:
+def _flatten_run_table(run: dict[str, Any], source: Path | None = None) -> dict[str, Any]:
     unknown = set(run) - _RUN_KEYS
     if unknown:
         raise ProjectConfigError(f"unknown [run] key(s): {_names(unknown)}")
@@ -1066,13 +1078,20 @@ def _flatten_run_table(run: dict[str, Any]) -> dict[str, Any]:
             raise ProjectConfigError("run.guard_exclude_paths must be an array of non-empty strings")
         defaults["guard_exclude_path"] = list(value)
     if "mcp_profile" in run:
-        defaults["mcp_profile"] = _string(run["mcp_profile"], "run.mcp_profile")
+        # easybutt0n-440 (B1/B2): the project config is a written value like any
+        # other; the ONE parser reads it (padded, blank, unknown -> refused with
+        # a reason naming the key, never trimmed and never falling back).
+        defaults["mcp_profile"] = _profile_name(run["mcp_profile"], "run.mcp_profile", source)
     if "allow_auditor_write_mcp" in run:
         defaults["allow_auditor_write_mcp"] = _boolean(
             run["allow_auditor_write_mcp"], "run.allow_auditor_write_mcp"
         )
     if "experience" in run:
         defaults["experience"] = _boolean(run["experience"], "run.experience")
+    if "native_checkpoint" in run:
+        defaults["native_checkpoint"] = _boolean(
+            run["native_checkpoint"], "run.native_checkpoint"
+        )
     if "worker_memory_max" in run:
         defaults["worker_memory_max"] = _worker_memory_max(run["worker_memory_max"])
 
@@ -1103,8 +1122,8 @@ def _flatten_run_table(run: dict[str, Any]) -> dict[str, Any]:
                 values["reasoning_effort"], f"run.roles.{role}.reasoning_effort"
             )
         if "mcp_profile" in values:
-            defaults[f"{role}_mcp_profile"] = _string(
-                values["mcp_profile"], f"run.roles.{role}.mcp_profile"
+            defaults[f"{role}_mcp_profile"] = _profile_name(
+                values["mcp_profile"], f"run.roles.{role}.mcp_profile", source
             )
 
     timeouts = run.get("timeouts", {})
@@ -1147,6 +1166,41 @@ def _flatten_run_table(run: dict[str, Any]) -> dict[str, Any]:
             "run.context.tool_output_trimming_enabled",
         )
     return defaults
+
+
+def _profile_name(value: object, key: str, source: Path | None = None) -> str:
+    """easybutt0n-440: read a written profile name through the ONE parser; the
+    parser's refusal is reported as a project-config error naming the key.
+
+    ``source`` is the config file being loaded: the profiles THAT file defines
+    under ``[run.mcp_profiles.<name>]`` are known to the check, so a config
+    that defines a profile and names it (the node templates do) is accepted,
+    while a name nothing defines -- here or in the user's profiles -- refuses.
+    Without ``source`` the known names come from the ambient project-config
+    resolution, exactly as the worker's resolver reads them."""
+    from .mcp_profiles import parse_profile_value
+
+    try:
+        name = parse_profile_value("run", value, source=f"project config {key}", project_config_path=source)
+    except ValueError as exc:
+        # The refusal names the key and the value exactly as written in the
+        # file, so the operator can find the line; the parser's own text
+        # (with the repr) is kept in front of it.
+        raise ProjectConfigError(f"{exc} [{key} = {value!s}]") from exc
+    if name is None:
+        raise ProjectConfigError(f"{key} must be a known profile name (got null)")
+    return name
+
+
+def _trio_profile(value: object, source: Path | None = None, trio: object = None) -> str | None:
+    """easybutt0n-440: a queue trio's mcp_profile, read through the ONE parser.
+    A missing/null field is unset; anything else is a known name or a refusal
+    naming the trio -- never trimmed, never blank-as-unset."""
+    from .mcp_profiles import parse_profile_value
+
+    return parse_profile_value(
+        "trio", value, source=f"project config queue trio {trio!r} mcp_profile", project_config_path=source
+    )
 
 
 def _string(value: Any, name: str) -> str:

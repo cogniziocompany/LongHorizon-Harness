@@ -14,6 +14,7 @@ fleet registry as ``maxConcurrentRuns``.  The tighter of the two wins.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import logging
@@ -54,7 +55,12 @@ from .restart_recovery import (
 from .settings_store import SettingsStore, active_runtime, open_from_environment, trio_role_overrides
 from .run_event_types import assert_event_type_is_not_reserved
 from .supervisor.lifecycle import ACTIVE_STATUSES, TERMINAL_STATUSES, canonical_lifecycle_status
-from .supervisor.service import _ROLE_KEYS, auditor_read_only_violation
+from .supervisor.service import (
+    _ROLE_KEYS,
+    auditor_read_only_violation,
+    is_profile_refusal,
+    role_profile_refusal,
+)
 from .workspace_guard import (
     WorkspaceBaseError,
     prepare_workspace_base,
@@ -314,6 +320,17 @@ _NON_RETRYABLE_CAUSE_SIGNATURES = (
     # same refusal on the same node, so the entry stays failed instead of
     # burning attempts on a retry that cannot succeed.
     "launch_refused:",
+    # MCP-profile refusals (easybutt0n-440, fail closed): an unknown /
+    # typo'd / wrong-case profile name, or an auditor on a non-read-only
+    # profile.  Both are trio configuration a retry cannot fix, and the
+    # retry would re-request the same bad name -- permanent, no successor.
+    "refusing unknown mcp_profile",
+    # easybutt0n-440 (PR 286 review, B1/B2): the ONE parser's other
+    # refusals -- a padded name, a blank, a non-string -- are the same kind
+    # of configuration a retry cannot fix.
+    "refusing mcp_profile",
+    "refusing project mcp profile name",
+    "refusing user mcp profile name",
 )
 
 # Failure cause recorded on a launched entry whose run the launcher stopped for
@@ -694,6 +711,133 @@ def _trio_role_overrides(trio: dict[str, Any]) -> dict[str, dict[str, str]]:
     return overrides
 
 
+def _profile_set(value: object, *, source: str = "queue trio mcp_profile", roles: str = "trio") -> str | None:
+    """Parse a trio/profile value through the ONE parser, or None when unset.
+
+    easybutt0n-440 (PR 286 review, B1/B2): the value goes through
+    ``mcp_profiles.parse_profile_value`` -- a padded name, a blank string, a
+    list, a number or a boolean is a REFUSAL (``ValueError``), never trimmed
+    and never read as "not set".  Only a missing field (``None`` here) is
+    unset.  The literal ``default`` is a known name the caller treats as "no
+    trio-level override": the trio explicitly wrote ``default`` and the run
+    gets the built-in ``default`` -- the same role specs, reservation and
+    worker command it produced before the profile round-trip existed.  That is
+    an explicit choice, not a fall-through: nothing else lands there.
+    """
+    from .mcp_profiles import _UNSET, parse_profile_value
+
+    if value is None:
+        value = _UNSET
+    name = parse_profile_value(roles, value, source=source)
+    if name is None or name == "default":
+        return None
+    return name
+
+
+def launcher_known_profile_names() -> tuple[str, ...]:
+    """The profile names the LAUNCHER checks against (easybutt0n-440, B5).
+
+    The SAME source the worker resolves against: ``mcp_profiles.known_profile_names``,
+    which reads built-ins, user profiles and the project config through the one
+    ``resolve_run_config_path`` (``LH_HARNESS_PROJECT_CONFIG`` included).
+    """
+    from .mcp_profiles import known_profile_names
+
+    return known_profile_names()
+
+
+def project_config_profile_source() -> str:
+    """Human-readable name of the project config both sides read (B5 refusals)."""
+    from .mcp_profiles import project_config_source
+
+    return project_config_source()
+
+
+def _refusal_requested_name(refusal: str) -> str | None:
+    """The profile name an unknown-name refusal text carries, or None.
+
+    The parser's own wording is ``refusing unknown mcp_profile <repr> for role
+    ...``; the name is the first ``repr`` after that fixed prefix.  Only the
+    parser's unknown-name wording qualifies (``_UNKNOWN_REFUSAL_MARKER``).
+    """
+    from .mcp_profiles import _UNKNOWN_REFUSAL_MARKER
+
+    if _UNKNOWN_REFUSAL_MARKER not in refusal:
+        return None
+    prefix = "refusing unknown mcp_profile "
+    start = refusal.find(prefix)
+    if start < 0:
+        return None
+    start += len(prefix)
+    end = refusal.find(" for role ", start)
+    if end < 0:
+        return None
+    try:
+        name = ast.literal_eval(refusal[start:end])
+    except (ValueError, SyntaxError):
+        return None
+    return name if isinstance(name, str) else None
+
+
+def profile_refusal_naming_both_sources(
+    refusal: str,
+    *,
+    workspace: str | Path,
+    runs_root: str | Path | None,
+) -> str:
+    """A launcher profile refusal, naming BOTH config sources when they differ (B5).
+
+    easybutt0n-440 (PR 286 review, B5): the launcher and the worker read the
+    known names from the SAME accessor, but the project config that accessor
+    resolves is process-relative (cwd + ``--runs-root``), so the two processes
+    can still resolve two files.  When the launcher refused a name as unknown
+    while the worker -- resolving under ITS cwd (the task workspace) and ITS
+    ``--runs-root`` -- would know it, the refusal names the launcher's source
+    AND the worker's source, each with its known set (``mcp_profiles.
+    source_differ_refusal``).  Every other refusal (padded, blank, mistyped,
+    unknown on both sides) is returned unchanged.  Nothing is spawned: the
+    worker's view is computed, not asked.
+    """
+    from .mcp_profiles import (
+        known_profile_names,
+        project_config_source,
+        source_differ_refusal,
+        worker_known_profile_names,
+        worker_project_config_source,
+    )
+
+    name = _refusal_requested_name(refusal)
+    if name is None:
+        return refusal
+    return source_differ_refusal(
+        refusal,
+        name,
+        launcher_names=known_profile_names(),
+        worker_names=worker_known_profile_names(workspace, runs_root),
+        launcher_source=project_config_source(),
+        worker_source=worker_project_config_source(workspace, runs_root),
+    )
+
+
+def _trio_is_all_none(trio: dict[str, Any]) -> bool:
+    """True when every role a launch of ``trio`` binds resolves to ``none``.
+
+    easybutt0n-440 item 3: the same per-role precedence the role specs use
+    (``_role_configs``) -- manager/executor take ``mcp_profile``, the
+    auditor takes ``auditor_mcp_profile`` when set, else ``mcp_profile``.
+    "Not set" on any role means the worker's default (a tools-bearing
+    profile), so such a trio is NOT all-none.
+    """
+    run_profile = _profile_set(trio.get("mcp_profile"))
+    auditor_profile = _profile_set(trio.get("auditor_mcp_profile")) or run_profile
+    return run_profile == "none" and auditor_profile == "none"
+
+
+def _is_quota_cause(cause: str) -> bool:
+    """True for the provider quota / rate-limit causes the fallback route serves."""
+    return _classify_failure_cause(cause) in _BACKOFF_CAUSES
+
+
 def _role_configs(
     agent: str,
     model: str | None,
@@ -705,16 +849,26 @@ def _role_configs(
 
     A None model must be omitted, not stringified: the worker command would
     render ``--<role>-model=None`` and the run dies on its reservation check
-    (cutover 168, 2026-09-23). MCP profiles are deliberately NOT put in role
-    specs: the worker rebuilds its roles from agent/model/reasoning_effort
-    only (cli._public_role_configs_from_args), so a spec carrying
-    mcp_profile can never equal its reservation and every run dies at
-    start. Runs therefore take the service's per-role default profiles, as
-    POST /api/runs launches always have. The profile arguments are accepted
-    and ignored until the worker round-trips them.
+    (cutover 168, 2026-09-23).
+
+    easybutt0n-440: the trio's ``mcp_profile`` is carried per role. The
+    supervisor writes it into the reservation (``control/owner.json``) and
+    emits ``--<role>-mcp-profile=<name>`` on the worker command, and the worker
+    rebuilds the same field from that flag
+    (``cli._public_role_configs_from_args``), so the reservation check passes
+    and the profile is applied. Precedence per role: manager/executor use
+    ``mcp_profile``; the auditor uses ``auditor_mcp_profile`` when set, else
+    ``mcp_profile`` when the trio sets one, else today's default (no field).
+    An unset profile adds no field anywhere, so a default trio stays
+    byte-identical to before the profile round-trip existed.
     """
-    del mcp_profile, auditor_mcp_profile
     overrides = role_overrides or {}
+    # easybutt0n-440 (PR 286 review, B1/B2): the refusal names the ROLE(S) the
+    # value would have reached -- the trio profile lands on manager and
+    # executor, the auditor profile on the auditor -- so the operator reads on
+    # the entry which role was misconfigured, exactly as a per-role refusal does.
+    run_profile = _profile_set(mcp_profile, roles="manager, executor, auditor")
+    auditor_profile = _profile_set(auditor_mcp_profile, source="queue trio auditor_mcp_profile", roles="auditor") or run_profile
     configs: dict[str, dict[str, str]] = {}
     for role in _launch_role_keys():
         role_override = overrides.get(role, {})
@@ -722,6 +876,9 @@ def _role_configs(
         role_model = role_override.get("model") or model
         if role_model:
             spec["model"] = role_model
+        profile = auditor_profile if role == "auditor" else run_profile
+        if profile:
+            spec["mcp_profile"] = profile
         configs[role] = spec
     return configs
 
@@ -764,14 +921,12 @@ def _launch_role_configs(
     ``create_run`` writes into the reservation ``control/owner.json`` -- the
     run record -- which nothing rewrites after launch, so the launch is also
     the lock: a running run keeps exactly the model/roles it started with.
-    ``mcp_profile`` pins are dropped for the same reason ``_role_configs``
-    never emits the trio's profile: the worker rebuilds its roles from
-    agent/model/reasoning_effort only
-    (``cli._public_role_configs_from_args``), so a spec carrying mcp_profile
-    can never equal its reservation and the run would die at start.  The
-    auditor read-only rule on the pins was already enforced at enqueue/edit
-    through the same normalizer, and queue runs take the service's per-role
-    default profiles exactly like the legacy trio path.
+    ``mcp_profile`` pins are dropped from the overlay (only agent/model/
+    reasoning_effort are pinned), so the trio-level profile that
+    ``_role_configs`` put on the base spec flows through unchanged;
+    easybutt0n-440 round-trips that field through the reservation and the
+    worker's ``--<role>-mcp-profile`` flag.  The auditor read-only rule on the
+    pins was already enforced at enqueue/edit through the same normalizer.
     """
 
     configs = _role_configs(agent, model, mcp_profile, auditor_mcp_profile, role_overrides=role_overrides)
@@ -798,6 +953,42 @@ def _launch_role_configs(
             merged.update(spec)
             configs[role] = merged
     return configs
+
+
+def queue_entry_role_profiles(
+    entry: QueueEntry,
+    trios: dict[str, Any],
+) -> dict[str, dict[str, str]] | None:
+    """The per-role MCP profile pins a launch of ``entry`` would carry, or None.
+
+    easybutt0n-440 (PR 286 review, B-2).  The resume side of the launcher's
+    own launch rule: the SAME ``_role_configs`` precedence ``_launch`` uses
+    (manager/executor take the trio's ``mcp_profile``, the auditor takes
+    ``auditor_mcp_profile`` when set, else it; the trio's per-role agent/model
+    overrides ride along), run over the merged trios the launcher holds THIS
+    pass, so "the entry's profile" means exactly what launching that entry now
+    would put on the run.  Only the ``mcp_profile`` field is kept, per role.
+
+    Returns None when the entry's trio names no profile (an old entry, a null
+    trio profile, the literal ``default`` = the built-in default, or a trio
+    that is not configured) -- "the entry names none".  A padded, blank,
+    wrongly typed or unknown trio profile is the ONE parser's ``ValueError``
+    (``_profile_set``), exactly as a launch of that entry would refuse it.
+    """
+    trio = trios.get(getattr(entry, "trio", "")) if isinstance(trios, dict) else None
+    if not isinstance(trio, dict):
+        return None
+    specs = _role_configs(
+        str(trio.get("agent") or "codex"),
+        trio.get("model"),
+        trio.get("mcp_profile"),
+        trio.get("auditor_mcp_profile"),
+        role_overrides=_trio_role_overrides(trio),
+    )
+    pins: dict[str, dict[str, str]] = {
+        role: {"mcp_profile": spec["mcp_profile"]} for role, spec in specs.items() if spec.get("mcp_profile")
+    }
+    return pins or None
 
 
 def _now() -> float:
@@ -1145,10 +1336,24 @@ class Launcher:
             if not agent:
                 continue
             base_spec = trios.get(name) or {}
+            # easybutt0n-440 (PR 286 review, B1/B2): a settings-DB trio row's
+            # profile is a WRITTEN value: through the ONE parser, never trimmed
+            # here.  A refusal is logged and the bootstrap config is kept for
+            # this pass (the row is not silently renamed onto another profile);
+            # the admin surface that wrote it refuses the same value on write.
+            try:
+                from .mcp_profiles import _UNSET, parse_profile_value
+
+                row_profile = parse_profile_value(
+                    "trio", row.get("mcp_profile", _UNSET), source=f"settings queue trio {name!r} mcp_profile"
+                )
+            except ValueError as exc:
+                logger.warning("settings queue trio %s refused; keeping bootstrap config: %s", name, exc)
+                continue
             trios[name] = {
                 "agent": agent,
                 "model": str(row.get("model") or "").strip() or None,
-                "mcp_profile": str(row.get("mcp_profile") or "").strip() or None,
+                "mcp_profile": row_profile,
                 # queue_trio has no auditor column; keep the file binding.
                 "auditor_mcp_profile": base_spec.get("auditor_mcp_profile"),
             }
@@ -1177,20 +1382,37 @@ class Launcher:
     def _project_role_mcp_profile(role: str) -> str | None:
         """Return ``[run.roles.<role>] mcp_profile`` from the project config.
 
-        The same cwd-relative path ``_load_project_queue_config`` already
-        resolves; unreadable/missing config reads as unset.  Task 234: the
-        pre-burn auditor check honours this binding so a deployment can fix
-        the auditor's profile in config without touching the trio profiles.
+        easybutt0n-440 (PR 286 review, B5): read from the SAME project config
+        the worker reads -- ``config.resolve_run_config_path()``, so
+        ``LH_HARNESS_PROJECT_CONFIG`` and the node-level file are honoured
+        exactly as the worker's argparse defaults honour them.  Before, this
+        hard-coded ``./.lh-harness/config.toml`` and silently ignored the
+        explicit variable.  Task 234: the pre-burn auditor check honours this
+        binding so a deployment can fix the auditor's profile in config
+        without touching the trio profiles.
+
+        The value read here is the name ``config._profile_name`` already
+        passed through the ONE parser (``load_run_defaults`` refuses a padded,
+        blank, wrongly typed or unknown ``[run.roles.<role>] mcp_profile``
+        with a ``ProjectConfigError`` naming the key).  That refusal
+        propagates -- it is never turned into "unset" here (B4); ``_launch``
+        catches it and fails the entry permanently before anything starts.
+        A missing key reads as unset.  Only a config that cannot be read at
+        all reads as unset.
         """
 
+        from .config import ProjectConfigError, resolve_run_config_path
+
         try:
-            project = load_run_defaults(PROJECT_CONFIG_PATH)
+            project = load_run_defaults(resolve_run_config_path())
+        except ProjectConfigError:
+            raise
         except Exception:
             return None
         value = project.get(f"{role}_mcp_profile")
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-        return None
+        if value is None or not isinstance(value, str):
+            return None
+        return value
 
     @property
     def stall_fired(self) -> bool:
@@ -2353,10 +2575,26 @@ class Launcher:
         # exactly the model/roles it started with.
         model = _entry_model_override(entry) or trio.get("model")
         mcp_profile = trio.get("mcp_profile")
-        role_configs = _launch_role_configs(
-            entry, agent, model, mcp_profile, trio.get("auditor_mcp_profile"),
-            role_overrides=_trio_role_overrides(trio),
-        )
+        # easybutt0n-440 (PR 286 review, B1/B2/B4): the trio's own profile
+        # values and the project-config auditor profile go through the ONE
+        # parser (``_profile_set`` / ``config._profile_name``), and a refusal
+        # there -- a padded, blank, wrongly typed or unknown name -- is a
+        # profile refusal like the unknown-name one below: it FAILS the entry
+        # permanently with the reason, before anything is reserved or started.
+        # Caught HERE, inside ``_launch``'s handled path, so the terminal
+        # status is exactly the one the unknown-name refusal has always
+        # produced (``failed``), never an exception escaping the pass and
+        # leaving the entry ``pending`` forever.
+        try:
+            role_configs = _launch_role_configs(
+                entry, agent, model, mcp_profile, trio.get("auditor_mcp_profile"),
+                role_overrides=_trio_role_overrides(trio),
+            )
+        except ValueError as exc:
+            # easybutt0n-440 (B5): when the name is unknown HERE but known to
+            # the worker's config source, the refusal names both sources.
+            self._fail_permanently(entry, self._profile_refusal_text(entry, str(exc)))
+            return False
         run_id: str | None = None
         # Eligibility guard, pre-burn (task 234): a role/profile combination
         # the supervisor would reject (auditor with a non-read-only MCP
@@ -2375,12 +2613,59 @@ class Launcher:
         # appends the clear refusal to skip_reasons; ``mark_failed`` is never
         # reached.
         auditor_spec: dict[str, str] = dict(role_configs["auditor"])
+        # The trio's own auditor profile for the read-only check below -- the
+        # same value the specs were built from.  By now it has passed the ONE
+        # parser (a padded, blank, wrongly typed or unknown one already FAILED
+        # the entry permanently above), so what reaches ``auditor_spec`` is a
+        # known name; the literal ``default`` is kept as written so the
+        # read-only rule sees exactly what it saw before (``default`` carries
+        # tools -> the auditor check refuses it, as on base).
         auditor_mcp_profile = trio.get("auditor_mcp_profile") or mcp_profile
-        config_auditor_profile = self._project_role_mcp_profile("auditor")
+        # easybutt0n-440 (PR 286 review, B4): the PROJECT-CONFIG auditor profile
+        # is read and checked HERE, before anything starts, like every other
+        # role.  A padded, blank, wrongly typed or unknown name in
+        # ``[run.roles.auditor] mcp_profile`` is the parser's refusal raised
+        # by ``config._profile_name`` (a ``ProjectConfigError``): it FAILS the
+        # entry permanently with the reason instead of reading as unset and
+        # launching (the round-3 gap), and instead of escaping the pass.
+        try:
+            config_auditor_profile = self._project_role_mcp_profile("auditor")
+        except ValueError as exc:
+            self._fail_permanently(entry, str(exc))
+            return False
         if config_auditor_profile:
             auditor_spec["mcp_profile"] = config_auditor_profile
         elif auditor_mcp_profile:
-            auditor_spec["mcp_profile"] = str(auditor_mcp_profile).strip()
+            auditor_spec["mcp_profile"] = str(auditor_mcp_profile)
+        # easybutt0n-440 (PR 286 review, CHANGES): FAIL CLOSED on the MCP
+        # profile.  A profile name requested for ANY role -- manager,
+        # executor or auditor -- that is not a known profile (typo, wrong
+        # case, removed) is refused HERE, before a run is reserved, instead
+        # of being renamed to the built-in ``default`` / ``audit`` by the
+        # resolver.  A quiet fallback to a profile with tools is the worst
+        # failure for a trio that reads confidential client documents.
+        # The check runs over the same role specs ``create_run`` will
+        # normalise, so what is refused here is exactly what the supervisor
+        # would raise.  Terminal, like the agent preflight refusal below: a
+        # successor would re-request the identical name and hit the identical
+        # refusal, so the entry FAILS with the reason on the entry and in a
+        # service event, and no attempt is burned on a retry.
+        profile_refusal = role_profile_refusal(role_configs, agent=agent, model=model, mcp_profile=None)
+        # easybutt0n-440 (PR 286 review, B4): the PROJECT-CONFIG auditor profile
+        # is checked here too, BEFORE anything starts, like every other role --
+        # over the same spec the read-only check below already resolves.  And
+        # EVERY profile refusal counts (``is_profile_refusal``), not only the
+        # unknown-name wording: a padded, blank or mistyped profile in the
+        # project config is refused here, never launched.
+        if profile_refusal is None and config_auditor_profile is not None:
+            profile_refusal = role_profile_refusal(
+                {"auditor": auditor_spec}, agent=agent, model=model, mcp_profile=None
+            )
+        if profile_refusal is not None and is_profile_refusal(profile_refusal):
+            # easybutt0n-440 (B5): name BOTH config sources when the launcher
+            # refused a name the worker's source would accept.
+            self._fail_permanently(entry, self._profile_refusal_text(entry, profile_refusal))
+            return False
         refusal = auditor_read_only_violation(
             {"auditor": auditor_spec},
             agent=agent,
@@ -2609,18 +2894,36 @@ class Launcher:
             if lifecycle not in ACTIVE_STATUSES and lifecycle != "starting":
                 # Roll back to pending so a later tick can retry after the
                 # failure reason is surfaced.
-                self.queue_store.record_skip(
-                    entry.queue_id,
-                    f"worker exited before launch confirmed: {status.get('status') or 'unknown'}",
-                )
-                # record_skip only appends a reason while status is pending.
-                # If the mark_launched already changed status, force it back.
+                # easybutt0n-440 (PR 286 review, h.2): when the worker itself
+                # refused -- the profile refusal it raised at start is the
+                # run's ``failure_reason`` -- THAT reason is what the queue
+                # entry shows, not only the bare exit line: the operator
+                # reads on the entry why the worker would not start.
+                failure_reason = str(status.get("failure_reason") or "").strip()
+                if failure_reason:
+                    skip_reason = (
+                        f"worker exited before launch confirmed: {status.get('status') or 'unknown'}; "
+                        f"worker refused: {failure_reason[:_MAX_REASON_LEN]}"
+                    )
+                else:
+                    skip_reason = f"worker exited before launch confirmed: {status.get('status') or 'unknown'}"
+                # Roll back to pending FIRST, then record the reason.
+                # ``record_skip`` only appends while the entry is pending or
+                # failed; after ``mark_launched`` the entry is ``launched``, so
+                # recording before the rollback dropped the reason on the
+                # floor and the entry came back pending with nothing said
+                # (easybutt0n-440, PR 286 review h.2).  The rollback itself
+                # is exactly the one that ran before.
                 reverted = self.queue_store.get(entry.queue_id)
                 if reverted is not None and reverted.status != "pending":
                     reverted.status = "pending"
                     reverted.run_id = None
                     reverted.launched_at = None
                     self.queue_store.update(reverted)
+                updated = self.queue_store.record_skip(entry.queue_id, skip_reason)
+                if updated is not None:
+                    updated.last_checked_at = _now()
+                    self.queue_store.update(updated)
                 return False
         self._emit_run_event(
             run_id,
@@ -2644,6 +2947,54 @@ class Launcher:
         return True
 
     def _skip(self, entry: QueueEntry, reason: str) -> None:
+        updated = self.queue_store.record_skip(entry.queue_id, reason)
+        self._emit_service_event(
+            "queue.skipped",
+            {
+                "queue_id": entry.queue_id,
+                "trio": entry.trio,
+                "workspace": entry.workspace,
+                "reason": reason,
+            },
+        )
+        if updated is not None:
+            updated.last_checked_at = _now()
+            self.queue_store.update(updated)
+
+    def _profile_refusal_text(self, entry: QueueEntry, refusal: str) -> str:
+        """``refusal``, naming both config sources when launcher and worker differ (B5).
+
+        The worker's view is computed from the two inputs the supervisor
+        spawns it with -- ``cwd=<entry.workspace resolved>`` and
+        ``--runs-root=<the supervisor's runs root>`` -- so the composed text
+        names the sources the real worker would read.  Any failure to compute
+        it (no ``runs_root`` on the supervisor, an unreadable workspace)
+        returns the original refusal unchanged: the refusal itself is never
+        lost, only the extra naming is.
+        """
+        try:
+            runs_root = getattr(self.supervisor, "runs_root", None)
+            workspace = _normalize_workspace(entry.workspace)
+            return profile_refusal_naming_both_sources(refusal, workspace=workspace, runs_root=runs_root)
+        except Exception:  # noqa: BLE001 - the refusal stands; only the naming is extra
+            return refusal
+
+    def _fail_permanently(self, entry: QueueEntry, reason: str) -> None:
+        """Fail ``entry`` for a configuration refusal a retry cannot fix.
+
+        easybutt0n-440: the pre-burn MCP-profile refusal (an unknown profile
+        name for any role).  Same shape as the pre-spawn agent refusal in
+        ``_launch``: the entry FAILS (no successor -- a retry would re-request
+        the identical name and hit the identical refusal), and the ONE reason
+        text lands in all three places an operator reads: the entry's
+        ``reason``, its ``skip_reasons``, and a ``queue.skipped`` service
+        event.  Nothing is spawned and no run is reserved.
+        """
+        reason = reason[:_MAX_REASON_LEN]
+        updated = self.queue_store.mark_failed(entry.queue_id, reason)
+        # ``record_skip`` re-reads the entry, so ITS return value is the
+        # freshest one -- it carries both the failure reason and the appended
+        # skip reason.  Writing back an older copy would drop the skip reason.
         updated = self.queue_store.record_skip(entry.queue_id, reason)
         self._emit_service_event(
             "queue.skipped",
@@ -2882,6 +3233,53 @@ class Launcher:
             return None
         return target
 
+    def _fallback_leaves_none_reason(self, entry: QueueEntry, cause: str) -> str | None:
+        """Why the configured quota fallback for ``entry`` is refused, or None.
+
+        easybutt0n-440 (PR 286 review, CHANGES), item 3: a quota fallback
+        must never move an entry from a trio whose every role is ``none`` to
+        a trio where ANY role is not ``none``.  ``_quota_route`` already
+        declines that hop (it compares the profile fields), but silently --
+        the operator saw a successor waiting on a bare provider backoff and
+        nothing about the refused route.  This names it: the source and the
+        target trio and ``none``.  Only a ``none``-trio source is protected;
+        any other pair keeps today's silent decline.
+
+        easybutt0n-440 (PR 286 review 7969331585, N1 / d3): the configured
+        fallback may name a trio that is not defined at all.  ``_quota_route``
+        declines that hop too (``not dest``), equally silently, so the entry
+        stayed on its ``none`` trio -- correct -- while the operator was told
+        nothing about the missing destination.  For a ``none`` source that is
+        named here through the SAME record (reason text on the entry and its
+        successor, ``queue.fallback_refused`` event): the fallback, the
+        undefined destination and ``none``.  The route itself is unchanged.
+        """
+        if not _is_quota_cause(cause):
+            return None
+        capacity = self._config.get("capacity", {}) if isinstance(self._config, dict) else {}
+        routes = capacity.get("quota_fallbacks")
+        target = routes.get(entry.trio) if isinstance(routes, dict) else None
+        if not isinstance(target, str) or not target or target == entry.trio:
+            return None
+        trios = self._config.get("trios", {})
+        source, dest = trios.get(entry.trio), trios.get(target)
+        if not source:
+            return None
+        if not dest:
+            if not _trio_is_all_none(source):
+                return None
+            return (
+                f"quota fallback {entry.trio} -> {target} refused: the fallback trio is not defined "
+                f"(no such trio in the queue configuration) and the entry runs on mcp_profile none, "
+                f"which is never moved to an undefined trio; the entry stays on {entry.trio}"
+            )
+        if not _trio_is_all_none(source) or _trio_is_all_none(dest):
+            return None
+        return (
+            f"quota fallback {entry.trio} -> {target} refused: the entry runs on mcp_profile none "
+            f"and the fallback trio has a role that is not none; the entry stays on {entry.trio}"
+        )
+
     def _handle_retry(self, failed_entry: QueueEntry, cause: str) -> None:
         """Create a successor entry for a retryably-failed entry.
 
@@ -2893,6 +3291,15 @@ class Launcher:
         try:
             backoff = self._quota_backoff(failed_entry, cause)
             target = self._quota_route(failed_entry, backoff[1]) if backoff else None
+            # easybutt0n-440 item 3: the hop was configured but is refused
+            # because it would leave ``none``.  No new state: the retry
+            # proceeds exactly as today (same trio, provider backoff), but
+            # the refusal is NAMED on the failed entry, on the waiting
+            # successor and in the requeue event, so the operator sees WHY
+            # the entry is not on the fallback trio.  The route is consulted
+            # again on every later retry of this lineage and declines the
+            # same way each time -- nothing ever lands on the tools trio.
+            fallback_refusal = None if target else self._fallback_leaves_none_reason(failed_entry, backoff[1] if backoff else cause)
             if target:
                 backoff = None
                 successor = self.queue_store.requeue(
@@ -2910,6 +3317,20 @@ class Launcher:
                     not_before=backoff[0],
                     wait_reason=backoff[1],
                 )
+            if fallback_refusal:
+                self.queue_store.record_skip(failed_entry.queue_id, fallback_refusal)
+                if successor is not None:
+                    self.queue_store.record_skip(successor.queue_id, fallback_refusal)
+                self._emit_service_event(
+                    "queue.fallback_refused",
+                    {
+                        "queue_id": failed_entry.queue_id,
+                        "trio": failed_entry.trio,
+                        "fallback_trio": self._config.get("capacity", {}).get("quota_fallbacks", {}).get(failed_entry.trio),
+                        "successor": successor.queue_id if successor is not None else None,
+                        "reason": fallback_refusal,
+                    },
+                )
             if successor is not None:
                 # Emit queue.requeued event
                 payload: dict[str, Any] = {
@@ -2920,6 +3341,8 @@ class Launcher:
                 }
                 if target:
                     payload.update(from_trio=failed_entry.trio, to_trio=target)
+                if fallback_refusal:
+                    payload["fallback_refused"] = fallback_refusal
                 if backoff is not None:
                     payload["not_before"] = backoff[0]
                     payload["not_before_utc"] = _format_utc(backoff[0])
