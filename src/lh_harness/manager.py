@@ -2943,39 +2943,41 @@ def _native_scope(task: str) -> dict[str, Any]:
     }
 
 
-def _native_triple(id_key: str, identity: str, sequence: int, digest: str) -> dict[str, Any]:
-    """One trusted ``{id, sequence, digest}`` triple.
-
-    The base names its identity under ``checkpoint_id`` and the terminal under
-    ``delta_id``; the terminal is compared by whole-dict equality, so it must
-    carry no extra key.
-    """
-
-    return {id_key: identity, "sequence": sequence, "digest": digest}
-
-
 def _native_handoff_document(
     scope: dict[str, Any],
-    expected_base: dict[str, Any],
-    expected_terminal: dict[str, Any],
+    base_document: dict[str, Any],
+    terminal_id: str,
+    terminal_sequence: int,
+    terminal_digest: str,
 ) -> dict[str, Any]:
     """Render the sealed handoff by hand.
 
     ``TrustedHandoff`` has no ``as_document()``, so it is written out literally
-    in the order and spelling ``from_document`` reads.  It carries no
-    ``config_in_force``: the native handoff does not bind retention yet.
+    in the order and spelling ``from_document`` reads.  The base document is
+    the authority for the base triple; the terminal names its identity under
+    ``delta_id`` and is compared by whole-dict equality, so it carries no extra
+    key.  The handoff binds no ``config_in_force``: the native handoff does
+    not bind retention yet.
     """
 
     from .checkpoint import SCHEMA_ID
 
     return {
         "schema": SCHEMA_ID,
-        "scope": dict(scope),
+        "scope": scope,
         "required_state_schemas": {
             key: dict(value) for key, value in NATIVE_STATE_SCHEMAS.items()
         },
-        "expected_base": dict(expected_base),
-        "expected_terminal": dict(expected_terminal),
+        "expected_base": {
+            "checkpoint_id": base_document["checkpoint_id"],
+            "sequence": base_document.get("sequence", 0),
+            "digest": base_document["digest"],
+        },
+        "expected_terminal": {
+            "delta_id": terminal_id,
+            "sequence": terminal_sequence,
+            "digest": terminal_digest,
+        },
     }
 
 
@@ -3056,9 +3058,7 @@ def _write_native_base(role_dir: Path, task: str) -> dict[str, Any]:
     ).with_digest()
     base_document = base.as_document()
     handoff_document = _native_handoff_document(
-        scope,
-        _native_triple("checkpoint_id", base.checkpoint_id, base.sequence, base.digest),
-        _native_triple("delta_id", base.checkpoint_id, 0, base.digest),
+        scope, base_document, base.checkpoint_id, 0, base.digest
     )
     # The producer's self-check: the zero-delta chain must validate against
     # the handoff it is about to seal.
@@ -3087,9 +3087,11 @@ def _append_native_delta(role_dir: Path, record: ManagedRound) -> dict[str, Any]
         for key in ("tenant_id", "task_id", "policy_revision")
         if key in base_document
     }
+    # The predecessor is the last link of the chain; the deltas are ordered by
+    # sequence, and the log is append-only, so the last one is the last link.
     previous_id = base_document["checkpoint_id"]
     previous_digest = base_document["digest"]
-    for delta in deltas:
+    for delta in sorted(deltas, key=lambda item: item.get("sequence", 0)):
         if isinstance(delta.get("delta_id"), str):
             previous_id = delta["delta_id"]
             digest = delta.get("digest")
@@ -3109,14 +3111,7 @@ def _append_native_delta(role_dir: Path, record: ManagedRound) -> dict[str, Any]
     # The base triple names the base that is on disk; the terminal triple
     # names the delta just appended.
     handoff_document = _native_handoff_document(
-        scope,
-        _native_triple(
-            "checkpoint_id",
-            base_document["checkpoint_id"],
-            base_document.get("sequence", 0),
-            base_document["digest"],
-        ),
-        _native_triple("delta_id", delta.delta_id, delta.sequence, delta.digest),
+        scope, base_document, delta.delta_id, delta.sequence, delta.digest
     )
     _native_write_json(scope_dir / "handoff.json", handoff_document)
     return delta_document
@@ -3135,8 +3130,7 @@ def _native_chain_rounds(deltas: list[dict[str, Any]]) -> list[ManagedRound]:
         changes = delta.get("changes")
         if not isinstance(changes, dict):
             continue
-        for key in sorted(changes):
-            payload = changes.get(key)
+        for key, payload in sorted(changes.items()):
             if key.startswith("round_") and isinstance(payload, dict):
                 rebuilt.append(_managed_round_from_dict(payload))
     rebuilt.sort(key=lambda item: item.round_index)
