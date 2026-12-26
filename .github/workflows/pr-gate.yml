@@ -87,6 +87,7 @@ jobs:
           LH_HARNESS_DB_URL="$server/lhh_queue" python -m pytest -p no:cacheprovider -q -rsx \
             --junitxml=.pr-gate/pg-queue-junit.xml \
             tests/webapi/test_pg_queue.py tests/webapi/test_pg_queue_retry_columns.py tests/webapi/test_queue_requeue_once.py \
+            tests/webapi/test_launcher_retry_owed.py \
             tests/webapi/test_pg_queue_task_overrides.py tests/webapi/test_pg_queue_requeue_finish_policy.py \
             tests/webapi/test_enqueue_contract.py tests/webapi/test_queue_gtm_manager.py tests/webapi/test_work_origin.py
           if grep -l 'type="pytest.skip"' .pr-gate/pg-*-junit.xml; then

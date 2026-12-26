@@ -1129,6 +1129,13 @@ def _open_settings_store() -> SettingsStore | None:
         return None
 
 
+# easybutt0n-176: an entry is marked failed BEFORE its successor is asked for.  When
+# the store cannot answer then, a busy enqueue lock or a lost database, the entry
+# keeps one of these notes and a later pass makes the successor.
+_RETRY_OWED = "retry owed: "
+_RECOVERY_OWED = "recovery owed: "
+
+
 class Launcher:
     """Poll the queue and launch eligible entries through the supervisor."""
 
@@ -1524,6 +1531,7 @@ class Launcher:
         self._refresh_queue_config()
         entries = self.queue_store.list()
         active = self._active_runs()
+        self._settle_owed_successors(entries)
         self._update_launched_entries(active)
         # Contention visibility is warn-only.  A git failure must never abort
         # the launch pass, so the bare except is deliberate.
@@ -1667,6 +1675,36 @@ class Launcher:
 
         entry = self.queue_store.get(queue_id)
         return entry is not None and entry.status == "launched"
+
+    def _owe_successor(self, failed_entry: QueueEntry, note: str, exc: Exception) -> None:
+        """Keep on the entry itself that its successor is still to be made."""
+        self._owed_again = True
+        if not (failed_entry.skip_reasons and failed_entry.skip_reasons[-1] == note):
+            # On the object of the caller: it writes this entry once more.
+            failed_entry.skip_reasons.append(note)
+            self.queue_store.update(failed_entry)
+        self._emit_service_event(
+            "queue.requeue_deferred",
+            {"queue_id": failed_entry.queue_id, "error": str(exc)[:200]},
+        )
+
+    def _settle_owed_successors(self, entries: list[QueueEntry]) -> None:
+        """Make the successors an earlier pass could not; stop at the first refusal."""
+        for entry in entries:
+            note = entry.skip_reasons[-1] if entry.status == "failed" and entry.skip_reasons else ""
+            if not note.startswith((_RETRY_OWED, _RECOVERY_OWED)):
+                continue
+            self._owed_again = False
+            if note.startswith(_RETRY_OWED):
+                self._handle_retry(entry, note[len(_RETRY_OWED):])
+            else:
+                self._recover_interrupted_run(entry, entry, self.supervisor.status(str(entry.run_id or "")))
+            if self._owed_again:
+                return  # the store is still busy: the next pass asks again
+            current = self.queue_store.get(entry.queue_id)
+            if current is not None:
+                current.skip_reasons.append("owed successor settled")
+                self.queue_store.update(current)
 
     def _update_launched_entries(
         self, active: dict[str, dict[str, Any]]
@@ -1954,6 +1992,9 @@ class Launcher:
                 "queue.requeue_error",
                 {"queue_id": failed_entry.queue_id, "error": str(exc)[:200]},
             )
+            return None
+        except Exception as exc:  # noqa: BLE001 - busy lock or lost store: not a refusal
+            self._owe_successor(failed_entry, _RECOVERY_OWED + INTERRUPTED_BY_RESTART, exc)
             return None
         if successor is None:
             return None
@@ -3360,6 +3401,8 @@ class Launcher:
                     "error": str(exc)[:200],
                 },
             )
+        except Exception as exc:  # noqa: BLE001 - busy lock or lost store: not a refusal
+            self._owe_successor(failed_entry, _RETRY_OWED + cause, exc)
 
     def _append_jsonl(self, path: Path, record: dict[str, Any]) -> None:
         line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
