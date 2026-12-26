@@ -2504,7 +2504,14 @@ class QueueStore:
             arg_digest=entry.arg_digest,  # easybutt0n-176: a retry is the SAME work
         )
 
-        self._write(successor)
+        # easybutt0n-176: one failed entry has at most ONE live successor.  The
+        # look and the write share the enqueue lock, so callers that ask at the
+        # same moment all get the same successor.
+        with _enqueue_lock(self._root):
+            for other in self.list():
+                if other.retry_of == entry.queue_id and other.status in _NON_TERMINAL_STATUS:
+                    return self.get(other.queue_id) or other
+            self._write(successor)
         return successor
 
     def counts(self) -> dict[str, int]:
