@@ -8,7 +8,12 @@ import pytest
 pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
 
-from lh_harness.queue import QueueStore, default_queue_config, queue_config_from_config
+from lh_harness.queue import (
+    QueueStore,
+    compute_arg_digest,
+    default_queue_config,
+    queue_config_from_config,
+)
 from lh_harness.webapi.server import create_app
 
 
@@ -535,6 +540,60 @@ def test_arg_digest_is_visible_on_a_single_entry_read(tmp_path: Path) -> None:
     listed = store.list()
     assert [item.queue_id for item in listed] == [entry.queue_id]
     assert listed[0].arg_digest == entry.arg_digest
+
+
+def test_arg_digest_is_not_in_the_http_summary_view(tmp_path: Path) -> None:
+    """The digest is a record of ONE entry, so it shows where ONE entry is
+    read -- and nowhere else.
+
+    The list views keep the shape they had before the digest existed: the
+    full list and the ``view=summary`` list carry no ``arg_digest`` key at
+    all.  The single-entry read carries it.
+    """
+    root = _fixture(tmp_path)
+    app = create_app(runs_root=root)
+    client = TestClient(app)
+    created = client.post(
+        "/api/queue",
+        json={
+            "name": "digest-view",
+            "task": "t",
+            "workspace": "w",
+            "trio": "kimi",
+            "priority": 0,
+            "requested_by": "ci",
+        },
+    )
+    queue_id = created.json()["queue_id"]
+    # The single entry read shows the digest.
+    single = client.get(f"/api/queue/{queue_id}").json()
+    assert len(single["arg_digest"]) == 64
+    # The list views do NOT: the summary list stays exactly as it was.
+    for path in ("/api/queue", "/api/queue?view=summary", "/api/queue?view=full"):
+        entries = client.get(path).json()["entries"]
+        assert entries, path
+        for item in entries:
+            assert "arg_digest" not in item, path
+
+
+def test_arg_digest_is_the_supervisor_fingerprint_form(tmp_path: Path) -> None:
+    """The digest is computed in the ONE form the run supervisor uses for
+    its idempotency fingerprint, so the two can be compared directly."""
+    import hashlib
+
+    request = {
+        "name": "form",
+        "task": "do the thing",
+        "workspace": "w",
+        "max_rounds": 3,
+        "trio": "kimi",
+        "priority": 0,
+        "requested_by": "ci",
+    }
+    expected = hashlib.sha256(
+        json.dumps(request, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+    assert compute_arg_digest(request) == expected
 
 
 def test_arg_digest_ignores_the_server_observation_stamps(tmp_path: Path) -> None:

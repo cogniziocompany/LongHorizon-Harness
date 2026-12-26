@@ -83,6 +83,14 @@ def test_store_column_list_and_row_values_cover_the_new_fields() -> None:
             assert values[column] is None, column
             assert expected[column] == "", column
             continue
+        if column == "arg_digest":
+            # easybutt0n-176: an entry with no digest carries NULL in the
+            # row, and its projection has no ``arg_digest`` key at all --
+            # the same "no digest was recorded" reading a row written before
+            # the column gave back.
+            assert values[column] is None, column
+            assert "arg_digest" not in expected, column
+            continue
         assert values[column] == expected[column], column
 
 
@@ -411,7 +419,7 @@ def test_time_limit_round_trips_through_the_pg_store(fake_store) -> None:
 #
 # The Postgres store writes the SAME digest the file store writes: a
 # sha256 over the sorted-json form of the normalized request.  The column is
-# ``arg_digest`` (migration 008, which lands in the follow-up round).
+# ``arg_digest`` (migrations/008_harness_queue_arg_digest.sql).
 
 
 _PG_DIGEST_BODY = {

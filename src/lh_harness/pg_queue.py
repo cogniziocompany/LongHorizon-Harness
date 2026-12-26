@@ -103,11 +103,7 @@ _COLUMN_RESULT_FILES = "result_files"
 # the field existed.
 _COLUMN_REQUESTED_BY_CLAIMED = "requested_by_claimed"
 # The digest of the normalized request the entry was created from
-# (easybutt0n-176): 64 hex characters over the request fields that decide the
-# work (see ``queue.compute_arg_digest``).  NULL on a row written before the
-# column.  The column arrives with the migration and the code with the
-# feature, so the store may run against a database without the column: it
-# then writes the entry WITHOUT the digest and says so ONCE.
+# (easybutt0n-176): 64 hex characters over the fields that decide the work.
 _COLUMN_ARG_DIGEST = "arg_digest"
 # ``requester`` (task 300) still has no column; see ``create``.
 _QUEUE_COLUMNS = (
@@ -308,12 +304,7 @@ def _entry_values(entry: QueueEntry) -> list[Any]:
         if isinstance(result_files, (list, tuple)) and result_files
         else None
     )
-    # easybutt0n-176: NULL on an entry that carries no digest.
-    arg_digest = getattr(entry, "arg_digest", None)
-    if not isinstance(arg_digest, str) or not arg_digest.strip():
-        arg_digest = None
-    else:
-        arg_digest = arg_digest.strip()
+    arg_digest = getattr(entry, "arg_digest", None)  # easybutt0n-176: NULL if none
     return [
         entry.queue_id,
         entry.name,
@@ -501,44 +492,25 @@ class PgQueueStore:
         self.database_url = database_url
         self._conn = _pg_connect(database_url)
         self._migrate()
-        # easybutt0n-176: the columns this database can take, probed once.
-        # The probe asks ``information_schema`` whether ``harness.queue`` has
-        # the digest column; a probe that cannot answer assumes it IS there,
-        # as the store did before the column existed.
-        self._cols = self._queue_columns()
+        self._cols = self._queue_columns()  # easybutt0n-176: probed once
 
     def _queue_columns(self) -> tuple[str, ...]:
-        """The columns this database has: with or without the digest column."""
+        """The columns this database has: with or without the digest column.
+
+        The code and the migration do not arrive at the same moment, so a
+        database without the column must still work: the store then writes
+        its entries WITHOUT the digest and says so ONCE.
+        """
         try:
             with self._txn() as txn:
-                txn.execute(
-                    "SELECT 1 FROM information_schema.columns WHERE table_schema"
-                    " = 'harness' AND table_name = 'queue' AND column_name = %s",
-                    (_COLUMN_ARG_DIGEST,),
-                )
+                txn.execute("SELECT 1 FROM information_schema.columns WHERE table_schema = 'harness' AND table_name = 'queue' AND column_name = %s", (_COLUMN_ARG_DIGEST,))
                 has_column = bool(txn.fetchall())
         except Exception as exc:  # pragma: no cover - driver dependent
-            logger.debug("could not probe for the %s column: %s", _COLUMN_ARG_DIGEST, exc)
+            logger.debug("could not probe for %s: %s", _COLUMN_ARG_DIGEST, exc)
             return _QUEUE_COLUMNS
-        if has_column:
-            return _QUEUE_COLUMNS
-        logger.warning(
-            "harness.queue has no %s column yet: entries are created without an"
-            " argument digest until the migration adds it",
-            _COLUMN_ARG_DIGEST,
-        )
-        return tuple(c for c in _QUEUE_COLUMNS if c != _COLUMN_ARG_DIGEST)
-
-    def _values(self, entry: QueueEntry) -> list[Any]:
-        """One row's values, in ``self._cols`` order.
-
-        ``_entry_values`` is the single source for the full column list; this
-        trims it to the columns this database can take.
-        """
-        values = _entry_values(entry)
-        if len(self._cols) == len(_QUEUE_COLUMNS):
-            return values
-        return [v for c, v in zip(_QUEUE_COLUMNS, values) if c in self._cols]
+        if not has_column:
+            logger.warning("harness.queue has no %s column yet: entries are created without an argument digest until the migration adds it", _COLUMN_ARG_DIGEST)
+        return _QUEUE_COLUMNS if has_column else tuple(c for c in _QUEUE_COLUMNS if c != _COLUMN_ARG_DIGEST)
 
     def _txn(self) -> _Txn:
         return _Txn(self._conn)
@@ -620,8 +592,9 @@ class PgQueueStore:
         from .queue import QueueEntry, _VALID_STATUS  # lazy: see TYPE_CHECKING note
 
         try:
-            values = [self._cast(row[index], column) for index, column in enumerate(self._cols)]
-            entry = QueueEntry.from_dict(dict(zip(self._cols, values)))
+            cols = self._cols
+            values = [self._cast(row[i], c) for i, c in enumerate(cols)]
+            entry = QueueEntry.from_dict(dict(zip(cols, values)))
             if entry.status not in _VALID_STATUS:
                 raise ValueError("unknown queue entry status")
         except (IndexError, TypeError, ValueError) as exc:
@@ -697,8 +670,7 @@ class PgQueueStore:
         queue_id = f"q-{uuid.uuid4().hex[:16]}"
         from .queue import QueueEntry  # lazy: see TYPE_CHECKING note
 
-        # easybutt0n-176: the same digest the file store writes.
-        arg_digest = compute_arg_digest(params)
+        arg_digest = compute_arg_digest(params)  # easybutt0n-176: as the file store
         entry = QueueEntry.from_dict(
             {
                 "queue_id": queue_id,
@@ -710,11 +682,11 @@ class PgQueueStore:
                 "arg_digest": arg_digest,
             }
         )
-        # Without the column, the entry is created WITHOUT a digest, and the
-        # entry handed back says so too.
-        if _COLUMN_ARG_DIGEST not in self._cols:
-            entry.arg_digest = None
-        values = self._values(entry)
+        if _COLUMN_ARG_DIGEST not in self._cols:  # easybutt0n-176: without the column
+            entry.arg_digest = None  # the entry is created WITHOUT a digest
+        values = _entry_values(entry)
+        if _COLUMN_ARG_DIGEST not in self._cols:  # no digest column: drop its value
+            values.pop()
         if dedup_key:
             existing = self._find_non_terminal_by_dedup(dedup_key)
             if existing is not None:
@@ -800,6 +772,7 @@ class PgQueueStore:
         for row in rows:
             entry = self._row_to_entry(row)
             if entry is not None:
+                entry._project_arg_digest = False  # easybutt0n-176: the LIST
                 entries.append(entry)
         entries.sort(key=lambda item: (-item.priority, item.created_at))
         return entries
@@ -911,7 +884,9 @@ class PgQueueStore:
         return value
 
     def _write(self, entry: QueueEntry) -> None:
-        values = self._values(entry)
+        values = _entry_values(entry)
+        if _COLUMN_ARG_DIGEST not in self._cols:  # no digest column: drop its value
+            values.pop()
         try:
             with self._txn() as txn:
                 txn.execute(
@@ -1151,9 +1126,7 @@ class PgQueueStore:
             # ticket's work (task easybutt0n-17).  Copied, not shared, so a
             # later edit of one never mutates the other.
             work_origin=copy.deepcopy(entry.work_origin),
-            # easybutt0n-176: a retry asks for the SAME work, so the
-            # successor carries the SAME digest.
-            arg_digest=entry.arg_digest,
+            arg_digest=entry.arg_digest,  # easybutt0n-176: a retry is the SAME work
             # The finish policy carries over (easybutt0n-440), exactly like
             # the file store's requeue: a retry must not fall back to the
             # approval-and-wait behavior and must not lose its result files.
@@ -1170,7 +1143,9 @@ class PgQueueStore:
         # Insert the successor entry and an audit event
         try:
             with self._txn() as txn:
-                values = self._values(successor)
+                values = _entry_values(successor)
+                if _COLUMN_ARG_DIGEST not in self._cols:  # no digest column: drop its value
+                    values.pop()
                 txn.execute(
                     "INSERT INTO harness.queue (" + ", ".join(self._cols) + ") VALUES (" + ", ".join(["%s"] * len(self._cols)) + ")",
                     values,

@@ -696,18 +696,21 @@ class QueueEntry:
     # not use "end" (and on every legacy entry).
     result_files: list[str] = field(default_factory=list)
     # The digest of the normalized request this entry was created from
-    # (easybutt0n-176): 64 hex characters over the request fields that decide
-    # the work -- see ``compute_arg_digest``.  ``None`` on a LEGACY entry (an
-    # old JSON file written before the field existed, or a Postgres row
-    # written before the column): it reads back as None, is never an error and
-    # is NEVER rewritten.
+    # (easybutt0n-176): 64 hex characters over the fields that decide the work
+    # (see ``compute_arg_digest``).  ``None`` on a LEGACY entry: it reads back
+    # as None, is never an error, and is NEVER rewritten.
     arg_digest: str | None = None
+    # Whether the wire projection carries the digest: a SINGLE entry read shows
+    # it, the list projection does not.  A plain class attribute, not a field.
+    _project_arg_digest = True
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["created_at"] = self.created_at
         data["updated_at"] = self.updated_at
         data["launched_at"] = self.launched_at
+        if not (self._project_arg_digest and self.arg_digest):  # easybutt0n-176
+            data.pop("arg_digest", None)
         # easybutt0n-440: the ONE short line that says why a run will not ask
         # when it finishes.  It travels with the entry, so the queue view, the
         # run snapshot and the web run view all show the same thing without
@@ -759,9 +762,7 @@ class QueueEntry:
             "work_origin",
             "on_finish",
             "result_files",
-            # easybutt0n-176: a legacy entry (no key in the JSON, NULL in a
-            # Postgres row) reads back as the None default -- never an error.
-            "arg_digest",
+            "arg_digest",  # easybutt0n-176: a legacy entry reads back as None
         ):
             if key in data:
                 kwargs[key] = data[key]
@@ -1388,56 +1389,38 @@ def _queue_requester_mode() -> str:
 
 # The fields that are deliberately NOT covered: they differ between two
 # identical requests, so covering them would give the two different digests.
-_ARG_DIGEST_EXCLUDED_FIELDS = frozenset(
-    {"queue_id", "created_at", "updated_at", "launched_at", "last_checked_at", "status"}
-)
-# The requester keys that are NOT part of the work: the SESSION identity (who
-# is asking) and the server's own observation stamps.
-_ARG_DIGEST_EXCLUDED_REQUESTER_KEYS = frozenset(
-    {"session_id", "session_ref", "observed_addr", "verified_caller"}
-)
+# The last four are requester-block keys: the SESSION and the server's stamps.
+_ARG_DIGEST_EXCLUDED = frozenset({
+    "queue_id", "created_at", "updated_at", "launched_at", "last_checked_at", "status",
+    "session_id", "session_ref", "observed_addr", "verified_caller",
+})
 
 
 def compute_arg_digest(request: dict[str, Any]) -> str:
     """The 64-hex-character digest of a normalized queue request.
 
-    Two requests that ask for the same work get the SAME digest, whatever the
-    queue id, the timestamps, the entry's status or the requester's session
-    are.  It is computed by the SERVER over the request it actually
-    normalized, so a caller can never lie about what it asked for.
+    COVERED -- every field of the normalized request that decides the work: ``name``, ``task``,
+    ``workspace``, ``max_rounds``, ``trio``, ``model``, ``roles``, ``priority``, ``branch``,
+    ``continue_branch``, ``base_check``, ``requested_by``, ``requested_by_claimed``, ``dedup_key``,
+    ``requester`` (minus its session and observation keys), ``time_limit_minutes``, ``gtm_manager``,
+    ``work_origin``, ``on_finish``, ``result_files``.  There is no ``node`` field in the request: the node
+    is where the entry runs, not what was asked.
 
-    COVERED FIELDS -- the request fields that decide the work, that is every
-    field of the normalized request (``_normalize_request``): ``name``,
-    ``task``, ``workspace``, ``max_rounds``, ``trio``, ``model``, ``roles``,
-    ``priority``, ``branch``, ``continue_branch``, ``base_check``,
-    ``requested_by``, ``requested_by_claimed``, ``dedup_key``, ``requester``
-    (minus its session and observation keys), ``time_limit_minutes``,
-    ``gtm_manager``, ``work_origin``, ``on_finish``, ``result_files``.
-    There is no ``node`` field in the request: the node is where the entry
-    runs, not what was asked, so it is neither in the request nor in the
-    digest.
+    NOT COVERED -- ``queue_id``, the four timestamps (``created_at``, ``updated_at``, ``launched_at``,
+    ``last_checked_at``), ``status``, the requester's session (``session_id`` / ``session_ref``) and the
+    server's own observation stamps (``observed_addr`` / ``verified_caller``).
 
-    NOT COVERED -- the fields that differ between two identical requests: the
-    ``queue_id``, the four timestamps, the entry's ``status``, the requester's
-    session (``session_id`` / ``session_ref``) and the server's own
-    observation stamps (``observed_addr`` / ``verified_caller``).
-
-    The form is the one the run supervisor already uses for its idempotency
-    fingerprint (``supervisor/service.py::create_run``): a sha256 over
-    ``json.dumps(request, ensure_ascii=False, sort_keys=True, default=str)``.
+    The server computes it over the request it actually normalized, so a caller can never lie about what
+    it asked for.  The form is the ONE the run supervisor uses for its idempotency fingerprint
+    (``supervisor/service.py::create_run``): a sha256 over ``json.dumps(request, ensure_ascii=False,
+    sort_keys=True, default=str)``, so key order never matters.
     """
     covered: dict[str, Any] = {}
     for key, value in request.items():
-        if key in _ARG_DIGEST_EXCLUDED_FIELDS:
+        if key in _ARG_DIGEST_EXCLUDED:
             continue
         if key == "requester" and isinstance(value, dict):
-            # The requester block is covered, except its session keys and
-            # the server's observation stamps.
-            value = {
-                sub_key: sub_value
-                for sub_key, sub_value in value.items()
-                if sub_key not in _ARG_DIGEST_EXCLUDED_REQUESTER_KEYS
-            }
+            value = {k: v for k, v in value.items() if k not in _ARG_DIGEST_EXCLUDED}
         covered[key] = value
     payload = json.dumps(covered, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -2016,7 +1999,10 @@ class QueueStore:
                 _trio_profile_value(spec, key, trio=trio)
 
     def _write(self, entry: QueueEntry) -> None:
-        payload = json.dumps(entry.to_dict(), ensure_ascii=False, sort_keys=True, indent=2)
+        data = entry.to_dict()  # easybutt0n-176: the persisted entry ALWAYS
+        if entry.arg_digest:  # carries the digest, even from a list
+            data["arg_digest"] = entry.arg_digest
+        payload = json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2)
         _atomic_bytes_write(self._path(entry.queue_id), payload.encode("utf-8"))
 
     def create(
@@ -2132,8 +2118,7 @@ class QueueStore:
         # not name is left to the launcher's own "unknown trio" skip, as before;
         # an absent or null profile field is unset, as before.
         self._refuse_bad_trio_profile(params.get("trio"))
-        # easybutt0n-176: the digest of WHAT WAS ASKED.
-        arg_digest = compute_arg_digest({**params, "requester": requester})
+        arg_digest = compute_arg_digest({**params, "requester": requester})  # easybutt0n-176
         entry = QueueEntry(
             queue_id=queue_id,
             created_at=now,
@@ -2181,6 +2166,7 @@ class QueueStore:
                 continue
             entry = self._read_path(path)
             if entry is not None:
+                entry._project_arg_digest = False  # easybutt0n-176: the LIST
                 entries.append(entry)
         entries.sort(key=lambda item: (-item.priority, item.created_at))
         return entries
@@ -2481,9 +2467,7 @@ class QueueStore:
             result_files=list(entry.result_files),
             not_before=float(not_before) if not_before is not None else None,
             wait_reason=str(wait_reason)[:64] if (not_before is not None and wait_reason) else None,
-            # easybutt0n-176: a retry asks for the SAME work, so the successor
-            # carries the SAME digest; a legacy entry has none to carry.
-            arg_digest=entry.arg_digest,
+            arg_digest=entry.arg_digest,  # easybutt0n-176: a retry is the SAME work
         )
 
         self._write(successor)
