@@ -105,3 +105,48 @@ def test_an_interrupted_run_is_recovered_by_a_later_pass(env, monkeypatch) -> No
     launcher._settle_owed_successors(store.list())
     assert calls == [entry.queue_id] * 2
     assert [e.name for e in store.list() if e.retry_of == entry.queue_id] == ["quota task-r1"]
+
+
+def test_a_double_failure_leaves_the_event_with_the_entry(env, monkeypatch) -> None:  # noqa: F811
+    root, store, supervisor, clock, make = env
+    entry = _enqueue(store)
+    failed = store.mark_failed(entry.queue_id, "executor timeout")
+    busy = {"on": True}
+    _busy(monkeypatch, store, busy)
+    monkeypatch.setattr(store, "update", lambda *a, **k: (_ for _ in ()).throw(OSError("read-only")))
+    with pytest.raises(OSError):
+        make()._handle_retry(failed, "executor timeout")
+    lines = (root / "queue" / "service_events.jsonl").read_text(encoding="utf-8").splitlines()
+    assert any("queue.requeue_deferred" in line and entry.queue_id in line for line in lines)
+
+
+def test_a_successor_that_was_there_is_named_as_such(env) -> None:  # noqa: F811
+    root, store, supervisor, clock, make = env
+    entry = _enqueue(store)
+    failed = store.mark_failed(entry.queue_id, "executor timeout")
+    launcher = make()
+    launcher._handle_retry(failed, "executor timeout")
+    launcher._handle_retry(failed, "executor timeout")
+    first, second = _requeued_events(root)
+    assert first["successor"] == second["successor"]
+    assert "already_existed" not in first and second["already_existed"] is True
+
+
+def test_a_list_from_before_another_launcher_settled_it_does_nothing(env) -> None:  # noqa: F811
+    root, store, supervisor, clock, make = env
+    entry = _enqueue(store)
+    store.mark_failed(entry.queue_id, "executor timeout")
+    store.record_skip(entry.queue_id, "retry owed: executor timeout")
+    listed = store.list()
+    make()._settle_owed_successors(store.list())
+    make()._settle_owed_successors(listed)
+    assert store.get(entry.queue_id).skip_reasons == ["retry owed: executor timeout", "owed successor settled"]
+    assert len(_requeued_events(root)) == 1
+
+
+def test_a_skip_is_recorded_on_a_failed_entry_in_both_stores(pg_or_file) -> None:  # noqa: F811
+    entry = _enqueue(pg_or_file)
+    pg_or_file.mark_failed(entry.queue_id, "executor timeout")
+    pg_or_file.record_skip(entry.queue_id, "why")
+    assert pg_or_file.get(entry.queue_id).skip_reasons == ["why"]
+
