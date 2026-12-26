@@ -9,7 +9,11 @@ queue, no live fleet.
 from __future__ import annotations
 
 import asyncio
+import signal
 import sqlite3
+import subprocess
+import sys
+import textwrap
 import threading
 import uuid
 from typing import Any
@@ -789,3 +793,244 @@ def test_outcome_for_an_unknown_action_is_refused(tmp_path: Path) -> None:
             now=200.0,
         )
     assert info.value.reason == "unknown_action"
+
+def test_outcome_of_a_repeated_action_names_the_outcome(tmp_path: Path) -> None:
+    """A repeat of the same action_id keeps today's behaviour exactly, and
+    its answer additionally names the outcome (or unknown).
+
+    The receipt itself is untouched: the repeat returns the ORIGINAL
+    receipt, byte for byte, exactly as before this change.
+    """
+    gate = _gate(tmp_path)
+    gate.declare_caller("overseer1", family="overseer")
+    gate.store.acquire("overseer", "overseer1", reason="initial", ttl_seconds=300.0)
+    action_id = str(uuid.uuid4())
+
+    first = gate.check(caller="overseer1", family="overseer", observed_epoch=1, action_id=action_id)
+    assert first.outcome == "unknown"
+    original_receipt = dict(first.receipt)
+
+    gate.store.record_outcome(
+        family="overseer", caller="overseer1", action_id=action_id, outcome="done", now=200.0
+    )
+
+    second = gate.check(caller="overseer1", family="overseer", observed_epoch=1, action_id=action_id)
+    # Today's behaviour, exactly: the original receipt comes back.
+    assert second.receipt == original_receipt
+    assert second.action_id == action_id
+    # The additional answer: the outcome is named.
+    assert second.outcome == "done"
+
+
+def test_outcome_of_a_repeated_action_is_unknown_without_a_record(tmp_path: Path) -> None:
+    """A repeat of an action whose outcome was never recorded says unknown."""
+    gate = _gate(tmp_path)
+    gate.declare_caller("overseer1", family="overseer")
+    gate.store.acquire("overseer", "overseer1", reason="initial", ttl_seconds=300.0)
+    action_id = str(uuid.uuid4())
+
+    gate.check(caller="overseer1", family="overseer", observed_epoch=1, action_id=action_id)
+    repeat = gate.check(caller="overseer1", family="overseer", observed_epoch=1, action_id=action_id)
+    assert repeat.outcome == "unknown"
+
+
+def test_outcome_reason_is_kept_on_the_row(tmp_path: Path) -> None:
+    """The short reason is persisted and readable next to the outcome."""
+    store = _store(tmp_path)
+    action_id = str(uuid.uuid4())
+    store.record_action(
+        family="overseer", caller="overseer1", action_id=action_id, receipt={"ok": True}, now=100.0
+    )
+    store.record_outcome(
+        family="overseer",
+        caller="overseer1",
+        action_id=action_id,
+        outcome="failed",
+        reason="the effect raised RuntimeError",
+        now=200.0,
+    )
+    assert store.reason_of(family="overseer", caller="overseer1", action_id=action_id) == (
+        "the effect raised RuntimeError"
+    )
+
+
+def test_outcome_failed_when_the_effect_raises_and_the_exception_arrives(tmp_path: Path) -> None:
+    """The effect raises: the outcome is failed AND the exception arrives.
+
+    The exception is never swallowed -- it propagates to the caller.
+    """
+    gate = _gate(tmp_path)
+    gate.declare_caller("overseer1", family="overseer")
+    gate.store.acquire("overseer", "overseer1", reason="initial", ttl_seconds=300.0)
+    action_id = str(uuid.uuid4())
+
+    def boom() -> str:
+        raise RuntimeError("the effect exploded")
+
+    with pytest.raises(RuntimeError, match="the effect exploded"):
+        gate.run_effect(
+            caller="overseer1",
+            family="overseer",
+            observed_epoch=1,
+            action_id=action_id,
+            effect=boom,
+        )
+
+    assert gate.store.outcome_of(family="overseer", caller="overseer1", action_id=action_id) == "failed"
+    reason = gate.store.reason_of(family="overseer", caller="overseer1", action_id=action_id)
+    assert reason is not None
+    assert "the effect exploded" in reason
+
+
+def test_outcome_done_when_the_effect_succeeds(tmp_path: Path) -> None:
+    """The effect returns: the outcome is done and the value is returned."""
+    gate = _gate(tmp_path)
+    gate.declare_caller("overseer1", family="overseer")
+    gate.store.acquire("overseer", "overseer1", reason="initial", ttl_seconds=300.0)
+    action_id = str(uuid.uuid4())
+
+    result, value = gate.run_effect(
+        caller="overseer1",
+        family="overseer",
+        observed_epoch=1,
+        action_id=action_id,
+        effect=lambda: "the effect ran",
+        reason="all good",
+    )
+    assert value == "the effect ran"
+    assert result.action_id == action_id
+    assert gate.store.outcome_of(family="overseer", caller="overseer1", action_id=action_id) == "done"
+
+
+def test_outcome_write_failure_does_not_hide_the_effect_result(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failed WRITE of the outcome never hides the result of the effect.
+
+    The write failure is logged, and the effect's value still stands.
+    """
+    gate = _gate(tmp_path)
+    gate.declare_caller("overseer1", family="overseer")
+    gate.store.acquire("overseer", "overseer1", reason="initial", ttl_seconds=300.0)
+    action_id = str(uuid.uuid4())
+
+    def broken_write(**kwargs: Any) -> str:
+        raise OSError("the outcome write failed")
+
+    gate.store.record_outcome = broken_write  # type: ignore[method-assign]
+
+    with caplog.at_level("ERROR"):
+        result, value = gate.run_effect(
+            caller="overseer1",
+            family="overseer",
+            observed_epoch=1,
+            action_id=action_id,
+            effect=lambda: "the effect ran anyway",
+        )
+    assert value == "the effect ran anyway"
+    assert result.action_id == action_id
+    assert any("outcome write failed" in record.message for record in caplog.records)
+
+
+def test_outcome_is_unknown_after_a_real_sigkill_between_effect_and_outcome(
+    tmp_path: Path,
+) -> None:
+    """A process really killed with SIGKILL between the effect and the
+    outcome is read by a NEW process as unknown.
+
+    The effect happens (a file appears), the process dies hard before the
+    outcome is recorded, so the outcome is unknown: the effect MAY have
+    happened.  A fresh process reading the same store file says unknown.
+    """
+    db_path = tmp_path / "lease.db"
+    effect_marker = tmp_path / "effect-happened.txt"
+
+    # The child: accept the action, run the effect, then die hard.
+    child = textwrap.dedent(
+        f"""
+        import os, signal, sys, time
+        sys.path.insert(0, {str(Path(__file__).parent.parent.parent / "src")!r})
+        from lh_harness import effect_lease
+
+        store = effect_lease.LeaseStore({str(db_path)!r})
+        gate = effect_lease.LeaseGate(store)
+        gate.declare_caller("overseer1", family="overseer")
+        gate.store.acquire("overseer", "overseer1", reason="initial", ttl_seconds=300.0)
+        gate.check(
+            caller="overseer1", family="overseer", observed_epoch=1,
+            action_id={str(uuid.uuid4())!r},
+        )
+        # The effect happens.
+        with open({str(effect_marker)!r}, "w") as fh:
+            fh.write("the effect ran")
+        # ... and the process dies hard, before any outcome is recorded.
+        os.kill(os.getpid(), signal.SIGKILL)
+        """
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", child],
+        capture_output=True,
+        timeout=120,
+    )
+    # SIGKILL: the child died on signal 9, it did not exit on its own.
+    assert proc.returncode == -signal.SIGKILL
+    # The effect really happened.
+    assert effect_marker.exists()
+
+    # A NEW process reads the store file: the outcome is unknown.
+    reader = textwrap.dedent(
+        f"""
+        import sys
+        sys.path.insert(0, {str(Path(__file__).parent.parent.parent / "src")!r})
+        from lh_harness import effect_lease
+
+        store = effect_lease.LeaseStore({str(db_path)!r})
+        with store._conn() as conn:
+            row = conn.execute("SELECT action_id, outcome FROM lease_action").fetchone()
+        print(row[0])
+        print(store.outcome_of(family="overseer", caller="overseer1", action_id=row[0]))
+        """
+    )
+    read = subprocess.run(
+        [sys.executable, "-c", reader], capture_output=True, timeout=120, text=True
+    )
+    assert read.returncode == 0, read.stderr
+    lines = read.stdout.strip().splitlines()
+    assert lines[-1] == "unknown"
+
+    # The row itself: the accepted action has a NULL outcome.
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute("SELECT action_id, outcome FROM lease_action").fetchall()
+    assert len(rows) == 1
+    assert rows[0][1] is None
+
+    fresh_store = effect_lease.LeaseStore(db_path)
+    assert fresh_store.outcome_of(family="overseer", caller="overseer1", action_id=rows[0][0]) == "unknown"
+
+
+def test_outcome_layer_off_writes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With the layer OFF, nothing is written: no store file, no row.
+
+    The gate is not consulted at all, so there is no outcome to record and
+    nothing to write.
+    """
+    monkeypatch.delenv(effect_lease.ENABLED_ENV, raising=False)
+    assert effect_lease.is_enabled() is False
+
+    db_path = tmp_path / "lease.db"
+    app = FastAPI()
+
+    @app.post("/api/queue")
+    def test_route(request: Request) -> dict[str, Any]:
+        receipt = effect_lease_wire.check_effect(request, caller="overseer1", tool="enqueue")
+        return {"ok": True, "receipt": receipt}
+
+    client = TestClient(app)
+    response = client.post("/api/queue", json={})
+    assert response.status_code == 200
+    assert response.json()["receipt"] is None
+
+    # No store file was created, and there is no outcome row anywhere.
+    assert not db_path.exists()
+    assert list(tmp_path.glob("*.lease.db")) == []
+    assert list(tmp_path.glob("*.db")) == []
