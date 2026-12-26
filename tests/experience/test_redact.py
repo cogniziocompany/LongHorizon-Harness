@@ -188,10 +188,11 @@ def test_password_names_with_dots_and_hyphens():
 def test_rules_stay_fast_on_long_text():
     import time
 
-    start = time.perf_counter()
+    # One bound per shape: a sum would hide one slow rule behind seven fast ones.
     for text in ("a." * 100_000, "a://" * 50_000, "a:b@" * 50_000, "eyJ" * 60_000, "https://" + "u:" * 60_000, "x@" * 80_000, "password" * 30_000, "passwd-" * 30_000):
+        start = time.perf_counter()
         redact_text(text)
-    assert time.perf_counter() - start < 5
+        assert time.perf_counter() - start < 2, text[:12]
 
 
 def test_redaction_is_idempotent():

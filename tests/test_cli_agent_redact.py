@@ -56,6 +56,14 @@ def test_url_password_after_other_characters():
         assert redact_secrets(text) == front + "https://me:***REDACTED***@host.example/p"
 
 
+def test_url_password_after_fronts_the_old_rule_missed():
+    """A digit, an underscore or a non-ASCII letter in front of the scheme."""
+    from lh_harness.adapters.cli_agent import redact_secrets
+
+    for front in ("_https", "\u00e9https", "9https", "_HTTPS", "x_https"):
+        assert redact_secrets(front + "://me:made-up-7@host/p") == front + "://me:***REDACTED***@host/p"
+
+
 def test_redact_secrets_stays_fast_on_long_text():
     import time
 
