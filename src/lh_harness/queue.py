@@ -10,6 +10,7 @@ same code path as ``POST /api/runs``.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -694,6 +695,14 @@ class QueueEntry:
     # of them, each at most 200 characters.  Empty on every entry that does
     # not use "end" (and on every legacy entry).
     result_files: list[str] = field(default_factory=list)
+    # The digest of the normalized request this entry was created from
+    # (easybutt0n-176): 64 hex characters over the request fields that decide
+    # the work -- see ``compute_arg_digest``.  ``None`` on a LEGACY entry (an
+    # old JSON file written before the field existed, or a Postgres row
+    # written before the column): a legacy entry reads back as None, is never
+    # an error and is NEVER rewritten with a digest -- the digest is a record
+    # of what was asked at enqueue time, and a backfill could not know that.
+    arg_digest: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -751,6 +760,10 @@ class QueueEntry:
             "work_origin",
             "on_finish",
             "result_files",
+            # easybutt0n-176: a legacy entry (no key in the JSON, NULL in a
+            # Postgres row) simply does not get this key, so it reads back as
+            # the None default -- never an error, never a rewrite.
+            "arg_digest",
         ):
             if key in data:
                 kwargs[key] = data[key]
@@ -1373,6 +1386,78 @@ def _queue_requester_mode() -> str:
     if raw not in {"strict", "legacy"}:
         raw = "strict"
     return raw
+
+
+# The fields that are deliberately NOT covered: they differ between two
+# otherwise identical requests, so covering them would give two identical
+# requests two different digests.
+#   queue_id            the store mints a fresh one per entry
+#   created_at / updated_at / launched_at / last_checked_at
+#                        the timestamps of the entry's own life
+#   status              the entry's own state, not the request
+# The requester's session (``session_id`` / ``session_ref``) is dropped from
+# the requester block too: it says WHO is asking, not WHAT was asked.
+_ARG_DIGEST_EXCLUDED_FIELDS = frozenset(
+    {
+        "queue_id",
+        "created_at",
+        "updated_at",
+        "launched_at",
+        "last_checked_at",
+        "status",
+    }
+)
+
+# The requester keys that carry the SESSION identity rather than the work.
+_ARG_DIGEST_EXCLUDED_REQUESTER_KEYS = frozenset({"session_id", "session_ref"})
+
+
+def compute_arg_digest(request: dict[str, Any]) -> str:
+    """The 64-hex-character digest of a normalized queue request.
+
+    The digest answers "what was asked": two requests that ask for the same
+    work get the SAME digest, whatever the queue id, the timestamps, the
+    entry's status or the requester's session are.  The digest is computed by
+    the SERVER over the request it actually normalized, so a caller can never
+    lie about what it asked for.
+
+    COVERED FIELDS -- the request fields that decide the work:
+
+    ``node``, ``name``, ``task``, ``workspace``, ``max_rounds``, ``trio``,
+    ``model``, ``roles``, ``priority``, ``branch``, ``continue_branch``,
+    ``base_check``, ``requested_by``, ``requested_by_claimed``,
+    ``dedup_key``, ``requester`` (minus its session keys),
+    ``time_limit_minutes``, ``gtm_manager``, ``work_origin``,
+    ``on_finish``, ``result_files``.
+
+    NOT COVERED -- the fields that legitimately differ between two identical
+    requests: the ``queue_id``, the timestamps (``created_at``,
+    ``updated_at``, ``launched_at``, ``last_checked_at``), the entry's
+    ``status``, and the requester's session (``requester.session_id`` /
+    ``requester.session_ref``).
+
+    The form is the one the run supervisor already uses for its idempotency
+    fingerprint (``supervisor/service.py::create_run``): a sha256 over
+    ``json.dumps(request, ensure_ascii=False, sort_keys=True, default=str)``.
+    The same form is used here so a digest means the same thing wherever it
+    is read, and key order never matters.
+    """
+
+    covered: dict[str, Any] = {}
+    for key, value in request.items():
+        if key in _ARG_DIGEST_EXCLUDED_FIELDS:
+            continue
+        if key == "requester" and isinstance(value, dict):
+            # The requester block is covered, except its session keys: the
+            # session says WHO is asking, not WHAT was asked.
+            value = {
+                sub_key: sub_value
+                for sub_key, sub_value in value.items()
+                if sub_key not in _ARG_DIGEST_EXCLUDED_REQUESTER_KEYS
+            }
+        covered[key] = value
+    payload = json.dumps(covered, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _normalize_request(
@@ -2002,11 +2087,18 @@ class QueueStore:
                 raise DuplicateQueueEntryError(dup)
         queue_id = f"q-{uuid.uuid4().hex[:16]}"
         now = _now()
+        # easybutt0n-176: the digest of WHAT WAS ASKED, computed by the server
+        # over the request it just normalized.  It covers the request fields
+        # that decide the work and leaves out the queue id, the timestamps,
+        # the status and the requester's session, so two identical requests
+        # get the same digest (see ``compute_arg_digest``).
+        arg_digest = compute_arg_digest({**params, "requester": requester})
         entry = QueueEntry(
             queue_id=queue_id,
             created_at=now,
             updated_at=now,
             requester=requester,
+            arg_digest=arg_digest,
             **{key: value for key, value in params.items() if key != "requester"},
         )
         self._write(entry)

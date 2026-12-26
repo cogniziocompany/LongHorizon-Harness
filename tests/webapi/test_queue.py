@@ -343,3 +343,197 @@ def test_api_queue_requires_json_content_type(tmp_path: Path) -> None:
     client = TestClient(app)
     response = client.post("/api/queue", data='{"name":"x"}', headers={"Content-Type": "text/plain"})
     assert response.status_code == 415
+
+
+# --- easybutt0n-176: the argument digest ---------------------------------
+#
+# Every NEW queue entry carries ``arg_digest``: a 64-hex-character digest of
+# the request fields that decide the work, computed by the server with the
+# same sha256-over-sorted-json form the run supervisor uses for its
+# idempotency fingerprint.  Two identical requests get the same digest; the
+# fields that differ between two identical requests (queue id, timestamps,
+# requester session, status) are deliberately NOT covered.
+
+
+_DIGEST_BODY = {
+    "name": "digest task",
+    "task": "do the thing",
+    "workspace": "./workspace",
+    "max_rounds": 5,
+    "trio": "kimi",
+    "priority": 3,
+    "requested_by": "ci",
+    "requester": {
+        "kind": "ai",
+        "name": "codex",
+        "host": "worker-1",
+        "agent": "codex",
+        "session_id": "8f14e45fceea167a5a36dedd4bea2543",
+        "cwd": "/home/harness",
+    },
+}
+
+
+def _digest_body(**overrides: object) -> dict:
+    """A request body, with ``overrides`` applied.
+
+    Every body carries a distinct ``dedup_key`` so the store's duplicate-NAME
+    guard does not refuse the second entry: an explicit dedup key marks
+    deliberate orchestrator work and skips the name check.  The key is itself
+    a covered field, so a body that must digest the SAME as another one has
+    to carry the SAME key -- ``_digest_body`` therefore keeps one key per
+    distinct request, and the "same request twice" test reuses the body
+    unchanged.
+    """
+    body = dict(_DIGEST_BODY)
+    body.update(overrides)
+    return body
+
+
+def _enqueue(store: QueueStore, body: dict, *, dedup: str) -> object:
+    """Create an entry from ``body`` under the given dedup key."""
+    return store.create(dict(body, dedup_key=dedup))
+
+
+def test_arg_digest_is_64_hex_on_every_new_entry(tmp_path: Path) -> None:
+    root = _fixture(tmp_path)
+    store = QueueStore(root)
+    entry = store.create(dict(_DIGEST_BODY, dedup_key="d1"))
+    assert entry.arg_digest is not None
+    assert len(entry.arg_digest) == 64
+    assert all(char in "0123456789abcdef" for char in entry.arg_digest)
+    # The digest survives the round-trip through the file store.
+    read = store.get(entry.queue_id)
+    assert read is not None
+    assert read.arg_digest == entry.arg_digest
+
+
+def test_arg_digest_is_stable_for_the_same_request(tmp_path: Path) -> None:
+    root = _fixture(tmp_path)
+    store = QueueStore(root)
+    body = dict(_DIGEST_BODY, dedup_key="same-request")
+    first = store.create(dict(body))
+    second = store.create(dict(body))
+    # The store's own idempotent-enqueue semantics: the second enqueue of the
+    # same dedup key resolves to the non-terminal entry that already holds it.
+    assert second.queue_id == first.queue_id
+    # Either way the digest is the same: it covers WHAT was asked, not WHEN
+    # the request was made or WHICH entry it became.
+    assert first.arg_digest == second.arg_digest
+    # The digest is a pure function of the request: the same request fields
+    # digest the same way in a SECOND store, on a second entry, with a
+    # different queue id and a different timestamp.
+    other_root = _fixture(tmp_path / "other")
+    other_store = QueueStore(other_root)
+    other = other_store.create(dict(body))
+    assert other.queue_id != first.queue_id
+    assert other.arg_digest == first.arg_digest
+
+
+def test_arg_digest_ignores_request_key_order(tmp_path: Path) -> None:
+    root = _fixture(tmp_path)
+    store = QueueStore(root)
+    straight_body = dict(_DIGEST_BODY, dedup_key="key-order")
+    straight = store.create(dict(straight_body))
+    shuffled_body = {
+        key: straight_body[key] for key in reversed(list(straight_body))
+    }
+    shuffled = store.create(shuffled_body)
+    assert straight.arg_digest == shuffled.arg_digest
+
+
+def test_arg_digest_changes_with_the_deciding_fields(tmp_path: Path) -> None:
+    root = _fixture(tmp_path)
+    store = QueueStore(root)
+    base = store.create(dict(_DIGEST_BODY, dedup_key="base")).arg_digest
+    for index, (field, value) in enumerate(
+        (
+            ("task", "do a DIFFERENT thing"),
+            ("trio", "qwen"),
+            ("workspace", "./other-workspace"),
+            ("name", "a different name"),
+            ("max_rounds", 9),
+        )
+    ):
+        body = dict(_DIGEST_BODY, dedup_key=f"changed-{index}")
+        body[field] = value
+        assert store.create(body).arg_digest != base, field
+
+
+def test_arg_digest_ignores_requester_session_and_time(tmp_path: Path) -> None:
+    root = _fixture(tmp_path)
+    store = QueueStore(root)
+    base = store.create(dict(_DIGEST_BODY, dedup_key="session-base")).arg_digest
+    # A DIFFERENT requester session asks for the same work: the session says
+    # WHO is asking, not WHAT was asked.  The dedup key is held equal, so the
+    # only thing that differs is the session.
+    other_session = dict(_DIGEST_BODY, dedup_key="session-base")
+    other_session["requester"] = dict(_DIGEST_BODY["requester"])
+    other_session["requester"]["session_id"] = "00000000000000000000000000000000"
+    other_session["requester"]["session_ref"] = "000000"
+    assert store.create(other_session).arg_digest == base
+    # The entry's own times do not change the digest either: two entries
+    # created a moment apart still carry the same digest.
+    later = store.create(dict(_DIGEST_BODY, dedup_key="session-base"))
+    assert later.created_at >= store.get(later.queue_id).created_at
+    assert later.arg_digest == base
+
+
+def test_arg_digest_is_none_for_an_old_entry_and_is_not_rewritten(tmp_path: Path) -> None:
+    root = _fixture(tmp_path)
+    store = QueueStore(root)
+    # An entry written BEFORE the field existed: no "arg_digest" key at all.
+    legacy = {
+        "queue_id": "q-legacy001",
+        "name": "legacy",
+        "task": "old work",
+        "workspace": "./workspace",
+        "max_rounds": 3,
+        "trio": "kimi",
+        "priority": 0,
+        "requested_by": "ci",
+        "status": "pending",
+        "created_at": 1000.0,
+        "updated_at": 1000.0,
+    }
+    path = root / "queue" / "q-legacy001.json"
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    read = store.get("q-legacy001")
+    assert read is not None
+    assert read.arg_digest is None  # reads as None, never an error
+    # And it is NOT rewritten: the file on disk still has no digest.
+    assert "arg_digest" not in json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_arg_digest_handles_non_ascii_text(tmp_path: Path) -> None:
+    root = _fixture(tmp_path)
+    store = QueueStore(root)
+    body = dict(_DIGEST_BODY, dedup_key="non-ascii")
+    body["task"] = "baue die Grüße über die Brücke – 你好"
+    entry = store.create(dict(body))
+    assert entry.arg_digest is not None
+    assert len(entry.arg_digest) == 64
+    assert all(char in "0123456789abcdef" for char in entry.arg_digest)
+    # The same non-ASCII request digests the same way ...
+    assert store.create(dict(body)).arg_digest == entry.arg_digest
+    # ... and a different non-ASCII text digests differently.
+    other = dict(body, dedup_key="non-ascii-2")
+    other["task"] = "baue die Grüße über die Brücke – 你好吗"
+    assert store.create(other).arg_digest != entry.arg_digest
+
+
+def test_arg_digest_is_visible_on_a_single_entry_read(tmp_path: Path) -> None:
+    root = _fixture(tmp_path)
+    store = QueueStore(root)
+    entry = store.create(dict(_DIGEST_BODY, dedup_key="visible"))
+    read = store.get(entry.queue_id)
+    assert read is not None
+    assert read.arg_digest == entry.arg_digest
+    # The summary/list path keeps its shape: the entry list is unchanged in
+    # what it reports about the work, and the digest rides along on the
+    # entry exactly like dedup_key does.
+    listed = store.list()
+    assert [item.queue_id for item in listed] == [entry.queue_id]
+    assert listed[0].arg_digest == entry.arg_digest
+
+

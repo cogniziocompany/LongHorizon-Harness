@@ -99,6 +99,20 @@ _COLUMN_RESULT_FILES = "result_files"
 # reads back empty, exactly how the file store loads an entry written before
 # the field existed.
 _COLUMN_REQUESTED_BY_CLAIMED = "requested_by_claimed"
+# The digest of the normalized request the entry was created from
+# (easybutt0n-176): 64 hex characters over the request fields that decide the
+# work (see ``queue.compute_arg_digest``).  NULL on a row written before the
+# column -- the same "no digest was recorded" reading the file store gives an
+# entry written before the field existed.
+#
+# INTERIM GAP (round 1 of easybutt0n-176): the column's migration file
+# (``migrations/008_harness_queue_arg_digest.sql``) and the store's
+# missing-column fallback land in the FOLLOW-UP round, so the code and the
+# schema do not arrive at the same moment.  Until then a Postgres database
+# whose ``harness.queue`` has no ``arg_digest`` column cannot accept the
+# INSERT below; the follow-up adds the nullable-column migration and the
+# fallback that writes the entry without the digest and logs that once.
+_COLUMN_ARG_DIGEST = "arg_digest"
 # ``requester`` (task 300) still has no column; see ``create``.
 _QUEUE_COLUMNS = (
     _COLUMN_QUEUE_ID,
@@ -137,6 +151,7 @@ _QUEUE_COLUMNS = (
     _COLUMN_ON_FINISH,
     _COLUMN_RESULT_FILES,
     _COLUMN_REQUESTED_BY_CLAIMED,
+    _COLUMN_ARG_DIGEST,
 )
 
 # LHH-QUEUE-HOTRELOAD R9: the two per-task override columns, applied in-code
@@ -297,6 +312,15 @@ def _entry_values(entry: QueueEntry) -> list[Any]:
         if isinstance(result_files, (list, tuple)) and result_files
         else None
     )
+    # easybutt0n-176: the argument digest -- 64 hex characters over the
+    # request fields that decide the work.  NULL on an entry that carries no
+    # digest (a legacy row, or an entry whose store could not record one):
+    # the column stays nullable and a row written before it reads back NULL.
+    arg_digest = getattr(entry, "arg_digest", None)
+    if not isinstance(arg_digest, str) or not arg_digest.strip():
+        arg_digest = None
+    else:
+        arg_digest = arg_digest.strip()
     return [
         entry.queue_id,
         entry.name,
@@ -334,6 +358,7 @@ def _entry_values(entry: QueueEntry) -> list[Any]:
         on_finish,
         result_files_json,
         getattr(entry, "requested_by_claimed", None) or None,
+        arg_digest,
     ]
 
 
@@ -614,6 +639,7 @@ class PgQueueStore:
             _service_unavailable,
             _stamp_requester,
             _validate_model_live,
+            compute_arg_digest,
         )
 
         params = _normalize_request(body, requested_by_claimed=requested_by_claimed)
@@ -638,6 +664,10 @@ class PgQueueStore:
         queue_id = f"q-{uuid.uuid4().hex[:16]}"
         from .queue import QueueEntry  # lazy: see TYPE_CHECKING note
 
+        # easybutt0n-176: the digest of WHAT WAS ASKED, computed by the server
+        # over the request it just normalized -- the same helper, and the same
+        # digest, the file store writes.
+        arg_digest = compute_arg_digest(params)
         entry = QueueEntry.from_dict(
             {
                 "queue_id": queue_id,
@@ -646,6 +676,7 @@ class PgQueueStore:
                 "status": "pending",
                 **params,
                 "skip_reasons": [],
+                "arg_digest": arg_digest,
             }
         )
         values = _entry_values(entry)

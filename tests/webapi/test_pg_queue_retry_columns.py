@@ -378,3 +378,94 @@ def test_time_limit_round_trips_through_the_pg_store(fake_store) -> None:
     )
     assert dict(zip(pg_queue._QUEUE_COLUMNS, conn.rows[unlimited.queue_id]))["time_limit_minutes"] is None
     assert store.get(unlimited.queue_id).time_limit_minutes is None
+
+
+# --- easybutt0n-176: the argument digest -----------------------------------
+#
+# The Postgres store writes the SAME digest the file store writes: a
+# sha256 over the sorted-json form of the normalized request.  The column is
+# ``arg_digest`` (migration 008, which lands in the follow-up round).
+
+
+_PG_DIGEST_BODY = {
+    "name": "pg digest task",
+    "task": "do the thing",
+    "workspace": "/w",
+    "max_rounds": 5,
+    "trio": "kimi",
+    "priority": 3,
+    "requested_by": "ci",
+}
+
+
+def test_arg_digest_column_is_part_of_the_queue_row(fake_store) -> None:
+    store, conn = fake_store
+    assert "arg_digest" in pg_queue._QUEUE_COLUMNS
+    entry = store.create(dict(_PG_DIGEST_BODY, dedup_key="pg-digest-1"))
+    row = dict(zip(pg_queue._QUEUE_COLUMNS, conn.rows[entry.queue_id]))
+    assert row["arg_digest"] is not None
+    assert len(row["arg_digest"]) == 64
+    assert all(char in "0123456789abcdef" for char in row["arg_digest"])
+    # And it reads back through the single-entry read path.
+    read = store.get(entry.queue_id)
+    assert read is not None
+    assert read.arg_digest == row["arg_digest"]
+
+
+def test_arg_digest_matches_the_file_store_digest(fake_store, tmp_path: Path) -> None:
+    """The two stores compute the SAME digest for the same request."""
+    store, _ = fake_store
+    pg_entry = store.create(dict(_PG_DIGEST_BODY, dedup_key="pg-digest-2"))
+    file_entry = QueueStore(tmp_path / "runs").create(
+        dict(_PG_DIGEST_BODY, dedup_key="pg-digest-2")
+    )
+    assert pg_entry.arg_digest == file_entry.arg_digest
+
+
+def test_arg_digest_is_stable_and_ignores_key_order(fake_store) -> None:
+    store, _ = fake_store
+    body = dict(_PG_DIGEST_BODY, dedup_key="pg-digest-3")
+    first = store.create(dict(body))
+    second = store.create(dict(body))
+    assert first.arg_digest == second.arg_digest
+    shuffled = {key: body[key] for key in reversed(list(body))}
+    assert store.create(shuffled).arg_digest == first.arg_digest
+
+
+def test_arg_digest_changes_with_the_deciding_fields(fake_store) -> None:
+    store, _ = fake_store
+    base = store.create(dict(_PG_DIGEST_BODY, dedup_key="pg-base")).arg_digest
+    for index, (field, value) in enumerate(
+        (
+            ("task", "do a DIFFERENT thing"),
+            ("trio", "qwen"),
+            ("workspace", "/other-workspace"),
+        )
+    ):
+        body = dict(_PG_DIGEST_BODY, dedup_key=f"pg-changed-{index}")
+        body[field] = value
+        assert store.create(body).arg_digest != base, field
+
+
+def test_arg_digest_is_none_for_an_old_pg_row(fake_store) -> None:
+    """A row written BEFORE the column reads back as None, never an error."""
+    store, conn = fake_store
+    entry = store.create(dict(_PG_DIGEST_BODY, dedup_key="pg-old"))
+    row = list(conn.rows[entry.queue_id])
+    row[pg_queue._QUEUE_COLUMNS.index("arg_digest")] = None
+    conn.rows[entry.queue_id] = tuple(row)
+    read = store.get(entry.queue_id)
+    assert read is not None
+    assert read.arg_digest is None
+
+
+def test_arg_digest_handles_non_ascii_text_in_the_pg_store(fake_store) -> None:
+    store, _ = fake_store
+    body = dict(_PG_DIGEST_BODY, dedup_key="pg-non-ascii")
+    body["task"] = "baue die Grüße über die Brücke – 你好"
+    entry = store.create(dict(body))
+    assert entry.arg_digest is not None
+    assert len(entry.arg_digest) == 64
+    assert all(char in "0123456789abcdef" for char in entry.arg_digest)
+    assert store.create(dict(body)).arg_digest == entry.arg_digest
+
