@@ -1679,14 +1679,16 @@ class Launcher:
     def _owe_successor(self, failed_entry: QueueEntry, note: str, exc: Exception) -> None:
         """Keep on the entry itself that its successor is still to be made."""
         self._owed_again = True
-        if not (failed_entry.skip_reasons and failed_entry.skip_reasons[-1] == note):
-            # On the object of the caller: it writes this entry once more.
-            failed_entry.skip_reasons.append(note)
-            self.queue_store.update(failed_entry)
+        # The event first: when the store fails at the note as well, this line is the
+        # only trace of the entry.
         self._emit_service_event(
             "queue.requeue_deferred",
             {"queue_id": failed_entry.queue_id, "error": str(exc)[:200]},
         )
+        if not (failed_entry.skip_reasons and failed_entry.skip_reasons[-1] == note):
+            # On the object of the caller: it writes this entry once more.
+            failed_entry.skip_reasons.append(note)
+            self.queue_store.update(failed_entry)
 
     def _settle_owed_successors(self, entries: list[QueueEntry]) -> None:
         """Make the successors an earlier pass could not; stop at the first refusal."""
@@ -1694,6 +1696,12 @@ class Launcher:
             note = entry.skip_reasons[-1] if entry.status == "failed" and entry.skip_reasons else ""
             if not note.startswith((_RETRY_OWED, _RECOVERY_OWED)):
                 continue
+            # The list is from the start of the pass: somebody may have settled or
+            # closed the entry since then.
+            fresh = self.queue_store.get(entry.queue_id)
+            if fresh is None or fresh.status != "failed" or fresh.skip_reasons[-1:] != [note]:
+                continue
+            entry = fresh
             self._owed_again = False
             if note.startswith(_RETRY_OWED):
                 self._handle_retry(entry, note[len(_RETRY_OWED):])
@@ -3340,6 +3348,7 @@ class Launcher:
             # the entry is not on the fallback trio.  The route is consulted
             # again on every later retry of this lineage and declines the
             # same way each time -- nothing ever lands on the tools trio.
+            asked_at = time.time()
             fallback_refusal = None if target else self._fallback_leaves_none_reason(failed_entry, backoff[1] if backoff else cause)
             if target:
                 backoff = None
@@ -3380,6 +3389,8 @@ class Launcher:
                     "cause": cause,
                     "attempt": successor.attempt,
                 }
+                if successor.created_at < asked_at:
+                    payload["already_existed"] = True  # not one retry more
                 # easybutt0n-176: the successor may be one that was already
                 # there, so the event tells what the ENTRY has, not what this
                 # call asked for.

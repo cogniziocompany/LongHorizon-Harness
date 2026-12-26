@@ -1001,7 +1001,8 @@ class PgQueueStore:
         entry = self.get(queue_id)
         if entry is None:
             return None
-        if entry.status != "pending":
+        # Pending and failed entries, as in the file store.
+        if entry.status not in ("pending", "failed"):
             return None
         entry.skip_reasons.append(str(reason)[:_MAX_QUEUE_REASON_CHARS])
         return self.update(entry)
