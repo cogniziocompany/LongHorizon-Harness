@@ -500,6 +500,19 @@ Built-in profiles:
 
 Auditor roles may only use `read_only=true` profiles unless you set `allow_auditor_write_mcp = true` in `.lh-harness/config.toml`. The gateway key is **never** logged or used as a fallback for the LLM token.
 
+#### Profiles on a queue trio, and a refused resume
+
+A queue trio may carry `mcp_profile` per role. It takes effect for every run the launcher starts from an entry with that trio. A role that carries no profile uses the precedence list above. The profile `none` removes the MCP gateway tools only: shell, file, web and git tools stay.
+
+Check a run, not the trio table: the run's reservation shows the profile in `role_configs` of each role, and the worker's command line carries `--manager-mcp-profile`, `--executor-mcp-profile` and `--auditor-mcp-profile`.
+
+A resume is refused with HTTP 409 when the run has no profile of its own and its queue entry cannot be read. The reason names the entry and says `is missing` or `is unreadable`. The run stays finished and nothing is started. To repair it:
+
+1. `is unreadable`: restore the entry file from a backup or correct it, then resume the same run again.
+2. `is missing`: create the entry again under the same queue id, then resume.
+
+Do not work around the refusal by starting the run with the default profile when the entry asked for `none`.
+
 Gateway settings come from the environment only:
 
 ```ini
