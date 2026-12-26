@@ -1009,28 +1009,38 @@ def test_outcome_is_unknown_after_a_real_sigkill_between_effect_and_outcome(
 
 
 def test_outcome_layer_off_writes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """With the layer OFF, nothing is written: no store file, no row.
+    """The real app with the layer OFF: no gate, no store file, before and after a mutating call.
 
-    The gate is not consulted at all, so there is no outcome to record and
-    nothing to write.
+    The same app with the layer ON creates the file at the same path, so a
+    wrong path in this test cannot make it green.
     """
+    from lh_harness.settings_store import DB_ENV
+
+    monkeypatch.delenv(DB_ENV, raising=False)
     monkeypatch.delenv(effect_lease.ENABLED_ENV, raising=False)
-    assert effect_lease.is_enabled() is False
+    off_root = tmp_path / "off"
+    off_root.mkdir()
+    app = _build_app(off_root, caller_configs=None)
+    lease_file = webapi_server._lease_db_path(str(off_root))
+    assert lease_file is not None
+    assert getattr(app.state, "effect_gate", None) is None
+    assert getattr(app.state, "lease_store", None) is None
 
-    db_path = tmp_path / "lease.db"
-    app = FastAPI()
+    client = TestClient(app, headers={"Authorization": "Bearer token-test"})
+    response = client.post("/api/queue/not-there/priority", json={"priority": 1})
+    assert response.status_code != 401
+    assert not lease_file.exists()
+    assert list(off_root.rglob("*lease*.db*")) == []
 
-    @app.post("/api/queue")
-    def test_route(request: Request) -> dict[str, Any]:
-        receipt = effect_lease_wire.check_effect(request, caller="overseer1", tool="enqueue")
-        return {"ok": True, "receipt": receipt}
+    monkeypatch.setenv(effect_lease.ENABLED_ENV, "1")
+    on_root = tmp_path / "on"
+    on_root.mkdir()
+    app_on = _build_app(on_root, caller_configs=None)
+    lease_file_on = webapi_server._lease_db_path(str(on_root))
+    assert lease_file_on is not None
+    assert app_on.state.effect_gate is not None
+    assert lease_file_on.exists()
 
-    client = TestClient(app)
-    response = client.post("/api/queue", json={})
-    assert response.status_code == 200
-    assert response.json()["receipt"] is None
-
-    # No store file was created, and there is no outcome row anywhere.
-    assert not db_path.exists()
+    # No store file next to the two roots either.
     assert list(tmp_path.glob("*.lease.db")) == []
     assert list(tmp_path.glob("*.db")) == []
