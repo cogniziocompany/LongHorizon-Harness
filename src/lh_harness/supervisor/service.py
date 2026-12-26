@@ -1649,6 +1649,92 @@ class RunSupervisor:
         # easybutt0n-17 (CT110 part B): the same terminal observation that
         # parks the workspace also releases the run's own /tmp scratch.
         self._cleanup_terminal_run_scratch(run_id, status)
+        # easybutt0n-17 PoC: the same terminal observation is also the run's
+        # workspace close-out cue.  Called once here, strictly AFTER the
+        # terminal status and the final report are written
+        # (``_persist_terminal_result`` writes both before reaching this
+        # tail), and it must never raise into the run lifecycle.
+        self._closeout_terminal_workspace(run_id, status)
+
+    def _closeout_terminal_workspace(self, run_id: str, status: dict[str, Any]) -> None:
+        """Run the workspace close-out for a terminal run (easybutt0n-17 PoC).
+
+        A no-op unless ``LH_WORKSPACE_CLOSEOUT`` is set to ``dry-run`` or
+        ``on``; the default ``off`` returns before touching anything.  The
+        decision is recorded into the run's own owner record as a small
+        ``closeout`` object (``action`` / ``reason`` / ``bytes``), so it
+        shows in the run snapshot.  Fail-open like the park gate above: the
+        close-out must never raise into the poller.
+        """
+
+        try:
+            from ..disk_retention import closeout_config_from_runtime, closeout_workspace
+            from ..settings_store import active_runtime
+
+            cfg = closeout_config_from_runtime(active_runtime())
+            if not cfg.enabled:
+                return
+            owner = self._bus(run_id).read_owner()
+            workspace = str(owner.get("workspace") or "") if owner else ""
+            # The supervisor does not reach into the queue store; the shared
+            # guard here refuses only a workspace another *run* still names as
+            # live, and the launcher-side sweep's queue check refuses any
+            # retained workspace a pending/launched queue entry names.
+            entries = self._closeout_shared_workspace_entries(workspace)
+            result = closeout_workspace(
+                run_id,
+                workspace or None,
+                run_status=status,
+                work_root=self.workspace_root,
+                queue_entries=entries,
+                config=cfg,
+            )
+            logger.info(
+                "workspace closeout: run %s action=%s reason=%s bytes=%s workspace=%s",
+                run_id,
+                result.action,
+                result.reason or "-",
+                result.bytes,
+                result.workspace or "-",
+            )
+            self._bus(run_id).update_owner(
+                lambda value: {**value, "closeout": result.to_dict()}
+            )
+        except Exception:  # noqa: BLE001 - the close-out must never break the poller
+            logger.exception("workspace closeout failed unexpectedly for run %s", run_id)
+
+    def _closeout_shared_workspace_entries(self, workspace: str) -> list[Mapping[str, Any]]:
+        """Pseudo queue entries for the close-out's shared-workspace guard.
+
+        Shaped like the mappings ``collect_workspace_refs`` accepts
+        (``workspace`` / ``status``).  The supervisor does not read the queue
+        store, so this list holds one entry per *other* run that names the
+        same workspace with a non-terminal status: the guard treats any
+        non-terminal status as "another entry still names it" and keeps.  The
+        launcher-side sweep's own queue check (queue_store.list) is the
+        backstop for actual pending/launched queue entries.
+        """
+
+        if not workspace:
+            return []
+        import os as _os
+
+        key = _os.path.normpath(workspace)
+        out: list[Mapping[str, Any]] = []
+        try:
+            items = self.list_run_items()
+        except Exception:  # noqa: BLE001 - the close-out still works without the run list
+            return out
+        for item in items:
+            item_workspace = str(item.get("workspace") or "")
+            if not item_workspace:
+                continue
+            if _os.path.normpath(item_workspace) != key:
+                continue
+            item_status = str(item.get("status") or "")
+            if item_status and item_status not in TERMINAL_STATUSES:
+                out.append({"workspace": item_workspace, "status": item_status})
+        return out
 
     def _default_scratch_root(self) -> Path:
         """The fallback root: ``<harness work root>/scratch``.
