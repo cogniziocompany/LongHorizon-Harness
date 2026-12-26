@@ -578,7 +578,8 @@ def test_arg_digest_is_not_in_the_http_summary_view(tmp_path: Path) -> None:
 
 def test_arg_digest_is_the_supervisor_fingerprint_form(tmp_path: Path) -> None:
     """The digest is computed in the ONE form the run supervisor uses for
-    its idempotency fingerprint, so the two can be compared directly."""
+    its idempotency fingerprint.  The two VALUES are not comparable: the
+    supervisor covers other fields, the per-launch run id among them."""
     import hashlib
 
     request = {
