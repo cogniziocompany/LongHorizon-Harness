@@ -461,21 +461,21 @@ def test_arg_digest_changes_with_the_deciding_fields(tmp_path: Path) -> None:
 
 
 def test_arg_digest_ignores_requester_session_and_time(tmp_path: Path) -> None:
-    root = _fixture(tmp_path)
-    store = QueueStore(root)
-    base = store.create(dict(_DIGEST_BODY, dedup_key="session-base")).arg_digest
+    # TWO stores, so the second enqueue really creates a second entry: the
+    # same store would answer a repeated dedup key with the FIRST entry
+    # (idempotent enqueue) and never compute a second digest.
+    base = QueueStore(_fixture(tmp_path / "a")).create(dict(_DIGEST_BODY)).arg_digest
     # A DIFFERENT requester session asks for the same work: the session says
-    # WHO is asking, not WHAT was asked.  The dedup key is held equal, so the
-    # only thing that differs is the session.
-    other_session = dict(_DIGEST_BODY, dedup_key="session-base")
+    # WHO is asking, not WHAT was asked, so the digest is the same.
+    other_session = dict(_DIGEST_BODY)
     other_session["requester"] = dict(_DIGEST_BODY["requester"])
     other_session["requester"]["session_id"] = "00000000000000000000000000000000"
     other_session["requester"]["session_ref"] = "000000"
-    assert store.create(other_session).arg_digest == base
+    other = QueueStore(_fixture(tmp_path / "b")).create(other_session)
+    assert other.arg_digest == base
     # The entry's own times do not change the digest either: two entries
     # created a moment apart still carry the same digest.
-    later = store.create(dict(_DIGEST_BODY, dedup_key="session-base"))
-    assert later.created_at >= store.get(later.queue_id).created_at
+    later = QueueStore(_fixture(tmp_path / "c")).create(dict(_DIGEST_BODY))
     assert later.arg_digest == base
 
 
@@ -535,5 +535,74 @@ def test_arg_digest_is_visible_on_a_single_entry_read(tmp_path: Path) -> None:
     listed = store.list()
     assert [item.queue_id for item in listed] == [entry.queue_id]
     assert listed[0].arg_digest == entry.arg_digest
+
+
+def test_arg_digest_ignores_the_server_observation_stamps(tmp_path: Path) -> None:
+    """The client address and the verified caller are NOT part of the digest.
+
+    Both are stamped on by the SERVER after the request was read: they say
+    who called, not what was asked, and they differ between two identical
+    requests from different clients.  Covering them would give two
+    identical requests two different digests.
+    """
+    root = _fixture(tmp_path)
+    # The SAME request, asked by two different clients.  The request is the
+    # same all the way down (same dedup key included -- it is a covered
+    # field), so the two entries are two different entries that ask for the
+    # same work: only the server's own observation stamps differ.
+    first = QueueStore(_fixture(tmp_path / "a")).create(
+        dict(_DIGEST_BODY, dedup_key="observed"),
+        observed_addr="10.0.0.1",
+        verified_caller="caller-a",
+    )
+    second = QueueStore(_fixture(tmp_path / "b")).create(
+        dict(_DIGEST_BODY, dedup_key="observed"),
+        observed_addr="10.0.0.2",
+        verified_caller="caller-b",
+    )
+    assert first.queue_id != second.queue_id
+    assert first.arg_digest == second.arg_digest
+    # The stamps ARE recorded on the entry -- they are just not digested.
+    assert first.requester is not None
+    assert first.requester["observed_addr"] == "10.0.0.1"
+    assert second.requester is not None
+    assert second.requester["verified_caller"] == "caller-b"
+
+
+def test_arg_digest_carries_over_to_a_retry(tmp_path: Path) -> None:
+    """A retry is a NEW entry, so it carries a digest too -- of the same
+    request, because a retry asks for the same work."""
+    root = _fixture(tmp_path)
+    store = QueueStore(root)
+    entry = store.create(dict(_DIGEST_BODY, dedup_key="retry-digest"))
+    store.mark_failed(entry.queue_id, "provider_quota | run failed")
+    successor = store.requeue(entry.queue_id, "provider_quota")
+    assert successor is not None
+    assert successor.arg_digest == entry.arg_digest
+
+
+def test_arg_digest_is_none_for_a_retry_of_an_old_entry(tmp_path: Path) -> None:
+    """A retry of a LEGACY entry has no digest: a backfill could not know
+    what was asked."""
+    root = _fixture(tmp_path)
+    store = QueueStore(root)
+    legacy = {
+        "queue_id": "q-legacy002",
+        "name": "legacy",
+        "task": "old work",
+        "workspace": "./workspace",
+        "max_rounds": 3,
+        "trio": "kimi",
+        "priority": 0,
+        "requested_by": "ci",
+        "status": "failed",
+        "created_at": 1000.0,
+        "updated_at": 1000.0,
+    }
+    path = root / "queue" / "q-legacy002.json"
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    successor = store.requeue("q-legacy002", "provider_quota")
+    assert successor is not None
+    assert successor.arg_digest is None
 
 
