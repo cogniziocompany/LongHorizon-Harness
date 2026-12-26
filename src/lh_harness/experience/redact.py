@@ -90,16 +90,16 @@ _PRIVATE_KEY_BLOCK_RE = re.compile(
     r"(-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----)(.*?)(-----END (?:[A-Z0-9]+ )?PRIVATE KEY-----)",
     re.DOTALL,
 )
-# The same block with its END cut off, as in an output that was truncated: the
-# marker, optional header lines, then the base64 lines.  A line break may be
-# real or the two characters of a JSON string.  Prose after a quoted marker has
-# no run of 16 base64 characters right behind it and stays.  No two parts next to
-# each other accept the same character, or trailing spaces would cost minutes;
-# a last line that is the name of a value (``word=``, ``word:``) is not taken.
+# The same block with its END cut off, as in an output that was truncated: see
+# _mask_cut_private_keys.  A line break may be real or the two characters of a
+# JSON string, and a line may carry the prefix ``>`` or ``|``.
+_PRIVATE_KEY_BEGIN_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----")
 _LINE_BREAK = r"(?:[\s>|]|\\[nr])"
-_CUT_PRIVATE_KEY_RE = re.compile(
-    r"(-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----)"
-    rf"(?:{_LINE_BREAK}+[A-Z][A-Za-z-]+: [^\s\\>|]{{1,200}}){{0,4}}"
+_KEY_HEADER_RES = (
+    re.compile(rf"{_LINE_BREAK}+[A-Z][A-Za-z0-9-]*: [^\r\n\\]{{0,200}}(?=[\r\n]|\\[nr])"),  # a line of its own
+    re.compile(rf"{_LINE_BREAK}+[A-Z][A-Za-z0-9-]*: [^\s\\]{{1,200}}"),  # everything on one line
+)
+_KEY_LINES_RE = re.compile(
     rf"{_LINE_BREAK}*[A-Za-z0-9+/]{{16,}}(?:{_LINE_BREAK}+[A-Za-z0-9+/]{{16,}})*"
     r"(?:(?:\r?\n|\\n)(?![A-Za-z0-9+/]+(?:=[^=\s]|:))[A-Za-z0-9+/]+)?={0,2}"
 )
@@ -125,7 +125,32 @@ def _mask_private_key_blocks(value: str) -> str:
 
 def _mask_cut_private_keys(value: str) -> str:
     """Mask a key whose END marker is missing; call it after every other rule."""
-    return _CUT_PRIVATE_KEY_RE.sub(lambda match: f"{match.group(1)}\n{REDACTED}", value)
+    return _mask_cut_private_keys(value)
+
+
+def _mask_cut_private_keys(value: str) -> str:
+    """Mask a key whose END marker is missing; call it after every other rule.
+
+    Behind each marker: up to four header lines, then the base64 lines.  The
+    steps are single matches one after the other, never one expression: as one,
+    trailing spaces behind a header line took 8 seconds.  Prose behind a quoted
+    marker has no run of 16 base64 characters there and stays.
+    """
+    parts, done = [], 0
+    for begin in _PRIVATE_KEY_BEGIN_RE.finditer(value):
+        position = begin.end()
+        if position <= done:
+            continue
+        for _ in range(4):
+            header = next(filter(None, (rule.match(value, position) for rule in _KEY_HEADER_RES)), None)
+            if header is None:
+                break
+            position = header.end()
+        lines = _KEY_LINES_RE.match(value, position)
+        if lines:
+            parts += [value[done:begin.end()], "\n", REDACTED]
+            done = lines.end()
+    return "".join(parts) + value[done:]
 
 
 # Bearer scheme + token. The 8-char minimum and the token charset keep prose
