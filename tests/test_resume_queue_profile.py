@@ -627,6 +627,25 @@ def test_b2_unreadable_linked_entry_is_distinct_from_a_missing_one(tmp_path: Pat
         path.chmod(0o600)
 
 
+@pytest.mark.parametrize(
+    "raw",
+    ["", "{not json", "[]", '{"queue_id": "only-this"}'],
+    ids=["empty", "broken-json", "not-an-object", "required-field-absent"],
+)
+def test_b2_undecodable_entry_is_unreadable_not_missing(tmp_path: Path, raw: str) -> None:
+    """A file that is there but cannot be decoded must never read as missing."""
+    from lh_harness.queue import QueueStore
+
+    store = QueueStore(tmp_path)
+    entry = store.create({"name": "undecodable", "task": "t", "workspace": str(tmp_path), "trio": "kimi", "requested_by": "ci"})
+    path = tmp_path / "queue" / f"{entry.queue_id}.json"
+    path.write_text(raw, encoding="utf-8")
+    with pytest.raises(ValueError, match="unreadable queue entry") as excinfo:
+        store.get_for_resume(entry.queue_id)
+    assert entry.queue_id in str(excinfo.value)
+    assert store.get_for_resume("q-0000000000000000") is None
+
+
 @pytest.mark.parametrize("mode", ["retry", "continue"])
 def test_b2_entry_belonging_to_another_run_keeps_its_none_pin(monkeypatch, tmp_path: Path, mode: str) -> None:
     client, _app, sup, entry, _root = _maintenance_app(
