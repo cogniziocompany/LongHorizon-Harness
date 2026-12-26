@@ -233,30 +233,54 @@ async def test_resume_refuses_a_tampered_delta_and_fails_closed(
     the delta self-digest check is what refuses.  (An APPEND of a modified
     copy would be refused as a duplicate identity before any digest is
     computed, which would leave the digest check unexercised.)
+
+    The second variant replaces the same line with a MALFORMED payload -- a
+    JSON value that is not an object -- so the refusal happens on the shape
+    of the delta rather than on its digest.  Both variants must fail closed
+    the same way.
     """
 
-    await _write_two_clean_rounds(tmp_path)
+    for label, tamper in (
+        (
+            "tampered-content",
+            lambda line: json.dumps(
+                {
+                    **json.loads(line),
+                    "changes": {
+                        "round_2": asdict(_round_record(2, plan_text="tampered"))
+                    },
+                },
+                ensure_ascii=False,
+            ),
+        ),
+        ("malformed-payload", lambda _line: json.dumps(["not", "an", "object"])),
+    ):
+        run_dir = tmp_path / label
+        run_dir.mkdir()
+        await _write_two_clean_rounds(run_dir)
 
-    # Tamper with the last delta line, in place.
-    path = _native_dir(tmp_path) / "deltas.jsonl"
-    lines = path.read_text(encoding="utf-8").splitlines()
-    tampered = json.loads(lines[-1])
-    tampered["changes"] = {"round_2": asdict(_round_record(2, plan_text="tampered"))}
-    lines[-1] = json.dumps(tampered, ensure_ascii=False)
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        # Tamper with the last delta line, in place.
+        path = _native_dir(run_dir) / "deltas.jsonl"
+        lines = path.read_text(encoding="utf-8").splitlines()
+        lines[-1] = tamper(lines[-1])
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    report, agent = await _run_manager(tmp_path, resume=True, replies=[])
+        report, agent = await _run_manager(run_dir, resume=True, replies=[])
 
-    # Fail closed: the run is FAILED with the native-checkpoint abort reason.
-    assert report["status"] == "failed", "a refused chain is a failed run"
-    assert report["abort_reason"] == "native_checkpoint_restore_failed"
-    assert "delta self-digest mismatch" in report["failure_reason"], (
-        "the refusal reason names the check that refused it"
-    )
+        # Fail closed: the run is FAILED with the native-checkpoint abort reason.
+        assert report["status"] == "failed", f"[{label}] a refused chain is a failed run"
+        assert report["abort_reason"] == "native_checkpoint_restore_failed"
+        assert "native checkpoint restore failed" in report["failure_reason"], (
+            f"[{label}] the refusal is reported as a native checkpoint restore failure"
+        )
+        if label == "tampered-content":
+            assert "delta self-digest mismatch" in report["failure_reason"], (
+                "the refusal reason names the check that refused it"
+            )
 
-    # No prompt to any agent: the loop never started, so no round was planned,
-    # executed or replayed.
-    assert agent.prompts == [], "no agent was prompted after a refused chain"
+        # No prompt to any agent: the loop never started, so no round was planned,
+        # executed or replayed.
+        assert agent.prompts == [], f"[{label}] no agent was prompted"
 
 
 def _round_record(round_index: int, *, plan_text: str) -> ManagedRound:
