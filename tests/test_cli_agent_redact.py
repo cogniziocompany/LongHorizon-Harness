@@ -88,7 +88,20 @@ def test_redact_secrets_stays_fast_on_long_text():
 
     from lh_harness.adapters.cli_agent import redact_secrets
 
-    start = time.perf_counter()
-    for text in ("a." * 50_000, "a-" * 50_000, "a://" * 25_000, "a_" * 50_000, "token " * 20_000):
+    # One bound per shape: a sum would hide one slow rule behind the fast ones.
+    for text in ("a." * 50_000, "a-" * 50_000, "a://" * 25_000, "a_" * 50_000, "token " * 20_000, "-" * 40_000, "--a" * 20_000, "--token x " * 20_000):
+        start = time.perf_counter()
         redact_secrets(text)
-    assert time.perf_counter() - start < 5
+        assert time.perf_counter() - start < 2, text[:12]
+
+
+def test_flag_values_are_masked_in_every_form():
+    for text, out in (
+        ("run --token=made-up x", "run --token=***REDACTED*** x"),
+        ("run --api-key 'made up' x", "run --api-key ***REDACTED*** x"),
+        ("run --x-access_token \"made up\" x", "run --x-access_token ***REDACTED*** x"),
+        ("--token --password=made-up", "--token ***REDACTED***"),
+        ("a--b-secret=made-up", "a--b-secret=***REDACTED***"),
+        ("the token was fine", "the token was fine"),
+    ):
+        assert redact_secrets(text) == out
