@@ -116,6 +116,7 @@ def test_secret_right_behind_a_cut_off_private_key_is_masked_too():
     for sep in ("\n", "\\n", ""):
         out = redact_text(f"{key}{sep}password=hunter2x")
         assert "hunter2x" not in out and "TUFE" not in out, repr(sep)
+        assert "password=" in out or not sep, repr(sep)
 
 
 def test_private_key_marker_in_prose_stays_readable():
@@ -228,7 +229,7 @@ def test_rules_stay_fast_on_long_text():
     import time
 
     # One bound per shape: a sum would hide one slow rule behind seven fast ones.
-    for text in ("a." * 100_000, "a://" * 50_000, "a:b@" * 50_000, "eyJ" * 60_000, "https://" + "u:" * 60_000, "x@" * 80_000, "password" * 30_000, "passwd-" * 30_000, ("-----BEGIN RSA " + "PRIVATE KEY-----") * 8_000, ("-----BEGIN RSA " + "PRIVATE KEY-----\n") * 8_000, ("-----BEGIN RSA " + "PRIVATE KEY-----\n" + "A" * 64 + "\n") * 3_000, "-----BEGIN RSA " + "PRIVATE KEY-----" + " " * 200_000, "-----BEGIN RSA " + "PRIVATE KEY-----" + "\nAb: x" * 40_000):
+    for text in ("a." * 100_000, "a://" * 50_000, "a:b@" * 50_000, "eyJ" * 60_000, "https://" + "u:" * 60_000, "x@" * 80_000, "password" * 30_000, "passwd-" * 30_000, ("-----BEGIN RSA " + "PRIVATE KEY-----") * 8_000, ("-----BEGIN RSA " + "PRIVATE KEY-----\n") * 8_000, ("-----BEGIN RSA " + "PRIVATE KEY-----\n" + "A" * 64 + "\n") * 3_000, "-----BEGIN RSA " + "PRIVATE KEY-----" + " " * 200_000, "-----BEGIN RSA " + "PRIVATE KEY-----" + "\nAb: x" * 40_000, "-----BEGIN RSA " + "PRIVATE KEY-----" + ("\nAb: x" + " " * 60) * 4, "-----BEGIN RSA " + "PRIVATE KEY-----" + ("\nAb: x" + " " * 400) * 200, "-----BEGIN RSA " + "PRIVATE KEY-----" + "> | " * 40_000):
         start = time.perf_counter()
         redact_text(text)
         assert time.perf_counter() - start < 2, text[:12]
