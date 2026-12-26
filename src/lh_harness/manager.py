@@ -300,25 +300,24 @@ async def _run_impl(
     mid_round_resume_phases: frozenset[str] = frozenset()
 
     if resume:
-        # easybutt0n-171 stage 4 slice 2 (C1): under the flag the native
-        # chain is validated BEFORE the loop state is rebuilt.  The chain is
-        # the source of truth; the ledger is only a cross-check.  A refused
-        # chain ends the run -- fail closed, no prompt to any agent.
-        native_chain_rounds: list[ManagedRound] | None = None
-        if getattr(config, "native_checkpoint", False):
-            try:
-                native_chain_rounds = _load_native_chain(role_dir)
-            except (ValueError, OSError) as exc:
-                # ``IncompleteContext`` is a ``ValueError``.
-                return _native_restore_failed(config, task, exc, _run_progress)
         # A resumed worker reopens the same ledger, so the loop continues from
         # the recorded rounds instead of restarting at 1.  The Manager prompt is
         # rebuilt entirely from task + rounds + task state + contract, so
         # replaying the ledger restores the full planning context.
-        if native_chain_rounds is not None:
-            rounds.extend(native_chain_rounds)
-        else:
-            rounds.extend(_recorded_rounds(role_dir))
+        restored_rounds: list[ManagedRound] | None = None
+        # easybutt0n-171 stage 4 slice 2 (C1): under the flag the native
+        # chain is validated BEFORE the loop state is rebuilt.  The chain is
+        # the source of truth; the ledger is only a cross-check.  A refused
+        # chain ends the run -- fail closed, no prompt to any agent.
+        if getattr(config, "native_checkpoint", False):
+            try:
+                restored_rounds = _load_native_chain(role_dir)
+            except (ValueError, OSError) as exc:
+                # ``IncompleteContext`` is a ``ValueError``.
+                return _native_restore_failed(config, task, exc, _run_progress)
+        rounds.extend(
+            _recorded_rounds(role_dir) if restored_rounds is None else restored_rounds
+        )
         if rounds:
             round_index = rounds[-1].round_index
             last_plan = rounds[-1].plan_text
@@ -2903,9 +2902,8 @@ _ROUTE_VALUES = frozenset(
 # --------------------------------------------------------------------------
 # Native checkpoint chain (easybutt0n-171 stage 4, slice 2)
 #
-# The manifest library is imported LAZILY, inside the helpers that need it,
-# so an off run never imports it and never creates a file under
-# ``role_dir/native_checkpoint/``.  Off means exactly today's behaviour.
+# The manifest library is imported LAZILY, inside the helpers that need it, so
+# an off run never imports it and never writes under ``role_dir/native_checkpoint``.
 # --------------------------------------------------------------------------
 
 #: The pinned mandatory state schema set.  A module-level constant, so no
@@ -2956,8 +2954,7 @@ def _native_handoff_document(
     in the order and spelling ``from_document`` reads.  The base document is
     the authority for the base triple; the terminal names its identity under
     ``delta_id`` and is compared by whole-dict equality, so it carries no extra
-    key.  The handoff binds no ``config_in_force``: the native handoff does
-    not bind retention yet.
+    key.  The handoff binds no ``config_in_force``: retention is not bound yet.
     """
 
     from .checkpoint import SCHEMA_ID
@@ -2965,9 +2962,7 @@ def _native_handoff_document(
     return {
         "schema": SCHEMA_ID,
         "scope": scope,
-        "required_state_schemas": {
-            key: dict(value) for key, value in NATIVE_STATE_SCHEMAS.items()
-        },
+        "required_state_schemas": dict(NATIVE_STATE_SCHEMAS),
         "expected_base": {
             "checkpoint_id": base_document["checkpoint_id"],
             "sequence": base_document.get("sequence", 0),
@@ -3087,16 +3082,16 @@ def _append_native_delta(role_dir: Path, record: ManagedRound) -> dict[str, Any]
         for key in ("tenant_id", "task_id", "policy_revision")
         if key in base_document
     }
-    # The predecessor is the last link of the chain; the deltas are ordered by
-    # sequence, and the log is append-only, so the last one is the last link.
+    # The predecessor is the last link of the chain; the log is append-only and
+    # the deltas carry contiguous sequences, so the highest sequence is it.
     previous_id = base_document["checkpoint_id"]
     previous_digest = base_document["digest"]
     for delta in sorted(deltas, key=lambda item: item.get("sequence", 0)):
-        if isinstance(delta.get("delta_id"), str):
-            previous_id = delta["delta_id"]
-            digest = delta.get("digest")
-            if isinstance(digest, str):
-                previous_digest = digest
+        delta_id = delta.get("delta_id")
+        digest = delta.get("digest")
+        if isinstance(delta_id, str) and isinstance(digest, str):
+            previous_id = delta_id
+            previous_digest = digest
     delta = DeltaManifest(
         delta_id=f"d-{record.round_index}",
         sequence=record.round_index,
