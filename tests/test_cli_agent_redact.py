@@ -46,3 +46,22 @@ def test_stored_transcript_is_redacted(tmp_path) -> None:
         assert GHP not in stored
         assert MASK in stored
         assert COMMIT in stored
+
+
+def test_url_password_after_other_characters():
+    from lh_harness.adapters.cli_agent import redact_secrets
+
+    for front in ("", "x ", "--", "url=", "(", "git+", "a.b."):
+        text = front + "https://me:made-up-7@host.example/p"
+        assert redact_secrets(text) == front + "https://me:***REDACTED***@host.example/p"
+
+
+def test_redact_secrets_stays_fast_on_long_text():
+    import time
+
+    from lh_harness.adapters.cli_agent import redact_secrets
+
+    start = time.perf_counter()
+    for text in ("a." * 50_000, "a-" * 50_000, "a://" * 25_000, "a_" * 50_000, "token " * 20_000):
+        redact_secrets(text)
+    assert time.perf_counter() - start < 5

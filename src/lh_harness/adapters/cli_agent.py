@@ -76,7 +76,9 @@ _SECRET_PATTERNS = (
     re.compile(rf"\b([A-Za-z0-9_]*{_SECRET_NAME}\s*=){_SECRET_VALUE}", re.I),
     re.compile(rf"(--[A-Za-z0-9-]*{_SECRET_NAME}[= ]){_SECRET_VALUE}", re.I),
     # Credentials embedded in a URL: https://x-access-token:<tok>@host, https://user:<pw>@host
-    re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s/:@]+:)[^\s/@]+(?=@)", re.I),
+    # The scheme starts only where a run of its characters starts: from every inner
+    # dot or hyphen the search would walk the whole run again.
+    re.compile(r"((?<![a-z0-9+.-])[a-z0-9+.-]+://[^\s/:@]+:)[^\s/@]+(?=@)", re.I),
 )
 # Bare token shapes with no NAME= in front. Deliberately NOT experience.redact's
 # long-hex rule: transcripts quote sha256 digests and 40-char commit ids.
