@@ -23,6 +23,7 @@ network. The pattern set (per the task spec):
 * unbroken hex strings of 32+ characters (API hashes, tokens, key material);
 * the password in a URL (``scheme://user:<value>@host``), scheme, user and
   host kept; a shell reference such as ``${VAR}`` is a placeholder and stays;
+  a user part longer than 256 characters is not recognized;
 * JSON web tokens (``eyJ`` header, two or more dot-separated parts);
 * Slack tokens (``xoxb-`` and siblings, ``xapp-``) and AWS key ids;
 * known secret env var NAMES — whenever one of those names appears with an
