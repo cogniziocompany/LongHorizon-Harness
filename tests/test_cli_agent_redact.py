@@ -27,6 +27,25 @@ def test_bare_github_tokens_and_url_credentials_are_masked() -> None:
     assert redact_secrets(out) == out  # idempotent
 
 
+def test_private_keys_are_masked_whole_or_cut_off() -> None:
+    begin, end = (f"-----{word} RSA PRIVATE KEY-----" for word in ("BEGIN", "END"))
+    line = "TUFERVVQ" * 8
+    whole = f"cat key\n{begin}\n{line}\n{line}\n{end}\ndone"
+    cut = f"cat key\n{begin}\n{line}\n{line[:20]}\npassword=hunter2x"
+    for text in (whole, cut, whole + "\n" + cut):
+        out = redact_secrets(text)
+        assert "TUFE" not in out and "hunter2x" not in out
+        assert begin in out and MASK in out
+        assert redact_secrets(out) == out  # idempotent
+    assert redact_secrets(whole).endswith(f"{end}\ndone")
+
+
+def test_a_quoted_key_marker_and_digests_behind_it_stay_readable() -> None:
+    begin = "-----BEGIN RSA " + "PRIVATE KEY-----"
+    text = f"grep '{begin}' found nothing; commit {COMMIT}, sha256 {SHA256}"
+    assert redact_secrets(text) == text
+
+
 def test_hashes_and_commit_ids_are_not_masked() -> None:
     text = f"sha256 {SHA256}\ncommit {COMMIT}\nhttps://example.com/a/b?c=1"
     assert redact_secrets(text) == text
