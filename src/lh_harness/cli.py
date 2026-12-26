@@ -1513,6 +1513,8 @@ def main(argv: list[str] | None = None) -> int:
             args.allow_auditor_write_mcp = bool(run_defaults.get("allow_auditor_write_mcp", False))
         if not hasattr(args, "experience"):
             args.experience = bool(run_defaults.get("experience", False))
+        if not hasattr(args, "native_checkpoint"):
+            args.native_checkpoint = bool(run_defaults.get("native_checkpoint", False))
         if PROJECT_CONFIG_PATH.is_file():
             print(f"Using config: {PROJECT_CONFIG_PATH.resolve()}")
         return _run_command(args)
@@ -2637,6 +2639,7 @@ def _run_command(args: argparse.Namespace) -> int:
         workspace_base_mode=getattr(args, "workspace_base_mode", None),
         prompt_language=args.prompt_language,
         experience=bool(getattr(args, "experience", False)),
+        native_checkpoint=bool(getattr(args, "native_checkpoint", False)),
         **context_cap_defaults,
     )
     # Override character limits with CLI arguments if provided

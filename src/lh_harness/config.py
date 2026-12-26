@@ -104,6 +104,7 @@ _RUN_KEYS = {
     "dashboard_port",
     "allow_auditor_write_mcp",
     "experience",
+    "native_checkpoint",
     "worker_memory_max",
     "roles",
     "timeouts",
@@ -343,6 +344,12 @@ dashboard_port = 0
 # role_orchestration/experience.jsonl in the run dir at finalization. Off by
 # default; LH_HARNESS_EXPERIENCE=1 overrides in either direction.
 # experience = false
+
+# easybutt0n-171 stage 4 slice 2: the native checkpoint chain. A run that
+# writes a manifest base at start and one delta per completed round, and a
+# resume that validates the chain before rebuilding loop state. Off by
+# default; off runs write no file under role_orchestration/native_checkpoint.
+# native_checkpoint = false
 
 [run.timeouts]
 manager = 300
@@ -1081,6 +1088,10 @@ def _flatten_run_table(run: dict[str, Any], source: Path | None = None) -> dict[
         )
     if "experience" in run:
         defaults["experience"] = _boolean(run["experience"], "run.experience")
+    if "native_checkpoint" in run:
+        defaults["native_checkpoint"] = _boolean(
+            run["native_checkpoint"], "run.native_checkpoint"
+        )
     if "worker_memory_max" in run:
         defaults["worker_memory_max"] = _worker_memory_max(run["worker_memory_max"])
 
