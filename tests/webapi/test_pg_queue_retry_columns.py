@@ -972,3 +972,62 @@ def test_threads_of_one_store_never_share_an_open_transaction():
     for thread in threads:
         thread.join(10)
     assert most == 1
+
+
+# --- easybutt0n-489: the schema of an empty database -------------------------
+
+
+class _SchemaTxn:
+    def __init__(self, there: bool, refuse: bool = False) -> None:
+        self.there, self.refuse, self.sent = there, refuse, []
+
+    def execute(self, sql: str, params: Any = None) -> "_SchemaTxn":
+        self.sent.append(sql)
+        if self.refuse and sql.startswith("CREATE"):
+            raise RuntimeError("permission denied for database x")
+        return self
+
+    def fetchall(self) -> list[Any]:
+        return [(1,)] if self.there else []
+
+
+def test_a_schema_that_is_there_is_not_created_again() -> None:
+    txn = _SchemaTxn(there=True)
+    pg_queue.PgQueueStore._ensure_schema(txn)
+    assert not [sql for sql in txn.sent if "CREATE" in sql]
+
+
+def test_a_missing_schema_is_created() -> None:
+    txn = _SchemaTxn(there=False)
+    pg_queue.PgQueueStore._ensure_schema(txn)
+    assert txn.sent[-1] == "CREATE SCHEMA harness"
+
+
+def test_a_role_that_may_not_create_the_schema_is_told_what_to_do() -> None:
+    with pytest.raises(pg_queue.OperationalError, match="run CREATE SCHEMA harness as its owner.*permission denied"):
+        pg_queue.PgQueueStore._ensure_schema(_SchemaTxn(there=False, refuse=True))
+
+
+def test_the_store_starts_on_an_empty_database() -> None:
+    from urllib.parse import urlsplit, urlunsplit
+    from uuid import uuid4
+
+    first = _live_store()  # skips without a scratch database
+    url = first.database_url
+    first._conn.close()
+    import psycopg
+
+    name = "lhh_empty_" + uuid4().hex[:10]
+    with psycopg.connect(url, autocommit=True) as admin:
+        admin.execute(f"CREATE DATABASE {name}")
+        try:
+            empty = urlunsplit(urlsplit(url)._replace(path="/" + name))
+            for _ in range(2):  # the second start finds the schema
+                store = pg_queue.PgQueueStore(empty)
+                try:
+                    assert store.list() == []
+                finally:
+                    store._conn.close()
+        finally:
+            admin.execute(f"DROP DATABASE {name} WITH (FORCE)")
+
