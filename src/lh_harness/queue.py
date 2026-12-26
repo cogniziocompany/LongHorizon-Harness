@@ -1402,7 +1402,7 @@ def compute_arg_digest(request: dict[str, Any]) -> str:
     COVERED -- every field of the normalized request that decides the work: ``name``, ``task``,
     ``workspace``, ``max_rounds``, ``trio``, ``model``, ``roles``, ``priority``, ``branch``,
     ``continue_branch``, ``base_check``, ``requested_by``, ``requested_by_claimed``, ``dedup_key``,
-    ``requester`` (minus its session and observation keys), ``time_limit_minutes``, ``gtm_manager``,
+    ``requester`` (minus its session and observation keys; an ``address`` the caller sent IS covered), ``time_limit_minutes``, ``gtm_manager``,
     ``work_origin``, ``on_finish``, ``result_files``.  There is no ``node`` field in the request: the node
     is where the entry runs, not what was asked.
 
