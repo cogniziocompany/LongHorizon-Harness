@@ -222,17 +222,44 @@ def test_launcher_never_double_launches_same_workspace(tmp_path: Path) -> None:
     assert len(supervisor.created) == 0
 
 
-def test_launcher_key_health_gating(tmp_path: Path) -> None:
+@pytest.fixture
+def key_health_url():
+    """Two healthy keys and one that is not, served over http as in operation.
+
+    A file:// address is no stand-in: the launcher reads with httpx when it is
+    installed, httpx reads no file://, and an unreadable answer counts as "not
+    healthy".  The refusal test then passed for the wrong reason.
+    """
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    body = json.dumps({"healthy_keys": [{"healthy": True}, {"healthy": True}, {"healthy": False}]}).encode()
+
+    class Health(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Health)
+    Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_launcher_key_health_gating(tmp_path: Path, key_health_url: str) -> None:
     root, store, supervisor = _fixture(tmp_path)
     config = default_queue_config()
     config["capacity"]["min_healthy_keys"] = 3
 
-    health_file = tmp_path / "health.json"
-    health_file.write_text(
-        json.dumps({"healthy_keys": [{"healthy": True}, {"healthy": True}, {"healthy": False}]}),
-        encoding="utf-8",
-    )
-    config["capacity"]["key_health_url"] = health_file.as_uri()
+    config["capacity"]["key_health_url"] = key_health_url
 
     launcher = Launcher(supervisor, store, queue_config=config)
     entry = store.create(_base_entry(trio="kimi"))
@@ -244,17 +271,12 @@ def test_launcher_key_health_gating(tmp_path: Path) -> None:
     assert any("key health insufficient" in reason for reason in updated.skip_reasons)
 
 
-def test_launcher_key_health_allows_kimi_when_threshold_met(tmp_path: Path) -> None:
+def test_launcher_key_health_allows_kimi_when_threshold_met(tmp_path: Path, key_health_url: str) -> None:
     root, store, supervisor = _fixture(tmp_path)
     config = default_queue_config()
     config["capacity"]["min_healthy_keys"] = 2
 
-    health_file = tmp_path / "health.json"
-    health_file.write_text(
-        json.dumps({"healthy_keys": [{"healthy": True}, {"healthy": True}, {"healthy": False}]}),
-        encoding="utf-8",
-    )
-    config["capacity"]["key_health_url"] = health_file.as_uri()
+    config["capacity"]["key_health_url"] = key_health_url
 
     launcher = Launcher(supervisor, store, queue_config=config)
     entry = store.create(_base_entry(trio="kimi"))
