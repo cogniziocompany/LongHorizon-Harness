@@ -241,6 +241,12 @@ def _kill_pid(pid: int, expected_identity: str | None = None) -> bool:
     that can raise replaces the real failure with a cleanup failure and
     leaves the remaining processes running.  A process that is already gone
     is a success, not an error.
+
+    ``SIGKILL`` is asynchronous: ``os.kill`` returns as soon as the signal is
+    queued, while the process is still visible in ``/proc`` for a moment
+    afterwards.  A caller that checks "is it gone?" straight after this call
+    would still see it.  So the process is waited for here, and the call only
+    reports success once the pid is really out of ``/proc``.
     """
 
     cmdline = _read_cmdline(pid)
@@ -259,7 +265,24 @@ def _kill_pid(pid: int, expected_identity: str | None = None) -> bool:
         return False
     except PermissionError:
         return False
+    _wait_gone(pid)
     return True
+
+
+def _wait_gone(pid: int, timeout: float = 10.0) -> bool:
+    """Wait until the pid is really out of ``/proc``.
+
+    Returns True when the pid is gone, False when it was still there after
+    ``timeout`` seconds.  The pid is only ever READ here; nothing is ended
+    by name or by pattern.
+    """
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _read_cmdline(pid):
+            return True
+        time.sleep(0.02)
+    return not _read_cmdline(pid)
 
 
 class _Registry:
