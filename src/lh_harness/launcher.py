@@ -1690,6 +1690,19 @@ class Launcher:
             failed_entry.skip_reasons.append(note)
             self.queue_store.update(failed_entry)
 
+    def _make_owed(self, failed_entry: QueueEntry, note: str, make: Callable[[], Any]) -> None:
+        """Make the successor the note on this entry stands for, then drop the note."""
+        self._owed_again = False
+        make()
+        if self._owed_again:
+            return  # the store was busy: the note stays for a later pass
+        fresh = self.queue_store.get(failed_entry.queue_id)
+        if fresh is not None and note in fresh.skip_reasons:
+            fresh.skip_reasons.remove(note)
+            self.queue_store.update(fresh)
+            # The caller writes its own object once more.
+            failed_entry.skip_reasons = list(fresh.skip_reasons)
+
     def _settle_owed_successors(self, entries: list[QueueEntry]) -> None:
         """Make the successors an earlier pass could not; stop at the first refusal."""
         for entry in entries:
@@ -1802,8 +1815,16 @@ class Launcher:
                 elif policy_stop:
                     from .on_finish import POLICY_UNREADABLE
                     cause = POLICY_UNREADABLE
+                # Whether a successor follows is known here, so it is written with
+                # the failure itself: a service that dies before the successor is
+                # made leaves the note, and a later pass makes it (easybutt0n-176).
+                owed = None
+                if interrupted is not None:
+                    owed = _RECOVERY_OWED + INTERRUPTED_BY_RESTART
+                elif self._is_retryable_cause(cause):
+                    owed = _RETRY_OWED + cause
                 updated = self.queue_store.mark_failed(
-                    entry.queue_id, reason=cause[:_MAX_REASON_LEN]
+                    entry.queue_id, reason=cause[:_MAX_REASON_LEN], owed=owed
                 )
                 if interrupted is not None and updated is not None:
                     # Record the interruption as the entry's own failure cause
@@ -1851,11 +1872,14 @@ class Launcher:
                     # The interrupted run's workspace is cleaned (stashed, and
                     # the stash kept) BEFORE the successor is created, and the
                     # successor is created exactly once.
-                    self._recover_interrupted_run(entry, updated, status)
+                    if updated is not None:
+                        failed = updated
+                        self._make_owed(failed, owed, lambda: self._recover_interrupted_run(entry, failed, status))
                 # Retry only genuinely retryable backend faults; human stops,
                 # max_rounds and invalid tasks stay failed with no successor.
-                elif updated is not None and self._is_retryable_cause(cause):
-                    self._handle_retry(updated, cause)
+                elif updated is not None and owed:
+                    failed = updated
+                    self._make_owed(failed, owed, lambda: self._handle_retry(failed, cause))
             if updated is not None:
                 updated.last_checked_at = _now()
                 self.queue_store.update(updated)
@@ -2912,7 +2936,8 @@ class Launcher:
                 return False
         except Exception as exc:
             failure_reason = f"launch failed: {exc}"
-            updated = self.queue_store.mark_failed(entry.queue_id, failure_reason)
+            owed = _RETRY_OWED + failure_reason if self._is_retryable_cause(failure_reason) else None
+            updated = self.queue_store.mark_failed(entry.queue_id, failure_reason, owed=owed)
             self._emit_service_event(
                 "queue.skipped",
                 {
@@ -2923,15 +2948,16 @@ class Launcher:
             # Only transport-class launch failures requeue; a create_run
             # validation error (invalid task, workspace outside the root)
             # would reproduce identically on a successor, so it stays failed.
-            if updated is not None and self._is_retryable_cause(failure_reason):
-                self._handle_retry(updated, failure_reason)
+            if updated is not None and owed:
+                self._make_owed(updated, owed, lambda: self._handle_retry(updated, failure_reason))
             return False
         if not run_id:
             failure_reason = "launch returned no run id"
-            updated = self.queue_store.mark_failed(entry.queue_id, failure_reason)
+            owed = _RETRY_OWED + failure_reason if self._is_retryable_cause(failure_reason) else None
+            updated = self.queue_store.mark_failed(entry.queue_id, failure_reason, owed=owed)
             # Handle retry for retryable causes
-            if updated is not None and self._is_retryable_cause(failure_reason):
-                self._handle_retry(updated, failure_reason)
+            if updated is not None and owed:
+                self._make_owed(updated, owed, lambda: self._handle_retry(updated, failure_reason))
             return False
         launched = self.queue_store.mark_launched(entry.queue_id, run_id)
         # Confirm the worker is durable before consuming capacity. A create_run
