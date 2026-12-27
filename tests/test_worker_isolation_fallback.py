@@ -529,7 +529,24 @@ def test_limit_resolution_precedence_kept(explicit, env, config, expected) -> No
     )
 
 
-def test_ct110_scope_failure_retries_without_an_address_space_rlimit(tmp_path) -> None:
+@pytest.fixture
+def no_delegated_subtree(monkeypatch):
+    """The host without ``Delegate=``: the cgroup fallback cannot be prepared.
+
+    Said out loud, because a suite started the way the service is started
+    (its own unit, ``Delegate=memory pids``) HAS a subtree, and then the retry
+    rightly takes the bounded cgroup plan instead of the log-only one.
+    """
+
+    def refuse(*args, **kwargs):
+        raise OSError("no delegated cgroup subtree on this host")
+
+    monkeypatch.setattr(worker_isolation, "_prepare_child_cgroup", refuse)
+
+
+def test_ct110_scope_failure_retries_without_an_address_space_rlimit(
+    tmp_path, no_delegated_subtree
+) -> None:
     """rc=1 + "Failed to start transient scope unit: Access denied" retries.
 
     The real CT110 stderr matches none of the legacy phrase signatures, so
@@ -564,6 +581,45 @@ def test_ct110_scope_failure_retries_without_an_address_space_rlimit(tmp_path) -
     assert _marker_lines(worker_marker) == ["worker"]
 
 
+def test_scope_failure_takes_the_bounded_cgroup_plan_when_it_can(
+    tmp_path, monkeypatch
+) -> None:
+    """With a delegated subtree the retry stays bounded, it is not log-only."""
+
+    from lh_harness.supervisor.service import RunSupervisor
+
+    child = "/test.slice/fake.service/run-delegated"
+    asked = []
+
+    def prepare(run_id, limit, *, root=None):
+        asked.append(run_id)
+        return child
+
+    monkeypatch.setattr(worker_isolation, "_prepare_child_cgroup", prepare)
+    monkeypatch.setattr(worker_isolation, "_enter_cgroup", lambda *a, **k: None)
+    # No real cgroup here, so the read-back of the pid is answered for it.
+    monkeypatch.setattr(
+        worker_isolation, "verify_pid_cgroup", lambda pid, expected: expected == child
+    )
+    supervisor = RunSupervisor(tmp_path / "runs", workspace_root=tmp_path)
+    launcher_marker = str(tmp_path / "launches")
+    worker_marker = str(tmp_path / "worker-ran")
+    record, process = _run_isolated(
+        supervisor,
+        _scope_plan(_LAUNCHER_PROBE, launcher_marker, worker_marker),
+        "run-delegated",
+        tmp_path / "runs" / "run-delegated" / "worker.log",
+        tmp_path,
+    )
+
+    assert record["mechanism"] == worker_isolation.MECHANISM_CGROUP
+    assert record["cgroup"] == child
+    assert asked == ["run-delegated"]
+    assert process.returncode == 0
+    assert _marker_lines(launcher_marker) == ["launcher"]
+    assert _marker_lines(worker_marker) == ["worker"]
+
+
 def test_ct110_stderr_matches_no_legacy_signature_structurally() -> None:
     """The decision is structural; the phrase list stays log-only."""
 
@@ -574,7 +630,9 @@ def test_ct110_stderr_matches_no_legacy_signature_structurally() -> None:
     assert scope_launch_failed(None, tail) is False
 
 
-def test_poll_none_after_cgroup_wait_briefly_waits_for_exit(tmp_path) -> None:
+def test_poll_none_after_cgroup_wait_briefly_waits_for_exit(
+    tmp_path, no_delegated_subtree
+) -> None:
     """poll() still None after the cgroup wait: settle the exit first."""
 
     from lh_harness.supervisor.service import RunSupervisor
