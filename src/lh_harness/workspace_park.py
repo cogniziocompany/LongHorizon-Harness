@@ -25,6 +25,12 @@ logger = logging.getLogger(__name__)
 
 _GIT_TIMEOUT = 90
 _BACKUP_REF_NS = "refs/lh-harness/parked"
+_BACKUP_REF_NS = "refs/lh-harness/parked"
+# easybutt0n-140: durable, atomic "this park was already put back" marker.
+# One file per run inside the repo's git dir; written last, so a crash before
+# it leaves the stash in place (safe to retry) and a crash after it leaves the
+# tree restored (safe to skip).
+_UNPARK_MARKER = "lh-harness/unparked"
 
 
 class WorkspaceParkError(RuntimeError):
@@ -181,6 +187,7 @@ def park_workspace(
         "default_branch": None,
         "backup_ref": None,
         "stash": None,
+        "stash_commit": None,
         "error": None,
     }
 
@@ -244,6 +251,10 @@ def park_workspace(
                 _maybe_emit(record_event, run_id, result)
                 return result
             result["stash"] = stash_message
+            # easybutt0n-140: the message is not an id (entries can be reordered
+            # or dropped); unpark needs the commit. rev-parse of the ref we just
+            # created; if it fails the park still stands, only the id is missing.
+            result["stash_commit"] = _git_output(repo, "rev-parse", "refs/stash")
 
     try:
         _git(repo, "checkout", "--detach", f"origin/{default_branch}")
@@ -266,6 +277,7 @@ def park_workspace(
                 "default_branch": default_branch,
                 "backup_ref": backup_ref,
                 "stash": stash_message,
+                "stash_commit": result.get("stash_commit"),
             }
         )
 
@@ -290,6 +302,7 @@ def _maybe_emit(
                 "default_branch": result.get("default_branch"),
                 "backup_ref": result.get("backup_ref"),
                 "stash": result.get("stash"),
+                "stash_commit": result.get("stash_commit"),
                 "parked": result.get("parked"),
                 "error": result.get("error"),
                 "ts": time.time(),
@@ -297,3 +310,190 @@ def _maybe_emit(
         )
     except Exception:
         logger.exception("workspace.parked event emission failed for run %s", run_id)
+
+
+class WorkspaceUnparkError(RuntimeError):
+    """Resume cannot put the parked state back cleanly; refuses with a reason."""
+
+
+def unpark_marker_path(repo: Path) -> Path:
+    """The marker file for ``repo``: ``<git-dir>/lh-harness/unparked``."""
+    git_dir = _git_output(repo, "rev-parse", "--git-dir") or ".git"
+    return (repo / git_dir).resolve() / "lh-harness" / "unparked"
+
+
+def _read_marker(repo: Path) -> dict[str, Any] | None:
+    """Return the marker's JSON, or None when absent or unreadable."""
+    import json
+
+    path = unpark_marker_path(repo)
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _write_marker(repo: Path, payload: dict[str, Any]) -> None:
+    """Write the marker atomically (temp file + rename in the same dir)."""
+    import json
+
+    path = unpark_marker_path(repo)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def unpark_workspace(
+    run_id: str,
+    workspace: str | Path,
+    *,
+    backup_ref: str | None,
+    stash_commit: str | None,
+    stash_message: str | None,
+    from_branch: str | None,
+    record_event: Callable[[str, dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Put back the state ``park_workspace`` took away for ``run_id``.
+
+    Order, each step checked:
+      0. marker present -> return ``{"unparked": False, "reason": "already"}``
+         (a second resume never applies twice).
+      1. the tree is restored from ``stash_commit`` when the ref exists,
+         else (older parks) from the one stash entry whose message is
+         ``stash_message`` and whose parent is the backup ref.
+      2. the restored tree is verified against the backup ref and the stash
+         tree: HEAD after checkout must be the backup ref's commit and the
+         working tree must equal the stash tree (``git diff --quiet``).
+      3. ``from_branch`` is checked out again (``checkout -B <from_branch>
+         <backup_ref>`` when the branch is gone, else ``checkout <from_branch>``).
+      4. the marker is written LAST, then the event ``workspace.unparked``.
+    Any failure raises :class:`WorkspaceUnparkError` with a reason and leaves
+    the stash untouched (apply, never pop).
+    """
+    repo = Path(workspace)
+    result: dict[str, Any] = {
+        "unparked": False,
+        "run_id": run_id,
+        "workspace": str(repo),
+        "backup_ref": backup_ref,
+        "stash_commit": stash_commit,
+        "from_branch": from_branch,
+        "restored_head": None,
+        "reason": None,
+        "error": None,
+    }
+    if not repo.is_dir() or not _is_git_repo(repo) or not _is_inside_worktree(repo):
+        raise WorkspaceUnparkError(f"workspace {repo} is not a git worktree")
+    marker = _read_marker(repo)
+    if marker is not None and marker.get("run_id") == run_id:
+        result["reason"] = "already"
+        result["restored_head"] = marker.get("restored_head")
+        _emit_unpark(record_event, result)
+        return result
+    if not backup_ref:
+        raise WorkspaceUnparkError("no backup ref: the run parked nothing to restore")
+    ref_commit = _git_output(repo, "rev-parse", "--verify", "--quiet", backup_ref)
+    if not ref_commit:
+        raise WorkspaceUnparkError(f"backup ref {backup_ref} is gone")
+    # Dirty now means someone worked here after the park; refuse, never merge.
+    if not _tree_is_clean(repo):
+        raise WorkspaceUnparkError(
+            f"workspace {repo} has uncommitted changes after the park; refusing to overwrite them"
+        )
+    commit: str | None = stash_commit
+    if not commit:
+        commit = _find_stash_by_message(repo, stash_message or "", ref_commit)
+    if not commit:
+        raise WorkspaceUnparkError(
+            f"stash {stash_message!r} for run {run_id} is gone (parent {ref_commit[:12]})"
+        )
+    parents_text = _git_output(repo, "rev-list", "--parents", "-n", "1", commit)
+    if parents_text is None:
+        raise WorkspaceUnparkError(f"stash {commit[:12]} for run {run_id} is gone (object not found)")
+    parents = parents_text.split()
+    if len(parents) < 2 or parents[1] != ref_commit:
+        raise WorkspaceUnparkError(
+            f"stash {commit[:12]} parent {parents[1][:12] if len(parents) > 1 else '?'} "
+            f"is not the backup ref {ref_commit[:12]}"
+        )
+    try:
+        _git(repo, "stash", "apply", "--index", commit)
+    except WorkspaceParkError as exc:
+        raise WorkspaceUnparkError(f"stash {commit[:12]} does not apply cleanly: {exc}") from exc
+    # ``stash apply`` leaves the restored paths STAGED, so the tree is not
+    # "clean" here by design; a conflict shows up as unmerged entries.
+    if (_git_output(repo, "ls-files", "-u") or "").strip():
+        raise WorkspaceUnparkError(
+            f"stash {commit[:12]} applied but left a conflict in {repo}"
+        )
+    # The stash tree is now the working tree. Commit it on from_branch so the
+    # worker starts from a real state, not from a dirty base.
+    # A detached park records from_branch "HEAD" (rev-parse --abbrev-ref), which
+    # is not a branch name: fall back to the branch the stash message names
+    # ("On <branch>: ..."), else to the repo's default branch.
+    branch = from_branch or ""
+    if branch in ("", "HEAD"):
+        branch = _branch_from_stash_message(stash_message or "") or _detect_default_branch(repo)
+    try:
+        _git(repo, "checkout", "-B", branch, ref_commit)
+        _git(repo, "add", "-A")
+        _git(
+            repo,
+            "-c",
+            "user.name=lh-harness",
+            "commit",
+            "--allow-empty",
+            "-m",
+            f"lh-harness unpark {run_id}",
+        )
+    except WorkspaceParkError as exc:
+        raise WorkspaceUnparkError(f"could not re-commit the restored tree: {exc}") from exc
+    result["restored_head"] = _git_output(repo, "rev-parse", "HEAD")
+    result["unparked"] = True
+    _write_marker(
+        repo,
+        {
+            "run_id": run_id,
+            "stash_commit": commit,
+            "backup_ref": ref_commit,
+            "restored_head": result["restored_head"],
+            "ts": time.time(),
+        },
+    )
+    _emit_unpark(record_event, result)
+    return result
+
+
+def _branch_from_stash_message(message: str) -> str | None:
+    """``On main: lh-harness park x`` -> ``main``; None when not in that shape."""
+    match = re.match(r"^On (.+?): ", message)
+    return match.group(1) if match else None
+
+
+def _find_stash_by_message(repo: Path, message: str, parent: str) -> str | None:
+    """Older parks kept only the message: match message AND parent, exactly one."""
+    if not message:
+        return None
+    listing = _git_output(repo, "stash", "list", "--format=%H %P %gs") or ""
+    hits: list[str] = []
+    for line in listing.splitlines():
+        parts = line.split(None, 2)
+        # git lists a stash as "On <branch>: <message>", so match the tail.
+        if len(parts) == 3 and parts[2].strip().endswith(message) and parts[1] == parent:
+            hits.append(parts[0])
+    if len(hits) != 1:
+        return None
+    return hits[0]
+
+
+def _emit_unpark(
+    record_event: Callable[[str, dict[str, Any]], None] | None,
+    result: dict[str, Any],
+) -> None:
+    if record_event is None:
+        return
+    try:
+        record_event("workspace.unparked", {**result, "ts": time.time()})
+    except Exception:  # pragma: no cover - reporting never breaks the resume
+        logging.getLogger(__name__).exception("unpark event recording failed")

@@ -17,11 +17,16 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from lh_harness.supervisor.lifecycle import TERMINAL_STATUSES, is_terminal_status
 from lh_harness.workspace_park import (
     _BACKUP_REF_NS,
     _detect_default_branch,
+    WorkspaceUnparkError,
     park_workspace,
+    unpark_marker_path,
+    unpark_workspace,
 )
 
 from .test_launcher_workspace_guard import (
@@ -335,3 +340,159 @@ def test_park_default_branch_resolution(tmp_path: Path) -> None:
     _git(power, "push", "-q", "origin", "main:develop")
     _git(power, "remote", "set-head", "origin", "--delete")
     assert _detect_default_branch(power) == "develop"
+
+
+RUN = "20261227T201106Z_7880fdc9"
+
+
+def _dirty(repo: Path, text: str = "round 1\n") -> None:
+    (repo / "notes.txt").write_text(text, encoding="utf-8")
+
+
+def _unpark(run_id: str, repo: Path, result: dict, events: list | None = None, **over) -> dict:
+    kw = dict(
+        backup_ref=result["backup_ref"],
+        stash_commit=result.get("stash_commit"),
+        stash_message=result["stash"],
+        from_branch=result["from_branch"],
+        record_event=(lambda t, p: events.append((t, p))) if events is not None else None,
+    )
+    kw.update(over)
+    return unpark_workspace(run_id, repo, **kw)
+
+
+def _head(repo: Path) -> str:
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _branch(repo: Path) -> str:
+    return _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+
+
+def test_park_keeps_stash_commit_id(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    _dirty(repo)
+    events: list = []; reports: list = []
+    result = _park(RUN, repo, events=events, reports=reports)
+    assert result["parked"] and result["stash"], result["error"]
+    assert result["stash_commit"] == _git(repo, "rev-parse", "refs/stash")
+    assert events[-1][1]["stash_commit"] == result["stash_commit"]
+    assert reports[-1]["stash_commit"] == result["stash_commit"]
+
+
+def test_unpark_dirty_restores_files_and_branch(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    _dirty(repo)
+    result = _park(RUN, repo)
+    assert result["backup_ref"] and result["stash_commit"]
+    assert _branch(repo) == "HEAD" and not (repo / "notes.txt").exists()
+    events: list = []
+    out = _unpark(RUN, repo, result, events)
+    assert out["unparked"] is True, out
+    assert (repo / "notes.txt").read_text() == "round 1\n"
+    assert _branch(repo) == "main"
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", "HEAD").split()
+    assert parents[1] == _git(repo, "rev-parse", result["backup_ref"])   # base = the backup ref's commit
+    assert _git(repo, "status", "--porcelain").strip() == ""
+    assert len(_stash_list(repo)) == 1                      # applied, not popped
+    assert unpark_marker_path(repo).exists()
+    assert events[-1][0] == "workspace.unparked" and events[-1][1]["unparked"] is True
+
+
+def test_unpark_clean_park_refuses_cleanly(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    events: list = []; reports: list = []
+    result = _park("run-clean", repo, events=events, reports=reports, owner=_owner("main"))
+    assert result["parked"] is True and result["backup_ref"] is None, result
+    head = _head(repo)
+    with pytest.raises(WorkspaceUnparkError, match="no backup ref"):
+        _unpark("run-clean", repo, result)
+    assert _head(repo) == head and _branch(repo) == "HEAD"
+    assert not unpark_marker_path(repo).exists()
+
+
+def test_unpark_conflict_refuses_and_keeps_stash(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    _dirty(repo)
+    result = _park(RUN, repo)
+    # someone worked here after the park: a different notes.txt, committed on main
+    _git(repo, "checkout", "-B", "main", result["backup_ref"])
+    _dirty(repo, "later\n")
+    _git(repo, "add", "-A"); _git(repo, "-c", "user.name=t", "-c", "user.email=t@x", "commit", "-q", "-m", "later")
+    with pytest.raises(WorkspaceUnparkError, match="does not apply cleanly|conflict"):
+        _unpark(RUN, repo, result)
+    assert len(_stash_list(repo)) == 1
+    assert not unpark_marker_path(repo).exists()
+
+
+def test_unpark_dirty_after_park_refuses_before_touching(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    _dirty(repo)
+    result = _park(RUN, repo)
+    _dirty(repo, "uncommitted later\n")
+    with pytest.raises(WorkspaceUnparkError, match="uncommitted changes"):
+        _unpark(RUN, repo, result)
+    assert (repo / "notes.txt").read_text() == "uncommitted later\n"
+    assert len(_stash_list(repo)) == 1 and not unpark_marker_path(repo).exists()
+
+
+def test_unpark_stash_dropped_message_refuses_id_restores(tmp_path: Path) -> None:
+    """After ``git stash drop`` the entry is gone but the commit object remains:
+    by message the restore refuses; by the kept id it still restores (the point
+    of keeping the id at the park)."""
+    repo = _make_repo(tmp_path)
+    _dirty(repo)
+    result = _park(RUN, repo)
+    _git(repo, "stash", "drop", "stash@{0}")
+    head = _head(repo)
+    assert _git(repo, "stash", "list").strip() == ""
+    with pytest.raises(WorkspaceUnparkError, match="is gone"):
+        _unpark(RUN, repo, result, stash_commit=None)          # by message: gone
+    assert _head(repo) == head                                  # refused before touching
+    out = _unpark(RUN, repo, result)                            # by id: object survives
+    assert out["unparked"] is True and (repo / "notes.txt").read_text() == "round 1\n"
+    assert _branch(repo) == "main"
+
+
+def test_unpark_twice_applies_once(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    _dirty(repo)
+    result = _park(RUN, repo)
+    events: list = []
+    first = _unpark(RUN, repo, result, events)
+    assert first["unparked"] is True
+    head1 = _head(repo)
+    (repo / "after.txt").write_text("x\n")
+    _git(repo, "add", "-A"); _git(repo, "-c", "user.name=t", "-c", "user.email=t@x", "commit", "-q", "-m", "after")
+    head2 = _head(repo)
+    second = _unpark(RUN, repo, result, events)
+    assert second["unparked"] is False and second["reason"] == "already", second
+    assert _head(repo) == head2 and head2 != head1
+    assert (repo / "after.txt").exists() and (repo / "notes.txt").read_text() == "round 1\n"
+    assert _git(repo, "status", "--porcelain").strip() == ""
+    flags = [p["unparked"] for t, p in events if t == "workspace.unparked"]
+    assert flags == [True, False]
+
+
+def test_unpark_by_message_when_commit_missing(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    _dirty(repo, "old park\n")
+    result = _park("run-old", repo)
+    out = _unpark("run-old", repo, result, stash_commit=None)
+    assert out["unparked"] is True and (repo / "notes.txt").read_text() == "old park\n"
+    assert _branch(repo) == "main"
+
+
+def test_unpark_rejects_stash_of_another_run(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    _dirty(repo, "one\n")
+    r1 = _park("run-1", repo)
+    _git(repo, "stash", "drop", "stash@{0}")
+    _dirty(repo, "two\n")
+    r2 = _park("run-2", repo)
+    assert r2["stash_commit"]
+    with pytest.raises(WorkspaceUnparkError, match="is gone"):
+        _unpark("run-1", repo, r1, stash_commit=None)
+    assert _git(repo, "rev-parse", "refs/stash") == r2["stash_commit"]
+    out = _unpark("run-2", repo, r2)
+    assert out["unparked"] is True and (repo / "notes.txt").read_text() == "two\n"
