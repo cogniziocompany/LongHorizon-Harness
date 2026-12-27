@@ -1004,7 +1004,7 @@ class PgQueueStore:
             entry.reason = reason[:_MAX_QUEUE_REASON_CHARS]
         return self.update(entry)
 
-    def mark_failed(self, queue_id: str, reason: str) -> QueueEntry | None:
+    def mark_failed(self, queue_id: str, reason: str, *, owed: str | None = None) -> QueueEntry | None:
         from .queue import _MAX_QUEUE_REASON_CHARS  # lazy: see TYPE_CHECKING note
 
         entry = self.get(queue_id)
@@ -1012,6 +1012,8 @@ class PgQueueStore:
             return None
         entry.status = "failed"
         entry.reason = reason[:_MAX_QUEUE_REASON_CHARS]
+        if owed:
+            entry.skip_reasons.append(owed)
         return self.update(entry)
 
     def record_skip(self, queue_id: str, reason: str) -> QueueEntry | None:
@@ -1020,7 +1022,8 @@ class PgQueueStore:
         entry = self.get(queue_id)
         if entry is None:
             return None
-        if entry.status != "pending":
+        # Pending and failed entries, as in the file store.
+        if entry.status not in ("pending", "failed"):
             return None
         entry.skip_reasons.append(str(reason)[:_MAX_QUEUE_REASON_CHARS])
         return self.update(entry)
