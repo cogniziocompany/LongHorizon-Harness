@@ -190,6 +190,64 @@ except Exception as exc:  # the parent reads the child's stderr on failure
 '''
 
 
+# The child RETRY program.  It performs ONE same-key retry against a runs
+# root and reports what the retry answered.  It is a separate PROCESS, so
+# the winner between two racing retries can only be decided by the files on
+# disk.
+_RETRY_SOURCE = r'''
+import json
+import os
+import sys
+
+runs_root, workspace, run_id, key, report_path = sys.argv[1:6]
+marker = os.environ["LH_TEST_WORKER_MARKER"]
+sys.path.insert(0, os.environ["LH_TEST_SRC"])
+
+from lh_harness import worker_isolation
+from lh_harness.supervisor import service as svc
+
+# Pin the isolation decision to the log-only plan, so the worker is a
+# direct child whose pid and argv the test can read.
+worker_isolation.probe_systemd_run = lambda: None
+worker_isolation.cgroup_subtree_writable = lambda *a, **k: False
+
+
+def _worker_command(self, **kwargs):
+    rid = kwargs.get("run_id")
+    return [
+        sys.executable,
+        "-c",
+        "import time; time.sleep(600)",
+        "--lh_harness",
+        "--run-id=%s" % rid,
+        "--lh-test-worker=%s" % marker,
+    ]
+
+
+svc.RunSupervisor._worker_command = _worker_command
+
+report = {"succeeded": False, "message": ""}
+try:
+    supervisor = svc.RunSupervisor(runs_root, workspace_root=workspace)
+    result = supervisor.create_run(
+        task="sleep a while",
+        agent="codex",
+        workspace=workspace,
+        run_id=run_id,
+        idempotency_key=key,
+        max_rounds=1,
+    )
+    report["succeeded"] = True
+    report["id"] = str(result.get("id") or "")
+except Exception as exc:
+    report["succeeded"] = False
+    report["message"] = "%s: %s" % (type(exc).__name__, exc)
+
+with open(report_path, "w", encoding="utf-8") as handle:
+    handle.write(json.dumps(report))
+'''
+
+
 def _read_cmdline(pid: int) -> str:
     """Read a pid's command line.  Reading it is how a pid is confirmed."""
 
@@ -493,6 +551,101 @@ def _wait_for_pidfile(pidfile: Path) -> int:
             return int(text)
         time.sleep(0.05)
     raise AssertionError("the launcher never reported the worker pid")
+
+
+class _RetryRacer:
+    """A child process that performs ONE same-key retry."""
+
+    def __init__(self, proc: subprocess.Popen[bytes], report_path: Path) -> None:
+        self.proc = proc
+        self.report_path = report_path
+        self.identity = svc._pid_start_identity(proc.pid)
+        # Filled in by ``wait``; the defaults keep them readable if the
+        # racer never reported.
+        self.succeeded = False
+        self.message = ""
+        self.run_id = ""
+
+    @property
+    def pid(self) -> int:
+        return self.proc.pid
+
+    def wait(self, timeout: float = TEST_TIMEOUT) -> "dict[str, Any]":
+        """Wait for this racer and return what it reported."""
+
+        try:
+            self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+            raise AssertionError("a racer never finished") from None
+        try:
+            report = json.loads(self.report_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            stderr = b""
+            if self.proc.stderr is not None:
+                stderr = self.proc.stderr.read()
+            raise AssertionError(
+                "the racer reported nothing: %s: %s"
+                % (exc, stderr.decode("utf-8", "replace")[-2000:])
+            ) from None
+        self.succeeded = bool(report.get("succeeded"))
+        self.message = str(report.get("message") or "")
+        self.run_id = str(report.get("id") or "")
+        return report
+
+    def kill(self) -> None:
+        """End this racer by its EXACT pid, after reading it.
+
+        Never raises: it runs from a cleanup path that must not replace the
+        real failure with a cleanup failure.
+        """
+
+        cmdline = _read_cmdline(self.pid)
+        if not cmdline:
+            return
+        if "retry_racer.py" not in cmdline:
+            # The pid is no longer this test's racer.
+            return
+        _kill_pid(self.pid, self.identity)
+
+
+def _start_retry_racer(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    run_id: str,
+    key: str,
+    marker: str,
+    registry: "_Registry",
+) -> _RetryRacer:
+    """Start a child process that performs ONE same-key retry."""
+
+    script = tmp_path / "retry_racer.py"
+    script.write_text(_RETRY_SOURCE, encoding="utf-8")
+    report_path = tmp_path / ("retry_report_%s.json" % uuid.uuid4().hex)
+    env = dict(os.environ)
+    env["LH_TEST_WORKER_MARKER"] = marker
+    env["LH_TEST_SRC"] = SRC_ROOT
+    env["PYTHONPATH"] = SRC_ROOT
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(script),
+            str(runs_root),
+            str(workspace),
+            run_id,
+            key,
+            str(report_path),
+        ],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    racer = _RetryRacer(proc, report_path)
+    # The racer is tracked the moment it exists, so a failure below still
+    # ends it instead of leaking it.
+    registry.track(proc.pid)
+    return racer
 
 
 def _restore_worker_command() -> None:
@@ -1144,4 +1297,163 @@ def test_an_unknown_launch_warns_once_and_not_once_per_refresh(
     assert len(warnings) == 1, [record.getMessage() for record in warnings]
     assert run_id in warnings[0].getMessage()
     registry.end_all()
+    assert not _workers(marker), "the test ended every worker it started"
+
+
+# easybutt0n-176, review comment 8131900900 (point N1): a status poll
+# between the kill and the same-key retry used to make the run TERMINAL in
+# ``_refresh`` (state "creating", the launcher gone, no durable worker pid ->
+# NOTHING_SPAWNED -> the run is written failed).  The retry then found a
+# terminal run and replayed that failed result -- with pid 0 and no worker at
+# all -- so the key was spent without ever starting a worker.
+#
+# The two tests below close that hole.  They use the SAME rule, in the SAME
+# helper, and they ask for the SAME outcome the rule says: a same-key retry
+# whose target run failed ONLY because the launcher died, and which has NO
+# durable worker pid, launches exactly ONE worker for the SAME run id.
+
+
+def _kill_in_creating_and_poll_status(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    run_id: str,
+    key: str,
+    marker: str,
+    registry: "_Registry",
+    supervisor: Any,
+) -> dict[str, Any]:
+    """Kill the launcher in "creating", then poll the run status ONCE.
+
+    The poll is the thing the review comment is about: it is what used to
+    turn the run terminal and make the retry replay a failed result.  The
+    returned dict is the status the poll produced, so the test can assert
+    on what the poll did.
+    """
+
+    _launch_and_kill(
+        tmp_path, runs_root, workspace, "creating", run_id, key, marker, registry
+    )
+    assert not _workers(marker), "no worker may exist yet"
+    return supervisor.status(run_id)
+
+
+def test_a_same_key_retry_after_one_launcher_died_poll_launches_exactly_one_worker(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    decoy: Any,
+    registry: Any,
+    handle: Any,
+) -> None:
+    """Kill in "creating", poll the status ONCE, retry with the same key.
+
+    The poll alone used to end the story: the run became terminal and the
+    retry replayed a failed result with pid 0 and started NO worker.  The
+    retry must instead launch exactly ONE worker for the SAME run id.
+    """
+
+    marker = "lh-test-worker-%s" % uuid.uuid4().hex
+    registry.marker = marker
+    run_id = "176c11i"
+    key = "176-c11-i"
+
+    supervisor = _second_supervisor(handle, runs_root, workspace, marker)
+    polled = _kill_in_creating_and_poll_status(
+        tmp_path, runs_root, workspace, run_id, key, marker, registry, supervisor
+    )
+    # The poll is what the review comment names: after it, the run has no
+    # durable worker pid, so there is still nothing running.
+    assert not _workers(marker), "the poll must not start a worker"
+    assert int(polled.get("pid", 0) or 0) == 0 or not polled.get("alive"), polled
+    _release_orphaned_workspace_marker(runs_root, decoy.pid)
+
+    created = supervisor.create_run(
+        task="sleep a while",
+        agent="codex",
+        workspace=str(workspace),
+        run_id=run_id,
+        idempotency_key=key,
+        max_rounds=1,
+    )
+    # The worker is tracked the moment it exists, so a failure in an
+    # assertion below still leaves the teardown a pid to end.
+    worker_pid = _track_supervisor_worker(supervisor, run_id, registry)
+    handle.track_worker(worker_pid)
+    assert created["id"] == run_id, (
+        f"the retry uses the SAME run id, got {created.get('id')!r}"
+    )
+
+    workers = _workers(marker)
+    assert len(workers) == 1, f"exactly one worker, got {workers}"
+    owner = supervisor.owner(run_id)
+    assert int(owner.get("pid", 0) or 0) > 0, "the retry promoted a durable owner"
+    assert owner["pid"] == workers[0], owner
+    # A replayed failed result carries no worker pid: that was the defect.
+    assert int(created.get("pid", 0) or 0) != 0 or created.get("status") != "failed", (
+        f"the retry must not replay the failed result: {created!r}"
+    )
+    registry.end(workers) == workers
+    assert not _workers(marker), "the test ended every worker it started"
+
+
+def test_two_racing_same_key_retries_after_one_launcher_died_poll_start_one_worker(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    decoy: Any,
+    registry: Any,
+    handle: Any,
+) -> None:
+    """Two concurrent same-key retries after the poll start ONE worker.
+
+    The winner must be decided by an ATOMIC claim in the durable files, not
+    by a best-effort check that two racing retries can both pass.  The two
+    retries run in SEPARATE PROCESSES, so nothing in any one process's
+    memory can decide the winner: only the files on disk can.
+    """
+
+    marker = "lh-test-worker-%s" % uuid.uuid4().hex
+    registry.marker = marker
+    run_id = "176c11j"
+    key = "176-c11-j"
+
+    supervisor = _second_supervisor(handle, runs_root, workspace, marker)
+    _kill_in_creating_and_poll_status(
+        tmp_path, runs_root, workspace, run_id, key, marker, registry, supervisor
+    )
+    assert not _workers(marker), "the poll must not start a worker"
+    _release_orphaned_workspace_marker(runs_root, decoy.pid)
+
+    # The two retries race in SEPARATE PROCESSES, so the winner cannot be
+    # decided by anything in this process's memory: only the durable files
+    # can decide it.
+    racers = [
+        _start_retry_racer(tmp_path, runs_root, workspace, run_id, key, marker, registry)
+        for _ in range(2)
+    ]
+    for racer in racers:
+        racer.wait(timeout=TEST_TIMEOUT)
+
+    winners = [racer for racer in racers if racer.succeeded]
+    losers = [racer for racer in racers if not racer.succeeded]
+
+    workers = _workers(marker)
+    assert len(workers) == 1, f"exactly one worker, got {workers}"
+    owner = supervisor.owner(run_id)
+    assert int(owner.get("pid", 0) or 0) > 0, "the winner promoted a durable owner"
+    assert owner["pid"] == workers[0], owner
+
+    # Exactly one retry may have launched the worker.  The other may have
+    # been refused OR may have received the winner's replayed result: what
+    # matters is that only ONE worker exists, and that the loser never
+    # started a second one.
+    assert len(winners) + len(losers) == 2, "both racers reported"
+    if losers:
+        assert "already being created" in losers[0].message, losers[0].message
+    for winner in winners:
+        assert winner.run_id == run_id, (
+            f"the winner used the SAME run id, got {winner.run_id!r}"
+        )
+    registry.end(workers) == workers
     assert not _workers(marker), "the test ended every worker it started"

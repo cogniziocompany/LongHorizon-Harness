@@ -739,6 +739,19 @@ LAUNCH_NOTHING_SPAWNED = "nothing_spawned"
 LAUNCH_UNKNOWN = "unknown"
 LAUNCH_LEGACY_REFUSE = "legacy_refuse"
 
+# easybutt0n-176, review comment 8131900900 (point N1): the reason a run
+# fails when its launcher died BEFORE the spawn.  It is written into the
+# durable status by ``_refresh`` and read back by ``decide_launch_state``,
+# so the writer and the reader MUST agree on the wording -- hence ONE
+# constant, used by both.
+#
+# This reason is the ONLY failure that means "nothing was started".  Every
+# other terminal result (a worker that ran and failed, a cancelled run, a
+# missing completion evidence) keeps its replay-as-is behaviour.
+LAUNCHER_DIED_FAILURE_REASON = (
+    "the launcher died before it spawned a worker; nothing was started"
+)
+
 # The refusal text for an UNKNOWN launch.  It keeps the historic
 # "request is already being created" sentence, so the launcher's
 # non-retryable signature list still classifies it as a refusal that must
@@ -823,6 +836,14 @@ def decide_launch_state(
       The launcher died inside the ambiguous window, so a worker may or may
       not exist.  Keep refusing, name the run, demand an operator decision,
       and NEVER relaunch.
+    * The launcher is gone, the reservation state is "creating", and a status
+      poll has ALREADY made the run terminal because of exactly that death
+      (the launcher-died failure reason): STILL NOTHING_SPAWNED.  The poll
+      changed nothing about the launch -- it only recorded the death -- so
+      the same answer applies and the key may be used again for the SAME
+      run id, exactly once.  This is the case the review comment 8131900900
+      (point N1) named: without it the retry replayed the failed result with
+      pid 0 and started no worker at all.
     """
 
     if not isinstance(owner, dict):
@@ -854,6 +875,82 @@ def decide_launch_state(
     # A reservation in some other state with a gone launcher: the files do
     # not say what happened.  Refuse rather than guess.
     return LAUNCH_LEGACY_REFUSE, "request is already being created"
+
+
+def decide_launch_state_for_terminal_run(
+    owner: dict[str, Any],
+    status: dict[str, Any],
+    *,
+    run_id: str,
+) -> tuple[str, str]:
+    """Decide what a same-key retry may do with a run that is ALREADY terminal.
+
+    This is the SECOND half of the one rule, for the case the review comment
+    8131900900 (point N1) found: a status poll between the kill and the retry
+    had already made the run terminal, so the retry found a finished run and
+    replayed its failed result -- with pid 0 and NO worker -- instead of
+    launching one.
+
+    The rule is deliberately narrow.  A terminal run is replayed as it was
+    today UNLESS ALL of the following hold:
+
+    * the run FAILED, and its failure reason is EXACTLY the launcher-died
+      reason (the one wording ``_refresh`` writes when the launcher died
+      before the spawn) -- so a worker that ran and failed is NOT affected;
+    * the owner record has NO durable worker pid -- so a run whose worker
+      existed is NOT affected;
+    * the reservation still names a launcher, and that launcher is gone --
+      so a live launch is BUSY and an old reservation without the launcher
+      fields is refused (no guess).
+
+    In that case the answer is NOTHING_SPAWNED and the SAME run id may be
+    launched again, exactly once.  Every other terminal result keeps today's
+    behaviour: the retry replays it.
+    """
+
+    if not isinstance(owner, dict):
+        owner = {}
+    if not isinstance(status, dict):
+        status = {}
+
+    lifecycle = canonical_lifecycle_status(status.get("status"), default="")
+    if lifecycle != "failed":
+        # Only a failure can be the launcher-died reason.  A cancelled or
+        # completed run keeps its replay-as-is behaviour.
+        return LAUNCH_LEGACY_REFUSE, "request is already being created"
+
+    reason = str(status.get("failure_reason") or "")
+    if reason != LAUNCHER_DIED_FAILURE_REASON:
+        # The failure came from the worker, from a missing completion
+        # evidence, or from anywhere else.  Replay it as it was replayed
+        # before this rule existed.
+        return LAUNCH_LEGACY_REFUSE, "request is already being created"
+
+    try:
+        owner_pid = int(owner.get("pid", 0) or 0)
+    except (TypeError, ValueError):
+        owner_pid = 0
+    if owner_pid > 0:
+        # A worker DID exist.  Never relaunch: replay the result.
+        return LAUNCH_LEGACY_REFUSE, "request is already being created"
+
+    # The owner still has to name a launcher, and that launcher must be gone.
+    # A live launcher is BUSY; a reservation without the launcher fields is
+    # an old record and is refused without a guess.
+    try:
+        launcher_pid = int(owner.get("launcher_pid", 0) or 0)
+    except (TypeError, ValueError):
+        launcher_pid = 0
+    launcher_start_identity = str(owner.get("launcher_start_identity") or "")
+    if launcher_pid <= 0 or not launcher_start_identity:
+        return LAUNCH_LEGACY_REFUSE, "request is already being created"
+    if _launcher_is_alive(launcher_pid, launcher_start_identity):
+        return LAUNCH_BUSY, "request is already being created"
+
+    return (
+        LAUNCH_NOTHING_SPAWNED,
+        "the launcher died before it spawned a worker, so nothing was started",
+    )
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -1446,6 +1543,69 @@ class RunSupervisor:
         if path is None:
             raise ValueError("invalid run id")
         return path
+
+    def _claim_launcher_died_run(self, run_id: str) -> bool:
+        """Atomically claim a terminal run whose launcher died before the spawn.
+
+        easybutt0n-176, review comment 8131900900 (point N1).  The same-key
+        retry of such a run must launch exactly ONE worker, even when two
+        retries race.  The winner is therefore decided by a CLAIM in the
+        durable owner record, not by a best-effort check that two racers can
+        both pass:
+
+        the claim is a read-modify-write of ``control/owner.json`` under the
+        run's cross-process control lock (``ControlBus.update_owner``), so
+        exactly one racer sees the record still unclaimed and performs the
+        transition, and every other racer sees the claim already taken and
+        refuses.
+
+        The claim writes the CLAIMING launcher's own pid and start identity
+        into the reservation, so a later reader applies the ordinary launch
+        rule to it: the claimer is alive -> BUSY -> refuse.  The claim is a
+        reservation state, not a new outcome, so the state vocabulary stays
+        the one vocabulary.
+
+        Returns True when THIS caller won the claim, False when somebody
+        else already holds it.
+        """
+
+        run_dir = self._run_dir(run_id)
+        bus = ControlBus(run_dir)
+        claimer_pid = os.getpid()
+        claimer_identity = _pid_start_identity(claimer_pid)
+
+        def _update(current: dict[str, Any]) -> dict[str, Any]:
+            if not isinstance(current, dict):
+                return current
+            try:
+                owner_pid = int(current.get("pid", 0) or 0)
+            except (TypeError, ValueError):
+                owner_pid = 0
+            if owner_pid > 0:
+                # A worker exists: never claim.
+                return current
+            state = str(current.get("state") or "")
+            if state == LAUNCH_STATE_SPAWNING:
+                # The ambiguous window: never claim.
+                return current
+            claimed_by = str(current.get("launch_claimed_by_pid") or "")
+            if claimed_by:
+                # Somebody else already claimed it.  Keep their claim; the
+                # loser refuses.
+                return current
+            return {
+                **current,
+                "state": LAUNCH_STATE_CREATING,
+                "launcher_pid": claimer_pid,
+                "launcher_start_identity": claimer_identity,
+                "launch_claimed_by_pid": claimer_pid,
+                "launch_claimed_at": time.time(),
+            }
+
+        updated = bus.update_owner(_update)
+        if not isinstance(updated, dict):
+            return False
+        return str(updated.get("launch_claimed_by_pid") or "") == str(claimer_pid)
 
     def _run_logs_dir(
         self,
@@ -2205,10 +2365,11 @@ class RunSupervisor:
                         status = {
                             **status,
                             "alive": False,
-                            "failure_reason": (
-                                "the launcher died before it spawned a worker; "
-                                "nothing was started"
-                            ),
+                            # The ONE wording of the launcher-died failure.
+                            # ``decide_launch_state_for_terminal_run`` reads
+                            # it back to recognise that this failure means
+                            # "nothing was started".
+                            "failure_reason": LAUNCHER_DIED_FAILURE_REASON,
                         }
                         next_status = "failed"
                         bus.write_status({
@@ -2743,56 +2904,91 @@ class RunSupervisor:
                     return {**result, "idempotent": True}
                 reserved_run_id = str(existing.get("run_id") or "")
                 if reserved_run_id:
-                    recovered = self._existing_run_result(
-                        reserved_run_id,
-                        expected_fingerprint=fingerprint,
-                    )
-                    if recovered is not None:
-                        self._write_idempotency(
-                            path,
-                            {
-                                **existing,
-                                "state": "completed",
-                                "result": recovered,
-                                "completed_at": time.time(),
-                            },
-                        )
-                        return {**recovered, "idempotent": True}
-                    # A crashed caller may have persisted the reservation
-                    # before it created the run directory.  Reuse that stable
-                    # id and complete the launch transaction on retry.
-                    if self._run_dir(reserved_run_id).exists():
-                        # A directory with a reservation but no durable pid is
-                        # recoverable; an active/owned directory was handled
-                        # by _existing_run_result above and is not recoverable.
-                        reservation_dir = self._run_dir(reserved_run_id)
+                    # easybutt0n-176, review comment 8131900900 (point N1).
+                    # The launch rule is consulted BEFORE the replay of a
+                    # durable result, because a status poll between the kill
+                    # and the retry may have made the run TERMINAL.  The
+                    # replay path would then hand back that failed result --
+                    # with pid 0 and NO worker -- and the key would be spent
+                    # without ever starting anything.
+                    #
+                    # A run that is terminal ONLY because its launcher died
+                    # before the spawn is therefore CLAIMED here: the winner
+                    # launches exactly one worker for the SAME run id, and
+                    # every other terminal result keeps the replay-as-is
+                    # behaviour of before.
+                    reservation_dir = self._run_dir(reserved_run_id)
+                    if reservation_dir.exists():
                         owner = _read_json(reservation_dir / "control" / "owner.json")
                         status = _read_json(reservation_dir / "control" / "status.json")
-                        if int(owner.get("pid", 0) or 0) > 0 or canonical_lifecycle_status(status.get("status"), default="") in ACTIVE_STATUSES:
-                            # easybutt0n-176: a run WITHOUT a durable worker
-                            # pid is the one the launch rule decides.  The
-                            # rule reads the files alone and has exactly four
-                            # answers; only NOTHING_SPAWNED lets the key be
-                            # used again, and only for the SAME run id.
-                            decision, reason = decide_launch_state(
+                        terminal_decision, _terminal_reason = (
+                            decide_launch_state_for_terminal_run(
                                 owner,
                                 status,
                                 run_id=reserved_run_id,
                             )
-                            if decision == LAUNCH_NOTHING_SPAWNED:
-                                # The launcher died before it spawned: no
-                                # worker exists, so the SAME run id may be
-                                # launched once more under the SAME key.
-                                logger.warning(
-                                    "easybutt0n-176: run %s was reserved by a launcher that died "
-                                    "before spawning a worker; the key is free to be used again "
-                                    "for the same run id",
-                                    reserved_run_id,
+                        )
+                        if terminal_decision == LAUNCH_NOTHING_SPAWNED:
+                            # The claim is atomic: exactly one racer wins it.
+                            if not self._claim_launcher_died_run(reserved_run_id):
+                                # Somebody else holds the claim: the launch
+                                # is in flight, so this retry refuses.
+                                raise IdempotencyConflict(
+                                    "request is already being created: run "
+                                    f"{reserved_run_id} is being launched again under this key"
                                 )
-                            elif decision == LAUNCH_UNKNOWN:
-                                raise IdempotencyConflict(reason)
-                            else:
-                                raise IdempotencyConflict(reason)
+                            logger.warning(
+                                "easybutt0n-176: run %s failed only because its launcher "
+                                "died before it spawned a worker; the same-key retry "
+                                "launches it again under the same run id",
+                                reserved_run_id,
+                            )
+                            # Fall through to the launch transaction below:
+                            # the SAME run id, launched exactly once.
+                        else:
+                            recovered = self._existing_run_result(
+                                reserved_run_id,
+                                expected_fingerprint=fingerprint,
+                            )
+                            if recovered is not None:
+                                self._write_idempotency(
+                                    path,
+                                    {
+                                        **existing,
+                                        "state": "completed",
+                                        "result": recovered,
+                                        "completed_at": time.time(),
+                                    },
+                                )
+                                return {**recovered, "idempotent": True}
+                            # A crashed caller may have persisted the reservation
+                            # before it created the run directory.  Reuse that stable
+                            # id and complete the launch transaction on retry.
+                            if int(owner.get("pid", 0) or 0) > 0 or canonical_lifecycle_status(status.get("status"), default="") in ACTIVE_STATUSES:
+                                # easybutt0n-176: a run WITHOUT a durable worker
+                                # pid is the one the launch rule decides.  The
+                                # rule reads the files alone and has exactly four
+                                # answers; only NOTHING_SPAWNED lets the key be
+                                # used again, and only for the SAME run id.
+                                decision, reason = decide_launch_state(
+                                    owner,
+                                    status,
+                                    run_id=reserved_run_id,
+                                )
+                                if decision == LAUNCH_NOTHING_SPAWNED:
+                                    # The launcher died before it spawned: no
+                                    # worker exists, so the SAME run id may be
+                                    # launched once more under the SAME key.
+                                    logger.warning(
+                                        "easybutt0n-176: run %s was reserved by a launcher that died "
+                                        "before spawning a worker; the key is free to be used again "
+                                        "for the same run id",
+                                        reserved_run_id,
+                                    )
+                                elif decision == LAUNCH_UNKNOWN:
+                                    raise IdempotencyConflict(reason)
+                                else:
+                                    raise IdempotencyConflict(reason)
                 else:
                     reserved_run_id = str(run_id or "") or f"idem-{fingerprint[:24]}"
             else:
