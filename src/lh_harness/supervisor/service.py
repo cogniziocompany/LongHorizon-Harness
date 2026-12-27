@@ -722,6 +722,140 @@ def _process_identity(pid: int, command: list[str] | tuple[str, ...] | None = No
     return identity
 
 
+# easybutt0n-176 (decision C11 b): the launch transaction has exactly one
+# ambiguous window, and it is the window BETWEEN the durable "spawning"
+# reservation and the durable promotion of the owner.  Inside that window a
+# worker MAY be alive, so the files alone cannot say whether the launch
+# succeeded.  The state names below are the ONE vocabulary the decision
+# helper speaks, and every caller uses that helper -- there is no second
+# place that guesses.
+LAUNCH_STATE_CREATING = "creating"
+LAUNCH_STATE_SPAWNING = "spawning"
+
+# The four decisions.  They are strings, not an enum, because the answer is
+# written into a durable status record and read back by a later process.
+LAUNCH_BUSY = "busy"
+LAUNCH_NOTHING_SPAWNED = "nothing_spawned"
+LAUNCH_UNKNOWN = "unknown"
+LAUNCH_LEGACY_REFUSE = "legacy_refuse"
+
+# The refusal text for an UNKNOWN launch.  It keeps the historic
+# "request is already being created" sentence, so the launcher's
+# non-retryable signature list still classifies it as a refusal that must
+# never grow a retry successor, and it adds the two facts an operator needs:
+# WHICH run is stuck, and that a human must decide.
+def launch_unknown_reason(run_id: str) -> str:
+    """The refusal text for a launch whose outcome cannot be known."""
+
+    return (
+        "request is already being created: launch state is 'spawning' and the "
+        f"launcher is gone, so run {run_id} may or may not have a worker; an "
+        "operator must decide whether to keep or kill it (the harness will not "
+        "relaunch it)"
+    )
+
+
+def _launcher_is_alive(launcher_pid: int, launcher_start_identity: str) -> bool:
+    """Is the recorded launcher still the SAME process?
+
+    A pid alone is not an answer: the pid may have been reused by an
+    unrelated process after the launcher died.  The recorded start identity
+    is what tells the two apart, so a launcher is alive only when the pid
+    exists AND its start identity still matches.  A missing identity means
+    "cannot prove it is the same process", which counts as GONE -- the
+    caller only ever uses this to decide whether the launch is still in
+    flight, and a launch that cannot be proven in flight must not be
+    treated as a live launch that blocks the key forever.
+
+    The identity is compared only when BOTH sides could be read.  When the
+    recorded identity is empty (an old reservation) the caller refuses by
+    default and never reaches this function.
+    """
+
+    if launcher_pid <= 0:
+        return False
+    try:
+        os.kill(launcher_pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # The process exists but belongs to another user: it is alive.
+        return True
+    except OSError:
+        return False
+    if not launcher_start_identity:
+        return False
+    current = _pid_start_identity(launcher_pid)
+    if not current:
+        # The pid exists but its start identity cannot be read.  It cannot be
+        # the recorded launcher (whose identity WAS read), so the recorded
+        # launcher is gone.
+        return False
+    return current == launcher_start_identity
+
+
+def decide_launch_state(
+    owner: dict[str, Any],
+    status: dict[str, Any],
+    *,
+    run_id: str,
+) -> tuple[str, str]:
+    """Decide, FROM THE FILES ALONE, what may happen to a reserved run.
+
+    Returns ``(decision, reason)`` where ``decision`` is one of
+    ``LAUNCH_BUSY``, ``LAUNCH_NOTHING_SPAWNED``, ``LAUNCH_UNKNOWN`` or
+    ``LAUNCH_LEGACY_REFUSE``.
+
+    THE RULE (easybutt0n-176, decision C11 b), evaluated in this order:
+
+    * A reservation with a durable worker pid is not this helper's business:
+      the caller only asks about a run WITHOUT a durable worker pid.
+    * A reservation WITHOUT the launcher fields is an OLD record written
+      before this rule existed.  It is refused exactly as it was refused
+      before -- no guess, no relaunch.
+    * The launcher is alive (same pid AND same start identity): BUSY.  The
+      launch is still in flight; refuse as today.
+    * The launcher is gone and the reservation state is "creating":
+      NOTHING_SPAWNED.  The launcher died before it reached the spawn, so no
+      worker exists and the key may be used again for the SAME run id --
+      exactly once.
+    * The launcher is gone and the reservation state is "spawning": UNKNOWN.
+      The launcher died inside the ambiguous window, so a worker may or may
+      not exist.  Keep refusing, name the run, demand an operator decision,
+      and NEVER relaunch.
+    """
+
+    if not isinstance(owner, dict):
+        owner = {}
+    if not isinstance(status, dict):
+        status = {}
+
+    try:
+        launcher_pid = int(owner.get("launcher_pid", 0) or 0)
+    except (TypeError, ValueError):
+        launcher_pid = 0
+    launcher_start_identity = str(owner.get("launcher_start_identity") or "")
+
+    if launcher_pid <= 0 or not launcher_start_identity:
+        # An old reservation without the launcher fields: treat as today.
+        return LAUNCH_LEGACY_REFUSE, "request is already being created"
+
+    if _launcher_is_alive(launcher_pid, launcher_start_identity):
+        return LAUNCH_BUSY, "request is already being created"
+
+    reservation_state = str(owner.get("state") or "")
+    if reservation_state == LAUNCH_STATE_CREATING:
+        return (
+            LAUNCH_NOTHING_SPAWNED,
+            "the launcher died before it spawned a worker, so nothing was started",
+        )
+    if reservation_state == LAUNCH_STATE_SPAWNING:
+        return LAUNCH_UNKNOWN, launch_unknown_reason(run_id)
+    # A reservation in some other state with a gone launcher: the files do
+    # not say what happened.  Refuse rather than guess.
+    return LAUNCH_LEGACY_REFUSE, "request is already being created"
+
+
 def _read_json(path: Path) -> dict[str, Any]:
     return _read_json_file(path, max_bytes=8 * 1024 * 1024)
 
@@ -965,6 +1099,10 @@ _RESUME_CLEARED_OWNER_KEYS = frozenset({
     "process_command",
     "signal_mode",
     "attached",
+    # easybutt0n-176: a resume is a NEW launch transaction, so the previous
+    # epoch's launcher pid/identity must not survive into it.
+    "launcher_pid",
+    "launcher_start_identity",
 })
 
 
@@ -2018,6 +2156,69 @@ class RunSupervisor:
                 elif old_status in {"running", "waiting_approval"}:
                     next_status = "running"
             elif old_status in ACTIVE_STATUSES:
+                # easybutt0n-176 (decision C11 b): a run that is active but
+                # has NO durable worker pid is the ambiguous launch window.
+                # The SAME helper the retry checks use decides, from the
+                # files alone, whether the launcher is still in flight
+                # (BUSY), died before the spawn (NOTHING_SPAWNED) or died
+                # inside the spawn window (UNKNOWN).
+                #
+                # UNKNOWN: the status is left EXACTLY as it is and "failed"
+                # is NOT written -- a worker may still be alive, so failing
+                # the run would be a guess.  The run is marked
+                # ``launch_unknown`` so an operator can see it, and the log
+                # carries ONE warning (not one per refresh).
+                #
+                # NOTHING_SPAWNED: the launcher died before it spawned, so no
+                # worker exists.  The run may be written failed, with a
+                # reason of its own.
+                owner = bus.read_owner()
+                if int(owner.get("pid", 0) or 0) <= 0:
+                    decision, reason = decide_launch_state(
+                        owner,
+                        status,
+                        run_id=run_id,
+                    )
+                    if decision == LAUNCH_UNKNOWN:
+                        # ONE warning, not one per refresh: the durable
+                        # status carries the marker, so only the first
+                        # refresh of an unknown launch warns.
+                        if not status.get("launch_unknown"):
+                            logger.warning(
+                                "easybutt0n-176: run %s has an unknown launch outcome "
+                                "(state 'spawning', the launcher is gone); an operator must "
+                                "decide whether a worker is running -- the harness will not "
+                                "relaunch it",
+                                run_id,
+                            )
+                        unknown_status = {
+                            **status,
+                            "status": old_status,
+                            "alive": False,
+                            "launch_unknown": True,
+                            "launch_unknown_reason": reason,
+                        }
+                        return bus.update_status(
+                            lambda current: _merge_lifecycle_status(current, unknown_status)
+                        )
+                    if decision == LAUNCH_NOTHING_SPAWNED:
+                        status = {
+                            **status,
+                            "alive": False,
+                            "failure_reason": (
+                                "the launcher died before it spawned a worker; "
+                                "nothing was started"
+                            ),
+                        }
+                        next_status = "failed"
+                        bus.write_status({
+                            **status,
+                            "status": "failed",
+                            "finished_at": time.time(),
+                        })
+                        return bus.update_status(
+                            lambda current: _merge_lifecycle_status(current, status)
+                        )
                 # The API may have restarted and therefore have no Popen handle.
                 # Reconcile an exited worker from its durable report.  Without a
                 # process handle we cannot obtain an exit code, so a missing
@@ -2568,7 +2769,30 @@ class RunSupervisor:
                         owner = _read_json(reservation_dir / "control" / "owner.json")
                         status = _read_json(reservation_dir / "control" / "status.json")
                         if int(owner.get("pid", 0) or 0) > 0 or canonical_lifecycle_status(status.get("status"), default="") in ACTIVE_STATUSES:
-                            raise IdempotencyConflict("request is already being created")
+                            # easybutt0n-176: a run WITHOUT a durable worker
+                            # pid is the one the launch rule decides.  The
+                            # rule reads the files alone and has exactly four
+                            # answers; only NOTHING_SPAWNED lets the key be
+                            # used again, and only for the SAME run id.
+                            decision, reason = decide_launch_state(
+                                owner,
+                                status,
+                                run_id=reserved_run_id,
+                            )
+                            if decision == LAUNCH_NOTHING_SPAWNED:
+                                # The launcher died before it spawned: no
+                                # worker exists, so the SAME run id may be
+                                # launched once more under the SAME key.
+                                logger.warning(
+                                    "easybutt0n-176: run %s was reserved by a launcher that died "
+                                    "before spawning a worker; the key is free to be used again "
+                                    "for the same run id",
+                                    reserved_run_id,
+                                )
+                            elif decision == LAUNCH_UNKNOWN:
+                                raise IdempotencyConflict(reason)
+                            else:
+                                raise IdempotencyConflict(reason)
                 else:
                     reserved_run_id = str(run_id or "") or f"idem-{fingerprint[:24]}"
             else:
@@ -2780,7 +3004,26 @@ class RunSupervisor:
                         "idempotency reservation belongs to a different run request"
                     ) from None
             if int(existing_owner.get("pid", 0) or 0) > 0 or canonical_lifecycle_status(existing_status.get("status"), default="") in ACTIVE_STATUSES:
-                raise ValueError(f"run already exists: {run_id}") from None
+                # easybutt0n-176: the SAME launch rule as the idempotency
+                # retry check, from the SAME helper.  A run without a durable
+                # worker pid may be re-launched under the same run id only
+                # when the rule says NOTHING_SPAWNED; an UNKNOWN launch is
+                # refused and never relaunched.
+                decision, reason = decide_launch_state(
+                    existing_owner,
+                    existing_status,
+                    run_id=run_id,
+                )
+                if decision == LAUNCH_NOTHING_SPAWNED:
+                    logger.warning(
+                        "easybutt0n-176: run %s was reserved by a launcher that died "
+                        "before spawning a worker; the same run id is launched again",
+                        run_id,
+                    )
+                elif decision == LAUNCH_UNKNOWN:
+                    raise ValueError(reason) from None
+                else:
+                    raise ValueError(f"run already exists: {run_id}") from None
         # A recovered reservation is still untrusted filesystem state.  Do not
         # launch a worker when its logs path was replaced with a sibling/outside
         # symlink while the original API process was unavailable.
@@ -2818,6 +3061,13 @@ class RunSupervisor:
             "run_id": run_id,
             "state": "creating",
             "supervisor_pid": os.getpid(),
+            # easybutt0n-176: the reservation names WHO launches, so a later
+            # process can tell "the launch is still in flight" from "the
+            # launcher died".  The pid alone is not enough -- a reused pid
+            # would read as a live launcher -- so the launcher's own start
+            # identity travels with it.
+            "launcher_pid": os.getpid(),
+            "launcher_start_identity": _pid_start_identity(os.getpid()),
             "started_at": started_at,
             "task": task,
             "agent": agent,
@@ -3134,6 +3384,35 @@ class RunSupervisor:
             isolation.unit or "-",
             isolation.cgroup or "-",
         )
+        # easybutt0n-176 (decision C11 b): the LAST durable act before the
+        # spawn.  The reservation state becomes "spawning" so that a reader
+        # can tell three situations apart from the files alone:
+        #   "creating"  -- the launcher died BEFORE the spawn: no worker
+        #                   exists, and the key may be used again for the
+        #                   SAME run id.
+        #   "spawning"  -- the launcher died AT OR AFTER the spawn: a worker
+        #                   may or may not exist, so the outcome is UNKNOWN
+        #                   and the harness refuses to guess.
+        #   a durable worker pid -- the launch succeeded.
+        # The write goes through the same control-bus atomic write (temp
+        # sibling + fsync of file and parent) as every other control record,
+        # so it survives a SIGKILL of this process.
+        try:
+            bus.write_owner({**reservation, "state": LAUNCH_STATE_SPAWNING})
+        except Exception:
+            # Without the durable "spawning" mark a kill inside the spawn
+            # window would look exactly like a kill before it, and the key
+            # would be reusable while a worker might be alive.  Fail the
+            # launch instead of opening that window.
+            output.close()
+            bus.write_status({
+                **bus.read_status(),
+                "status": "failed",
+                "alive": False,
+                "finished_at": time.time(),
+                "failure_reason": "worker could not be launched: the spawning reservation could not be persisted",
+            })
+            raise
         try:
             record, process = self._spawn_isolated(
                 isolation=isolation,
@@ -3944,6 +4223,29 @@ class RunSupervisor:
             if rounds is None:
                 raise ValueError("run rounds path is outside its run boundary")
             current = self._refresh(run_id)
+            # easybutt0n-176 (decision C11 b): the in-place resume is a launch
+            # transaction too, so it consults the SAME launch rule.  A run
+            # whose previous launch is UNKNOWN (state "spawning", the launcher
+            # gone) may or may not still have a worker; the resume refuses it
+            # with the operator message and NEVER relaunches.  A run whose
+            # previous launch produced NOTHING may be resumed: no worker
+            # exists, so there is nothing to double up.
+            resume_owner = self._bus(run_id).read_owner()
+            if int(resume_owner.get("pid", 0) or 0) <= 0:
+                decision, reason = decide_launch_state(
+                    resume_owner,
+                    current,
+                    run_id=run_id,
+                )
+                if decision == LAUNCH_UNKNOWN:
+                    raise ValueError(reason) from None
+                if decision == LAUNCH_NOTHING_SPAWNED:
+                    logger.warning(
+                        "easybutt0n-176: run %s was reserved by a launcher that died "
+                        "before spawning a worker; nothing was started, so the resume "
+                        "may proceed",
+                        run_id,
+                    )
             if bool(current.get("alive")) or canonical_lifecycle_status(current.get("status")) in ACTIVE_STATUSES:
                 raise ValueError("cannot resume an active run")
             if not is_terminal_status(current.get("status")):
@@ -4149,6 +4451,10 @@ class RunSupervisor:
             "run_id": run_id,
             "state": "creating",
             "supervisor_pid": os.getpid(),
+            # easybutt0n-176: the in-place resume is a launch transaction too,
+            # so it names its launcher the same way the create path does.
+            "launcher_pid": os.getpid(),
+            "launcher_start_identity": _pid_start_identity(os.getpid()),
             "started_at": time.time(),
             "task": task,
             "agent": agent,

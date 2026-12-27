@@ -1784,6 +1784,13 @@ def _snapshot_for(registry: StateRegistry, state: DashboardState, run_id: str) -
     for field in ("requested_action", "stop_requested_at"):
         if managed.get(field) is not None:
             result["run"][field] = managed[field]
+    # easybutt0n-176: a run whose launch outcome is UNKNOWN (the launcher died
+    # inside the spawn window, so a worker may or may not exist) says so in
+    # the run view, so an operator can see that the harness is deliberately
+    # not deciding.
+    for field in ("launch_unknown", "launch_unknown_reason"):
+        if managed.get(field) is not None:
+            result["run"][field] = managed[field]
     # Clients keep lifecycle monotonic to survive REST/WS races, so a resumed
     # run needs an explicit generation counter: without it a reopened run looks
     # like a stale "running" frame arriving after a terminal one and is dropped.

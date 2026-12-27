@@ -1,0 +1,1124 @@
+"""easybutt0n-176 (decision C11 b): a launcher that dies while it starts.
+
+The launch transaction has exactly one ambiguous window: between the durable
+"spawning" reservation and the durable promotion of the owner.  Inside that
+window a worker MAY be alive, so the files alone cannot say whether the
+launch succeeded.  The rule (one helper, ``decide_launch_state``) answers
+from the files alone:
+
+* the launcher is alive (same pid AND same start identity) -> BUSY, refuse;
+* the launcher is gone and the state is "creating" -> NOTHING_SPAWNED, the
+  key may be used again for the SAME run id, exactly once;
+* the launcher is gone and the state is "spawning" -> UNKNOWN, keep
+  refusing, name the run, demand an operator decision, never relaunch;
+* an old reservation without the launcher fields -> refuse as today.
+
+These tests drive REAL processes.  A child python process performs the launch
+transaction against a temporary runs root and is SIGKILLed (by its exact pid,
+never by name or pattern) at one of the three hooks.  A second supervisor on
+the SAME folder then retries with the SAME key.
+
+The worker is a real, harmless ``sleep`` process: the launch command is
+seamed so the spawned process is a real child whose argv names the harness
+and the run, which is what the supervisor's own liveness probe reads.  The
+seams never replace a process with a mock -- they only choose WHAT is
+spawned, and the spawned thing is a real OS process.
+
+NOTE ON THE "LAUNCHER IS ALIVE" CASE.  ``create_run`` holds a cross-process
+lock (``<runs_root>/.supervisor.lock``) for the whole transaction, so a
+retry made while the launcher is still inside ``create_run`` waits for it
+instead of getting an answer.  The live-launcher case is therefore produced
+the way the rule reads it: the durable owner record names a launcher that is
+genuinely alive -- same pid, same start identity -- and the retry must
+refuse exactly as it does today.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from lh_harness.supervisor import service as svc
+
+# Every test in this module is bounded.  The deadline is enforced by the
+# helpers themselves (they raise rather than hang), so the module needs no
+# plugin: a stuck child can never hang the suite.
+TEST_TIMEOUT = 60.0
+
+# The outer bound of ONE test, setup included.  A test that exceeds it is
+# reported as a failure by the ``_test_deadline`` fixture.
+TEST_DEADLINE_SECONDS = 180.0
+
+SRC_ROOT = str(Path(__file__).resolve().parents[2] / "src")
+
+# The worker command seam.  It chooses WHAT is spawned, never WHETHER a
+# process is spawned: the spawned thing is a real OS process.
+_ORIGINAL_WORKER_COMMAND = svc.RunSupervisor._worker_command
+
+
+def _sleep_worker_command(marker: str) -> Any:
+    """A worker command that is a harmless sleep -- a REAL process."""
+
+    def _worker_command(self: Any, **kwargs: Any) -> list[str]:
+        rid = kwargs.get("run_id")
+        return [
+            sys.executable,
+            "-c",
+            "import time; time.sleep(600)",
+            "--lh_harness",
+            "--run-id=%s" % rid,
+            "--lh-test-worker=%s" % marker,
+        ]
+
+    return _worker_command
+
+
+# The child launcher program.  It performs ONE launch transaction against a
+# runs root and pauses at the named hook, so the parent can SIGKILL it there.
+# The pause is a real pause in a real process: the parent kills it by pid.
+_CHILD_SOURCE = r'''
+import os
+import sys
+import time
+
+runs_root, workspace, run_id, key, hook, reached, pidfile = sys.argv[1:8]
+marker = os.environ["LH_TEST_WORKER_MARKER"]
+sys.path.insert(0, os.environ["LH_TEST_SRC"])
+
+from lh_harness import worker_isolation
+from lh_harness.supervisor import service as svc
+
+# The isolation decision is a HOST question (systemd-run, delegated cgroup
+# subtree).  Pin it to the log-only plan, exactly as the repository's own
+# ``host_independent_worker_isolation`` fixture does, so the worker is a
+# direct child whose pid and argv the test can read.
+worker_isolation.probe_systemd_run = lambda: None
+worker_isolation.cgroup_subtree_writable = lambda *a, **k: False
+
+
+def _worker_command(self, **kwargs):
+    """The worker is a harmless sleep -- a REAL process, not a mock."""
+
+    rid = kwargs.get("run_id")
+    return [
+        sys.executable,
+        "-c",
+        "import time; time.sleep(600)",
+        "--lh_harness",
+        "--run-id=%s" % rid,
+        "--lh-test-worker=%s" % marker,
+    ]
+
+
+svc.RunSupervisor._worker_command = _worker_command
+
+
+def _pause(tag):
+    """Announce the hook and wait to be killed."""
+
+    with open(reached, "w", encoding="utf-8") as handle:
+        handle.write(tag)
+    while True:
+        time.sleep(0.05)
+
+
+_real_write_status = svc.ControlBus.write_status
+
+
+def write_status(self, status):
+    _real_write_status(self, status)
+    # Hook (a): the durable "creating" reservation AND the "creating" status
+    # are on disk and the worker does not exist yet.
+    if hook == "creating" and str(status.get("status") or "") == "creating":
+        _pause("creating")
+
+
+svc.ControlBus.write_status = write_status
+
+_real_write_owner = svc.ControlBus.write_owner
+
+
+def write_owner(self, owner):
+    _real_write_owner(self, owner)
+    # Hook (b): the durable "spawning" reservation is on disk and the worker
+    # does not exist yet.
+    if hook == "spawning" and str(owner.get("state") or "") == "spawning":
+        _pause("spawning")
+
+
+svc.ControlBus.write_owner = write_owner
+
+_real_spawn_isolated = svc.RunSupervisor._spawn_isolated
+
+
+def _spawn_isolated(self, **kwargs):
+    record, process = _real_spawn_isolated(self, **kwargs)
+    # Hook (c): the worker EXISTS (Popen returned) and the owner has not been
+    # promoted yet.
+    if hook == "popen":
+        with open(pidfile, "w", encoding="utf-8") as handle:
+            handle.write(str(process.pid))
+        _pause("popen")
+    return record, process
+
+
+svc.RunSupervisor._spawn_isolated = _spawn_isolated
+
+supervisor = svc.RunSupervisor(runs_root, workspace_root=workspace)
+try:
+    supervisor.create_run(
+        task="sleep a while",
+        agent="codex",
+        workspace=workspace,
+        run_id=run_id,
+        idempotency_key=key,
+        max_rounds=1,
+    )
+except Exception as exc:  # the parent reads the child's stderr on failure
+    sys.stderr.write("child failed: %s: %s\n" % (type(exc).__name__, exc))
+    raise
+'''
+
+
+def _read_cmdline(pid: int) -> str:
+    """Read a pid's command line.  Reading it is how a pid is confirmed."""
+
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return ""
+    return raw.replace(b"\x00", b" ").decode("utf-8", "replace")
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _workers(marker: str) -> list[int]:
+    """The pids of the live workers this test started (matched on the marker)."""
+
+    found: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if marker in raw.decode("utf-8", "replace"):
+            found.append(int(entry.name))
+    return sorted(found)
+
+
+def _kill_pid(pid: int, expected_identity: str | None = None) -> bool:
+    """End ONE process by its exact pid.
+
+    The pid was read back from ``/proc/<pid>/cmdline`` first, so this never
+    ends a process by name or by pattern.  When ``expected_identity`` is
+    given the pid's current start identity is compared with it first: a pid
+    that has been REUSED since it was recorded is not this test's process
+    any more and is left alone.
+
+    This never raises.  Cleanup runs in a ``finally`` block, and a cleanup
+    that can raise replaces the real failure with a cleanup failure and
+    leaves the remaining processes running.  A process that is already gone
+    is a success, not an error.
+    """
+
+    cmdline = _read_cmdline(pid)
+    if not cmdline:
+        # Already gone: there is nothing left to end.
+        return False
+    if expected_identity is not None:
+        current = svc._pid_start_identity(pid)
+        if current is not None and current != expected_identity:
+            # The pid was reused by an unrelated process.  Ending it would
+            # reach outside this test, so it is left alone.
+            return False
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return False
+    return True
+
+
+class _Registry:
+    """Every process this test started, by exact pid and start identity.
+
+    The registry is what makes the teardown trustworthy: cleanup does not
+    have to rediscover the processes by scanning ``/proc`` for a name, it
+    ends the pids it recorded when it started them, and it checks the start
+    identity of each one before ending it, so a reused pid is never hit.
+
+    ``marker`` is the unique token this test puts into the argv of every
+    worker it starts.  It is used ONLY as a last-resort sweep for a worker
+    the test could not register by pid (a worker the child launcher started
+    and died before reporting).  A pid whose argv carries this test's own
+    unique marker is a process this test started -- it is read back and
+    ended by that exact pid, never by name or by a shared pattern.
+    """
+
+    def __init__(self, marker: str = "") -> None:
+        # pid -> start identity recorded when the pid was taken.
+        self._tracked: dict[int, str | None] = {}
+        self.marker = marker
+
+    def track(self, pid: int) -> int:
+        """Record a pid this test started, with its start identity."""
+
+        if pid > 0:
+            self._tracked[pid] = svc._pid_start_identity(pid)
+        return pid
+
+    def track_pop(self, proc: subprocess.Popen[bytes]) -> int:
+        """Record the pid of a ``Popen`` this test started."""
+
+        return self.track(proc.pid)
+
+    def forget(self, pid: int) -> None:
+        """Stop tracking a pid that is known to be gone already."""
+
+        self._tracked.pop(pid, None)
+
+    @property
+    def pids(self) -> list[int]:
+        return sorted(self._tracked)
+
+    def end_all(self) -> list[int]:
+        """End every tracked process, by exact pid, and report the leftovers.
+
+        Every pid is read (cmdline and start identity) before it is ended.
+        A process that is already gone is fine; a pid whose start identity
+        no longer matches is left alone, because it is no longer this
+        test's process.
+        """
+
+        ended: list[int] = []
+        for pid in self.pids:
+            identity = self._tracked.get(pid)
+            if _kill_pid(pid, identity):
+                ended.append(pid)
+        return ended
+
+    def end(self, pids: list[int]) -> list[int]:
+        """End the given pids, by exact pid, and report which were ended.
+
+        The pids are read (cmdline and start identity) before they are
+        ended.  A pid that is not tracked by this registry is still ended,
+        but only after it has been read back, and only when its start
+        identity still matches the one recorded for it.
+        """
+
+        ended: list[int] = []
+        for pid in pids:
+            identity = self._tracked.get(pid)
+            if identity is None:
+                identity = svc._pid_start_identity(pid)
+            if _kill_pid(pid, identity):
+                ended.append(pid)
+        return ended
+
+    def sweep_marker(self) -> list[int]:
+        """End any worker of this test that was not registered by pid.
+
+        This is the last-resort sweep for a worker the child launcher
+        started and died before reporting.  Only processes whose argv
+        carries THIS test's unique marker are considered, each one is read
+        back from ``/proc`` before it is ended, and each one is ended by
+        its exact pid.
+        """
+
+        if not self.marker:
+            return []
+        ended: list[int] = []
+        for pid in _workers(self.marker):
+            cmdline = _read_cmdline(pid)
+            if not cmdline or self.marker not in cmdline:
+                continue
+            if _kill_pid(pid, svc._pid_start_identity(pid)):
+                ended.append(pid)
+        return ended
+
+
+class _Launcher:
+    """A child launcher process, and the worker it may have started."""
+
+    def __init__(self, proc: subprocess.Popen[bytes], marker: str) -> None:
+        self.proc = proc
+        self.marker = marker
+        self.identity = svc._pid_start_identity(proc.pid)
+
+    @property
+    def pid(self) -> int:
+        return self.proc.pid
+
+    def kill(self) -> None:
+        """SIGKILL this launcher by its EXACT pid, after reading it.
+
+        No name, no pattern: the pid was taken from this object's own
+        ``Popen``, its command line is read back first, and the process is
+        reaped so the pid is really gone.
+
+        This never raises: it is called from cleanup paths that must not
+        replace the real failure with a cleanup failure.  The identity check
+        makes sure a reused pid is not hit.
+        """
+
+        cmdline = _read_cmdline(self.pid)
+        if not cmdline:
+            # Already gone.
+            self.proc.poll()
+            return
+        if "child_launcher.py" not in cmdline:
+            # The pid is no longer the launcher this test started.  Ending
+            # it would reach outside this test, so it is left alone.
+            return
+        if not _kill_pid(self.pid, self.identity):
+            return
+        try:
+            self.proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+            pass
+
+
+def _start_launcher(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    run_id: str,
+    key: str,
+    hook: str,
+    marker: str,
+    registry: "_Registry",
+) -> tuple[_Launcher, Path, Path]:
+    """Start the child launcher and wait until it reaches its hook."""
+
+    script = tmp_path / "child_launcher.py"
+    script.write_text(_CHILD_SOURCE, encoding="utf-8")
+    reached = tmp_path / "reached"
+    pidfile = tmp_path / "worker_pid"
+    env = dict(os.environ)
+    env["LH_TEST_WORKER_MARKER"] = marker
+    env["LH_TEST_SRC"] = SRC_ROOT
+    env["PYTHONPATH"] = SRC_ROOT
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(script),
+            str(runs_root),
+            str(workspace),
+            run_id,
+            key,
+            hook,
+            str(reached),
+            str(pidfile),
+        ],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    launcher = _Launcher(proc, marker)
+    # The launcher is tracked the moment it exists, so a failure below
+    # (it never reaches the hook) still ends it instead of leaking it.
+    registry.track(proc.pid)
+    deadline = time.monotonic() + TEST_TIMEOUT
+    while time.monotonic() < deadline:
+        if reached.exists():
+            break
+        if proc.poll() is not None:
+            stderr = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
+            launcher.kill()
+            registry.forget(proc.pid)
+            raise AssertionError(f"the launcher died before its hook: {stderr[-2000:]}")
+        time.sleep(0.05)
+    else:
+        launcher.kill()
+        registry.forget(proc.pid)
+        raise AssertionError(f"the launcher never reached the {hook!r} hook")
+    return launcher, reached, pidfile
+
+
+def _wait_for_pidfile(pidfile: Path) -> int:
+    deadline = time.monotonic() + TEST_TIMEOUT
+    while time.monotonic() < deadline:
+        try:
+            text = pidfile.read_text(encoding="utf-8").strip()
+        except OSError:
+            text = ""
+        if text:
+            return int(text)
+        time.sleep(0.05)
+    raise AssertionError("the launcher never reported the worker pid")
+
+
+def _restore_worker_command() -> None:
+    """Undo the worker-command seam this module installs."""
+
+    svc.RunSupervisor._worker_command = _ORIGINAL_WORKER_COMMAND  # type: ignore[method-assign]
+
+
+class _SupervisorHandle:
+    """The second supervisor and every worker it started.
+
+    The handle is what makes the teardown of a SUCCESSFUL launch
+    trustworthy.  The supervisor keeps the ``Popen`` of every worker it
+    started, so the worker's pid is read from the supervisor's OWN record
+    rather than rediscovered by scanning ``/proc`` for a name.  When the
+    test body fails half way -- after the worker was spawned but before the
+    body could record anything -- the handle still knows the worker,
+    because the handle reads the supervisor's record, not the test body's
+    bookkeeping.
+    """
+
+    def __init__(self, supervisor: Any, marker: str) -> None:
+        self.supervisor = supervisor
+        self.marker = marker
+        self._workers: dict[int, str | None] = {}
+
+    @property
+    def worker_pids(self) -> list[int]:
+        """The pids of the workers this supervisor started, by exact pid."""
+
+        pids = set(self._workers)
+        for process in getattr(self.supervisor, "_processes", {}).values():
+            if process is not None and getattr(process, "pid", 0):
+                pids.add(int(process.pid))
+        return sorted(pids)
+
+    def track_worker(self, pid: int) -> int:
+        """Record a worker pid this supervisor started."""
+
+        if pid > 0:
+            self._workers.setdefault(pid, svc._pid_start_identity(pid))
+        return pid
+
+    def end_workers(self) -> list[int]:
+        """End every worker this supervisor started, by exact pid.
+
+        Each pid is read back from ``/proc`` (cmdline and start identity)
+        before it is ended, so a pid that has been reused is left alone.
+        This never raises: it runs from a ``finally`` block and must not
+        replace the real failure with a cleanup failure.
+        """
+
+        ended: list[int] = []
+        for pid in self.worker_pids:
+            identity = self._workers.get(pid)
+            if identity is None:
+                identity = svc._pid_start_identity(pid)
+            if _kill_pid(pid, identity):
+                ended.append(pid)
+        return ended
+
+
+def _supervisor(runs_root: Path, workspace: Path, marker: str) -> svc.RunSupervisor:
+    """A second supervisor on the SAME folder, whose worker is a real sleep."""
+
+    supervisor = svc.RunSupervisor(str(runs_root), workspace_root=str(workspace))
+    svc.RunSupervisor._worker_command = _sleep_worker_command(marker)  # type: ignore[method-assign]
+    return supervisor
+
+
+def _owner_path(runs_root: Path, run_id: str) -> Path:
+    return runs_root / run_id / "control" / "owner.json"
+
+
+def _read_owner(runs_root: Path, run_id: str) -> dict[str, Any]:
+    return json.loads(_owner_path(runs_root, run_id).read_text(encoding="utf-8"))
+
+
+def _write_owner(runs_root: Path, run_id: str, owner: dict[str, Any]) -> None:
+    _owner_path(runs_root, run_id).write_text(
+        json.dumps(owner, indent=2, sort_keys=True), encoding="utf-8"
+    )
+
+
+def _workspace_markers(runs_root: Path) -> list[Path]:
+    directory = runs_root / ".workspace-reservations"
+    if not directory.is_dir():
+        return []
+    return sorted(directory.glob("*.reservation.json"))
+
+
+def _release_orphaned_workspace_marker(runs_root: Path, decoy_pid: int) -> None:
+    """Make the SIGKILLed launcher's workspace marker stale.
+
+    A SIGKILLed launcher cannot run its ``finally``, so its workspace
+    reservation marker stays on disk.  That marker is a DIFFERENT lock from
+    the idempotency key this module is about, and it has its own release
+    rule: the holder's pid must look reused (same pid, different start
+    identity) or the marker must be 60 seconds old.  Pointing the marker at
+    a REAL, unrelated live process makes it stale by the product's own rule,
+    so the retry below is blocked by the launch rule and by nothing else.
+    """
+
+    for marker in _workspace_markers(runs_root):
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+        payload["pid"] = decoy_pid
+        payload["pid_start_identity"] = "proc:0"
+        marker.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+
+
+@pytest.fixture()
+def workspace(tmp_path: Path) -> Path:
+    path = tmp_path / "workspace"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+@pytest.fixture()
+def runs_root(tmp_path: Path) -> Path:
+    path = tmp_path / "runs"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+@pytest.fixture()
+def registry() -> Any:
+    """The registry of the processes this test started.
+
+    It is yielded, and its teardown ends every tracked process by its exact
+    pid.  Because the fixture teardown runs after the test body whether the
+    body passed or raised, a test that fails half way still ends the
+    processes it started.
+
+    The test body sets ``registry.marker`` to its unique marker token, so
+    the teardown can also sweep a worker the child launcher started and
+    died before reporting.
+    """
+
+    reg = _Registry()
+    try:
+        yield reg
+    finally:
+        reg.end_all()
+        reg.sweep_marker()
+
+
+@pytest.fixture()
+def handle(registry: Any) -> Any:
+    """The handle of the second supervisor, torn down unconditionally.
+
+    The teardown ends EVERY worker the supervisor started, by the exact pid
+    the supervisor recorded, and it runs whether the test body passed or
+    failed.  This is what covers the window the registry cannot: a worker
+    that the supervisor spawned successfully but that the test body never
+    got to record, because the body raised first.
+    """
+
+    holder = _SupervisorHandle(None, "")
+    try:
+        yield holder
+    finally:
+        holder.end_workers()
+        # The seam is undone even when the body failed, so the next test
+        # never inherits this test's worker command.
+        _restore_worker_command()
+
+
+def _second_supervisor(
+    handle: Any, runs_root: Path, workspace: Path, marker: str
+) -> Any:
+    """Give the handle its supervisor: the second supervisor on this folder."""
+
+    supervisor = svc.RunSupervisor(str(runs_root), workspace_root=str(workspace))
+    svc.RunSupervisor._worker_command = _sleep_worker_command(marker)  # type: ignore[method-assign]
+    handle.supervisor = supervisor
+    handle.marker = marker
+    return supervisor
+
+
+@pytest.fixture(autouse=True)
+def _worker_command_is_restored() -> Any:
+    """Undo the worker-command seam after EVERY test, pass or fail.
+
+    The seam is a class attribute of ``RunSupervisor``, so a test that
+    raises between installing it and restoring it would leave it installed
+    for the rest of the session.  This fixture makes the seam's lifetime
+    the test's lifetime, whatever the body does.
+    """
+
+    try:
+        yield
+    finally:
+        _restore_worker_command()
+
+
+@pytest.fixture(autouse=True)
+def _test_deadline(request: Any) -> Any:
+    """Give every test in this module an explicit time limit.
+
+    The limit is enforced by the helpers themselves -- they poll against a
+    deadline and raise rather than hang -- so a stuck child cannot hang
+    the suite.  This fixture adds the outer bound: the whole test, setup
+    included, must finish inside ``TEST_DEADLINE_SECONDS``.  It is checked
+    when the test ends, so a test that overran is reported as a failure
+    rather than silently running forever.
+
+    The marker ``@pytest.mark.timeout`` is NOT used: the repository does
+    not register that mark (the suite warns about the unknown mark), and
+    the real enforcement is the deadline check here and the polling
+    helpers.  No marker is registered by this module either: the
+    repository's marker list is not this file's to change.
+    """
+
+    started = time.monotonic()
+    yield
+    elapsed = time.monotonic() - started
+    if elapsed > TEST_DEADLINE_SECONDS:
+        raise AssertionError(
+            "the test took %.1fs, over its %d second limit"
+            % (elapsed, TEST_DEADLINE_SECONDS)
+        )
+
+
+@pytest.fixture()
+def decoy(registry: "_Registry") -> Any:
+    """A REAL, unrelated live process, used as a pid-reuse stand-in."""
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(600)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    registry.track_pop(proc)
+    try:
+        yield proc
+    finally:
+        # Ended by exact pid, after reading it.  Never raises, so a failure
+        # in the test body is not replaced by a failure in the fixture.
+        if proc.poll() is None:
+            _kill_pid(proc.pid, registry._tracked.get(proc.pid))
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+                pass
+
+
+def _launch_and_kill(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    hook: str,
+    run_id: str,
+    key: str,
+    marker: str,
+    registry: "_Registry",
+) -> _Launcher:
+    """Run the launch transaction in a child and SIGKILL it at ``hook``."""
+
+    launcher, _reached, pidfile = _start_launcher(
+        tmp_path, runs_root, workspace, run_id, key, hook, marker, registry
+    )
+    try:
+        if hook == "popen":
+            # The worker this test's own child started is tracked by its exact
+            # pid, so the teardown can end it without searching for it.
+            # The pid is registered even when the wait fails: the worker
+            # exists whether or not the child managed to report it.
+            registry.track(_wait_for_pidfile(pidfile))
+    finally:
+        launcher.kill()
+        registry.forget(launcher.pid)
+    return launcher
+
+
+def _track_supervisor_worker(supervisor: Any, run_id: str, registry: "_Registry") -> int:
+    """Track the worker the supervisor started, by its exact recorded pid.
+
+    The supervisor keeps the ``Popen`` of every worker it started, so the
+    pid is read from the supervisor's own record rather than rediscovered
+    by scanning ``/proc``.
+    """
+
+    process = supervisor._processes.get(run_id)
+    if process is None:
+        return 0
+    registry.track(process.pid)
+    return process.pid
+
+
+def test_a_launcher_killed_before_the_spawn_lets_the_same_key_run_the_same_run_id_again(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    decoy: Any,
+    registry: Any,
+    handle: Any,
+) -> None:
+    """Hook (a): killed after "creating", before "spawning".
+
+    Nothing was spawned, so the key is free again: the retry launches under
+    the SAME run id and leaves exactly ONE worker alive.
+    """
+
+    marker = "lh-test-worker-%s" % uuid.uuid4().hex
+    registry.marker = marker
+    run_id = "176c11a"
+    key = "176-c11-a"
+    _launch_and_kill(
+        tmp_path, runs_root, workspace, "creating", run_id, key, marker, registry
+    )
+    assert not _workers(marker), "no worker may exist yet"
+    _release_orphaned_workspace_marker(runs_root, decoy.pid)
+
+    supervisor = _second_supervisor(handle, runs_root, workspace, marker)
+    try:
+        created = supervisor.create_run(
+            task="sleep a while",
+            agent="codex",
+            workspace=str(workspace),
+            run_id=run_id,
+            idempotency_key=key,
+            max_rounds=1,
+        )
+        # The worker is tracked the moment it exists, so a failure in an
+        # assertion below still leaves the teardown a pid to end.
+        worker_pid = _track_supervisor_worker(supervisor, run_id, registry)
+        handle.track_worker(worker_pid)
+        assert created["id"] == run_id, "the same run id is used again"
+    finally:
+        _restore_worker_command()
+
+    workers = _workers(marker)
+    assert len(workers) == 1, f"exactly one worker, got {workers}"
+    owner = supervisor.owner(run_id)
+    assert int(owner.get("pid", 0) or 0) > 0, "the retry promoted a durable owner"
+    assert owner["pid"] == workers[0]
+    assert registry.end(workers) == workers, "the test ended exactly its own worker"
+    assert not _workers(marker), "the test ended every worker it started"
+
+
+def test_a_launcher_killed_inside_the_spawn_window_is_refused_and_never_relaunches(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    registry: Any,
+    handle: Any,
+) -> None:
+    """Hook (b): killed after "spawning", before Popen.
+
+    The launcher died inside the ambiguous window, so the outcome is
+    UNKNOWN: the key is refused, no worker is started, and the answer names
+    the run and says an operator must decide.
+    """
+
+    marker = "lh-test-worker-%s" % uuid.uuid4().hex
+    registry.marker = marker
+    run_id = "176c11b"
+    key = "176-c11-b"
+    _launch_and_kill(
+        tmp_path, runs_root, workspace, "spawning", run_id, key, marker, registry
+    )
+    supervisor = _second_supervisor(handle, runs_root, workspace, marker)
+    try:
+        with pytest.raises(svc.IdempotencyConflict) as refusal:
+            supervisor.create_run(
+                task="sleep a while",
+                agent="codex",
+                workspace=str(workspace),
+                run_id=run_id,
+                idempotency_key=key,
+                max_rounds=1,
+            )
+    finally:
+        _restore_worker_command()
+    message = str(refusal.value)
+    assert run_id in message, f"the refusal names the run: {message!r}"
+    assert "operator must decide" in message, message
+    assert not _workers(marker), "an UNKNOWN launch never relaunches"
+    registry.end_all()
+    assert not _workers(marker), "the test ended every worker it started"
+
+
+def test_a_launcher_killed_after_the_spawn_keeps_the_old_worker_and_never_fails_the_run(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    registry: Any,
+    handle: Any,
+) -> None:
+    """Hook (c): killed after Popen, before the owner promotion.
+
+    The worker IS alive, so the harness must not guess: the key is refused,
+    the one old worker is left alone, and two refreshes leave the run's
+    status alone -- in particular it never becomes "failed".
+    """
+
+    marker = "lh-test-worker-%s" % uuid.uuid4().hex
+    registry.marker = marker
+    run_id = "176c11c"
+    key = "176-c11-c"
+    _launch_and_kill(
+        tmp_path, runs_root, workspace, "popen", run_id, key, marker, registry
+    )
+    workers_before = _workers(marker)
+    assert len(workers_before) == 1, f"exactly one worker, got {workers_before}"
+
+    supervisor = _second_supervisor(handle, runs_root, workspace, marker)
+    try:
+        with pytest.raises(svc.IdempotencyConflict) as refusal:
+            supervisor.create_run(
+                task="sleep a while",
+                agent="codex",
+                workspace=str(workspace),
+                run_id=run_id,
+                idempotency_key=key,
+                max_rounds=1,
+            )
+        message = str(refusal.value)
+        assert run_id in message, message
+        assert "operator must decide" in message, message
+
+        first = supervisor.status(run_id)
+        second = supervisor.status(run_id)
+    finally:
+        _restore_worker_command()
+
+    assert first.get("status") != "failed", first
+    assert second.get("status") != "failed", second
+    assert first.get("launch_unknown") is True, first
+    assert second.get("launch_unknown") is True, second
+    workers_after = _workers(marker)
+    assert workers_after == workers_before, (
+        f"the old worker is left alone, not replaced: {workers_before} -> {workers_after}"
+    )
+    # The old worker is ended by its exact pid, which this test recorded.
+    assert registry.end(workers_before) == workers_before, "the test ended exactly its own worker"
+    assert not _workers(marker), "the test ended every worker it started"
+
+
+def test_a_live_launcher_still_refuses_the_key(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    decoy: Any,
+    registry: Any,
+    handle: Any,
+) -> None:
+    """The launcher is alive: the launch is in flight, so refuse as today.
+
+    The durable owner record names a launcher that is genuinely alive --
+    same pid, same start identity -- so the rule must answer BUSY and refuse
+    with today's sentence, not the operator sentence.
+    """
+
+    marker = "lh-test-worker-%s" % uuid.uuid4().hex
+    registry.marker = marker
+    run_id = "176c11d"
+    key = "176-c11-d"
+    _launch_and_kill(
+        tmp_path, runs_root, workspace, "creating", run_id, key, marker, registry
+    )
+    owner = _read_owner(runs_root, run_id)
+    owner["launcher_pid"] = decoy.pid
+    owner["launcher_start_identity"] = svc._pid_start_identity(decoy.pid)
+    _write_owner(runs_root, run_id, owner)
+    assert _alive(decoy.pid)
+
+    supervisor = _second_supervisor(handle, runs_root, workspace, marker)
+    try:
+        with pytest.raises(svc.IdempotencyConflict) as refusal:
+            supervisor.create_run(
+                task="sleep a while",
+                agent="codex",
+                workspace=str(workspace),
+                run_id=run_id,
+                idempotency_key=key,
+                max_rounds=1,
+            )
+    finally:
+        _restore_worker_command()
+    message = str(refusal.value)
+    assert message == "request is already being created", message
+    assert "operator must decide" not in message, message
+    assert not _workers(marker), "a refused launch starts no worker"
+    registry.end_all()
+    assert not _workers(marker), "the test ended every worker it started"
+
+
+def test_a_reused_pid_with_another_start_identity_counts_as_gone(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    decoy: Any,
+    registry: Any,
+    handle: Any,
+) -> None:
+    """A pid alone is not a liveness answer: the start identity is.
+
+    The recorded launcher pid is alive, but it is a DIFFERENT process (the
+    pid was reused), so the launcher is gone and a "creating" reservation is
+    NOTHING_SPAWNED -- the key is free again for the same run id.
+    """
+
+    marker = "lh-test-worker-%s" % uuid.uuid4().hex
+    registry.marker = marker
+    run_id = "176c11e"
+    key = "176-c11-e"
+    _launch_and_kill(
+        tmp_path, runs_root, workspace, "creating", run_id, key, marker, registry
+    )
+    owner = _read_owner(runs_root, run_id)
+    owner["launcher_pid"] = decoy.pid
+    # A different process: its start identity is not the recorded one.
+    owner["launcher_start_identity"] = "proc:0"
+    _write_owner(runs_root, run_id, owner)
+    assert _alive(decoy.pid)
+
+    decision, _reason = svc.decide_launch_state(
+        owner, {"status": "creating"}, run_id=run_id
+    )
+    assert decision == svc.LAUNCH_NOTHING_SPAWNED, decision
+
+    _release_orphaned_workspace_marker(runs_root, decoy.pid)
+    supervisor = _second_supervisor(handle, runs_root, workspace, marker)
+    try:
+        created = supervisor.create_run(
+            task="sleep a while",
+            agent="codex",
+            workspace=str(workspace),
+            run_id=run_id,
+            idempotency_key=key,
+            max_rounds=1,
+        )
+    finally:
+        _restore_worker_command()
+    assert created["id"] == run_id, "the reused pid does not block the key"
+    _track_supervisor_worker(supervisor, run_id, registry)
+    workers = _workers(marker)
+    assert len(workers) == 1, f"exactly one worker, got {workers}"
+    assert registry.end(workers) == workers, "the test ended exactly its own worker"
+    assert not _workers(marker), "the test ended every worker it started"
+
+
+def test_an_old_reservation_without_the_launcher_fields_is_refused(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    registry: Any,
+    handle: Any,
+) -> None:
+    """A reservation written before this rule existed: refuse, never guess."""
+
+    marker = "lh-test-worker-%s" % uuid.uuid4().hex
+    registry.marker = marker
+    run_id = "176c11f"
+    key = "176-c11-f"
+    _launch_and_kill(
+        tmp_path, runs_root, workspace, "creating", run_id, key, marker, registry
+    )
+    # Make the reservation look like one written by the previous version:
+    # no launcher pid, no start identity.
+    owner = _read_owner(runs_root, run_id)
+    owner.pop("launcher_pid", None)
+    owner.pop("launcher_start_identity", None)
+    _write_owner(runs_root, run_id, owner)
+
+    supervisor = _second_supervisor(handle, runs_root, workspace, marker)
+    try:
+        with pytest.raises(svc.IdempotencyConflict) as refusal:
+            supervisor.create_run(
+                task="sleep a while",
+                agent="codex",
+                workspace=str(workspace),
+                run_id=run_id,
+                idempotency_key=key,
+                max_rounds=1,
+            )
+    finally:
+        _restore_worker_command()
+    message = str(refusal.value)
+    assert message == "request is already being created", message
+    assert "operator must decide" not in message, message
+    assert not _workers(marker), "an old reservation starts no worker"
+    registry.end_all()
+    assert not _workers(marker), "the test ended every worker it started"
+
+
+def test_the_resume_path_refuses_an_unknown_launch(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    registry: Any,
+    handle: Any,
+) -> None:
+    """The in-place resume is a launch transaction too: it uses the rule."""
+
+    marker = "lh-test-worker-%s" % uuid.uuid4().hex
+    registry.marker = marker
+    run_id = "176c11g"
+    key = "176-c11-g"
+    _launch_and_kill(
+        tmp_path, runs_root, workspace, "spawning", run_id, key, marker, registry
+    )
+    supervisor = _second_supervisor(handle, runs_root, workspace, marker)
+    try:
+        with pytest.raises(ValueError) as refusal:
+            supervisor.resume(run_id, mode="continue")
+    finally:
+        _restore_worker_command()
+    message = str(refusal.value)
+    assert run_id in message, message
+    assert "operator must decide" in message, message
+    assert not _workers(marker), "an UNKNOWN launch is never relaunched"
+    registry.end_all()
+    assert not _workers(marker), "the test ended every worker it started"
+
+
+def test_an_unknown_launch_warns_once_and_not_once_per_refresh(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    caplog: Any,
+    registry: Any,
+    handle: Any,
+) -> None:
+    """The run is visible, and the log carries ONE warning, not one per refresh."""
+
+    marker = "lh-test-worker-%s" % uuid.uuid4().hex
+    registry.marker = marker
+    run_id = "176c11h"
+    key = "176-c11-h"
+    _launch_and_kill(
+        tmp_path, runs_root, workspace, "spawning", run_id, key, marker, registry
+    )
+    supervisor = _second_supervisor(handle, runs_root, workspace, marker)
+    try:
+        with caplog.at_level(logging.WARNING, logger="lh_harness.supervisor.service"):
+            supervisor.status(run_id)
+            supervisor.status(run_id)
+            supervisor.status(run_id)
+    finally:
+        _restore_worker_command()
+    warnings = [
+        record
+        for record in caplog.records
+        if "unknown launch outcome" in record.getMessage()
+    ]
+    assert len(warnings) == 1, [record.getMessage() for record in warnings]
+    assert run_id in warnings[0].getMessage()
+    registry.end_all()
+    assert not _workers(marker), "the test ended every worker it started"
