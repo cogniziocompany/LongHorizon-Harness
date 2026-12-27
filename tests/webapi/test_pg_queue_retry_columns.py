@@ -1031,3 +1031,35 @@ def test_the_store_starts_on_an_empty_database() -> None:
         finally:
             admin.execute(f"DROP DATABASE {name} WITH (FORCE)")
 
+
+def test_two_stores_that_start_together_on_an_empty_database_both_work() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from urllib.parse import urlsplit, urlunsplit
+    from uuid import uuid4
+
+    first = _live_store()  # skips without a scratch database
+    url = first.database_url
+    first._conn.close()
+    import psycopg
+
+    def start(target: str, together: Barrier) -> list:
+        together.wait(timeout=30)
+        store = pg_queue.PgQueueStore(target)
+        try:
+            return store.list()
+        finally:
+            store._conn.close()
+
+    with psycopg.connect(url, autocommit=True) as admin:
+        for _ in range(5):
+            name = "lhh_race_" + uuid4().hex[:10]
+            admin.execute(f"CREATE DATABASE {name}")
+            try:
+                empty = urlunsplit(urlsplit(url)._replace(path="/" + name))
+                together = Barrier(3)
+                with ThreadPoolExecutor(3) as pool:
+                    starts = [pool.submit(start, empty, together) for _ in range(3)]
+                    assert [one.result(timeout=60) for one in starts] == [[], [], []]
+            finally:
+                admin.execute(f"DROP DATABASE {name} WITH (FORCE)")
