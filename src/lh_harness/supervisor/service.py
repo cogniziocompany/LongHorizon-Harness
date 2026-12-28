@@ -2156,7 +2156,10 @@ class RunSupervisor:
                 ) if record.get("backup_ref") else None,
             )
         except WorkspaceUnparkError as exc:
-            raise ValueError(f"resume refused: {exc}") from exc
+            ids = f"backup ref {record.get('backup_ref')}"
+            if record.get("stash"):
+                ids += f", stash {record.get('stash')}"
+            raise ValueError(f"resume refused ({ids}): {exc}") from exc
 
     def _last_park_record(self, run_id: str) -> dict[str, Any] | None:
         """The newest ``workspace.parked`` payload of the run's role events."""
