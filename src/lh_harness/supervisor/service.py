@@ -65,6 +65,7 @@ from ..types import (
     DEFAULT_OPENCODE_MODEL,
     DEFAULT_MAX_ROUNDS,
     MAX_ROUNDS,
+    ON_LOST_EXECUTOR_CHOICES,
 )
 from ..utils.run_boundary import (
     CANONICAL_LOG_DIR,
@@ -1046,6 +1047,25 @@ def decide_launch_state_for_terminal_run(
 
 def _read_json(path: Path) -> dict[str, Any]:
     return _read_json_file(path, max_bytes=8 * 1024 * 1024)
+
+
+def _owner_on_lost_executor(run_id: str, owner: dict[str, Any]) -> str | None:
+    """What this run does with a lost executor, from its own owner record.
+
+    ``None`` when the record names nothing: today's behaviour.  A value that is
+    not one of the two refuses the resume: a run that was told to ask must
+    never go on without asking because its record is damaged (easybutt0n-493).
+    """
+
+    value = owner.get("on_lost_executor")
+    if value is None:
+        return None
+    if value not in ON_LOST_EXECUTOR_CHOICES:
+        raise ValueError(
+            f"refusing to resume run {run_id}: its record says on_lost_executor={value!r:.40}, "
+            f"not one of {', '.join(ON_LOST_EXECUTOR_CHOICES)}; never the default"
+        )
+    return str(value)
 
 
 def _finish_policy_line(owner: dict[str, Any] | None) -> str | None:
@@ -3298,6 +3318,7 @@ class RunSupervisor:
         queue_id: str | None = None,
         trio: str | None = None,
         attempt: int = 1,
+        on_lost_executor: str | None = None,
     ) -> list[str]:
         # Always launch through the interpreter that owns this supervisor.
         # A PATH lookup can select an older globally installed console script
@@ -3340,6 +3361,10 @@ class RunSupervisor:
             command.append(f"--queue-id={queue_id}")
         if trio:
             command.append(f"--trio={trio}")
+        # easybutt0n-493: only "ask" is passed; "continue" keeps the command
+        # line equal to one built before the option existed.
+        if on_lost_executor == "ask":
+            command.append("--on-lost-executor=ask")
         # easybutt0n-450: the queue entry's attempt, so the worker stamps it on
         # every check_result and verification event.  Only passed when the
         # launcher supplied a real counter; a direct launch keeps the default.
@@ -3405,6 +3430,8 @@ class RunSupervisor:
         # Both are recorded in the durable owner record so a later launch,
         # retry or restart sees the same values.
         on_finish: str | None = None,
+        # easybutt0n-493: what a resume does with a lost executor, "ask" or None.
+        on_lost_executor: str | None = None,
         result_files: list[str] | None = None,
     ) -> dict[str, Any]:
         """Create one worker, replaying a durable result for request retries."""
@@ -3521,6 +3548,7 @@ class RunSupervisor:
                     work_origin=work_origin,
                     attempt=attempt,
                     on_finish=on_finish,
+                    on_lost_executor=on_lost_executor,
                     result_files=result_files,
                 )
                 _write_queue_receipt("completed", time.time())
@@ -3546,6 +3574,7 @@ class RunSupervisor:
                 work_origin=work_origin,
                 attempt=attempt,
                 on_finish=on_finish,
+                on_lost_executor=on_lost_executor,
                 result_files=result_files,
             )
         request = {
@@ -3760,6 +3789,7 @@ class RunSupervisor:
                 trio=trio,
                 attempt=attempt,
                 on_finish=on_finish,
+                on_lost_executor=on_lost_executor,
                 result_files=result_files,
             )
             # What is RETURNED is final for this key and is replayed whole: a
@@ -3820,10 +3850,15 @@ class RunSupervisor:
         work_origin: dict[str, Any] | None = None,
         attempt: int = 1,
         on_finish: str | None = None,
+        # easybutt0n-493: what a resume does with a lost executor, "ask" or None.
+        on_lost_executor: str | None = None,
         result_files: list[str] | None = None,
     ) -> dict[str, Any]:
         if self.attached_only:
             raise ValueError("this API is attached to an existing worker and cannot create runs")
+        if on_lost_executor is not None and on_lost_executor not in ON_LOST_EXECUTOR_CHOICES:
+            # A damaged queue entry must not start as "continue" (easybutt0n-493).
+            raise ValueError("on_lost_executor must be one of: " + ", ".join(ON_LOST_EXECUTOR_CHOICES))
         if not isinstance(task, str):
             raise ValueError("task must be a string")
         task = task.strip()
@@ -3879,6 +3914,7 @@ class RunSupervisor:
                 work_origin=work_origin,
                 attempt=attempt,
                 on_finish=on_finish,
+                on_lost_executor=on_lost_executor,
                 result_files=result_files,
             )
 
@@ -3912,6 +3948,8 @@ class RunSupervisor:
         work_origin: dict[str, Any] | None = None,
         attempt: int = 1,
         on_finish: str | None = None,
+        # easybutt0n-493: what a resume does with a lost executor, "ask" or None.
+        on_lost_executor: str | None = None,
         result_files: list[str] | None = None,
     ) -> dict[str, Any]:
         # easybutt0n-176, review comment 8133655984 (point N2): set when this
@@ -4030,6 +4068,7 @@ class RunSupervisor:
             queue_id=queue_id,
             trio=trio,
             attempt=attempt,
+            on_lost_executor=on_lost_executor,
         )
         started_at = time.time()
         # Reserve the run before launching a process.  This closes the orphan
@@ -4112,6 +4151,10 @@ class RunSupervisor:
             reservation["on_finish"] = on_finish.strip()
         if isinstance(result_files, (list, tuple)) and result_files:
             reservation["result_files"] = [str(item) for item in result_files]
+        # easybutt0n-493: the owner record is what every resume reads, so an
+        # "ask" run stays an "ask" run.  Omitted for "continue".
+        if on_lost_executor == "ask":
+            reservation["on_lost_executor"] = on_lost_executor
         # easybutt0n-176, review comment 8134414381 (point R1, FIX 2): the
         # CLAIM this launch is answering travels with the reservation, so
         # the owner write that records a failure BEFORE any Popen can
@@ -5302,6 +5345,9 @@ class RunSupervisor:
                     f"predecessor worker has not reached a terminal status: {supervisor_status}"
                 )
             owner = self.owner(run_id)
+            # Before anything is unparked or written: an unreadable choice
+            # refuses the resume, it never becomes "continue" (easybutt0n-493).
+            on_lost_executor = _owner_on_lost_executor(run_id, owner)
             report = _read_json(logs / "report.json")
             # The owner record is written before the worker starts and is
             # therefore the most reliable source even when a run is stopped
@@ -5382,6 +5428,7 @@ class RunSupervisor:
                     str(owner.get("queue_id")) if owner.get("queue_id") else None
                 ),
                 trio=str(owner.get("trio")) if owner.get("trio") else None,
+                on_lost_executor=on_lost_executor,
             )
             # ``retry`` deliberately starts a fresh run directory from the
             # saved task/config; it does not carry over round state.
@@ -5493,6 +5540,7 @@ class RunSupervisor:
             # easybutt0n-450: keep the attempt counter across an in-place
             # continue, exactly like the queue provenance above.
             attempt=self._owner_attempt(owner),
+            on_lost_executor=_owner_on_lost_executor(run_id, owner),
             resume=True,
         )
         reservation = {

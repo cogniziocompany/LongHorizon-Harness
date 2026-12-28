@@ -284,7 +284,6 @@ def _entry_values(entry: QueueEntry) -> list[Any]:
         DEFAULT_ON_LOST_EXECUTOR,
         GTM_MANAGERS,
         ON_FINISH_VALUES,
-        ON_LOST_EXECUTOR_CHOICES,
     )
 
     not_before = entry.not_before
@@ -351,19 +350,14 @@ def _entry_values(entry: QueueEntry) -> list[Any]:
         if isinstance(result_files, (list, tuple)) and result_files
         else None
     )
-    # The lost-executor option (easybutt0n-493, slice B2), exactly like
-    # ``on_finish`` two lines up: stored as the two known values (the one
-    # list, ON_LOST_EXECUTOR_CHOICES); anything else falls back to the
-    # default so the column is never NULL for a row the store wrote and
-    # never holds a value the enqueue path refused.
+    # The lost-executor option (easybutt0n-493, slice B2).  A missing value is
+    # the default.  Any other value is written as it is, also a damaged one:
+    # turning it into "continue" here would hide that a run was told to ask;
+    # the launch refuses a value that is not one of the two.
     on_lost_executor = getattr(entry, "on_lost_executor", None)
-    if (
-        not isinstance(on_lost_executor, str)
-        or on_lost_executor.strip() not in ON_LOST_EXECUTOR_CHOICES
-    ):
+    if on_lost_executor is None:
         on_lost_executor = DEFAULT_ON_LOST_EXECUTOR
-    else:
-        on_lost_executor = on_lost_executor.strip()
+    on_lost_executor = str(on_lost_executor)[:16]
     arg_digest = getattr(entry, "arg_digest", None)  # easybutt0n-176: NULL if none
     return [
         entry.queue_id,

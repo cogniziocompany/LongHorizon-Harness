@@ -23,6 +23,7 @@ _PROVENANCE_FIELDS = (
     "mcp_profile_resolution",
     "work_origin",
     "finish_policy",
+    "on_lost_executor",
 )
 _MAX_FINAL_RESPONSE_CHARS = 512 * 1024
 # Mirrors agent_registry's rule; owner records are untrusted input here.
@@ -112,7 +113,7 @@ def _provenance(*sources: dict[str, Any] | None) -> dict[str, Any]:
     """
 
     result: dict[str, Any] = {}
-    limits = {"agent": 64, "model": 256, "workspace": 4096, "mcp_profile": 256}
+    limits = {"agent": 64, "model": 256, "workspace": 4096, "mcp_profile": 256, "on_lost_executor": 16}
     for field in _PROVENANCE_FIELDS:
         for source in sources:
             if not isinstance(source, dict):

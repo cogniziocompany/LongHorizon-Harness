@@ -608,6 +608,23 @@ proves behavioral forwarding end-to-end — two `POST /api/queue` calls with the
 same key yield one entry and a single pending count — but does not assert the
 key appears in any response or audit field.
 
+## Asking before a lost executor starts again (`on_lost_executor`, task easybutt0n-493)
+
+| Field | Type | Default | Values |
+|---|---|---|---|
+| `on_lost_executor` | `str` | `"continue"` | `continue` or `ask`; any other value is refused at enqueue (422) |
+
+A worker can die while its executor is running. The executor's actions may
+already have happened, so starting it again can repeat them. With `continue` the
+resumed round starts it again and tells it about the lost attempt. With `ask`
+the run stops at a gate first: "Start again, check first" or "Stop the run".
+
+`ask` needs no caller permission, it is the stricter way. It travels with every
+retry and requeue, and the run's owner record carries it to every resume. A
+record that holds any other value refuses the resume; it never falls back to
+`continue`. The option asks a person, it does not prevent a repeated effect by
+itself.
+
 ## Finishing without asking (`on_finish`, `result_files`, task easybutt0n-440)
 
 By default a finished run opens the "Task complete. Continue the run?" approval
