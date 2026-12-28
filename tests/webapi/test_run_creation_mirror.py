@@ -29,6 +29,7 @@ from typing import Any
 import pytest
 
 from lh_harness.pg_queue import PgQueueStore
+from lh_harness.supervisor.service import RunSupervisor
 
 EXPECTED_PAYLOAD_KEYS = {
     "run_id",
@@ -244,3 +245,112 @@ def test_mirror_payload_has_exactly_six_keys_and_no_inputs() -> None:
     assert key_value not in row_text
     assert task_text not in row_text
     assert "the result of the run" not in row_text
+
+
+# ---------------------------------------------------------------------------
+# The supervisor half (rules 1 and 4): create_run writes the receipt with a
+# queue_id and calls the installed mirror hook after every file write.
+# ---------------------------------------------------------------------------
+#
+# These run the REAL ``create_run``: only the spawn is stubbed
+# (``_create_run_once`` returns a result dict, so no worker process is ever
+# forked -- no network, no agent binary).  The idempotency bookkeeping, the
+# three file writes and the post-write mirror helper are the production code
+# under test.
+
+
+def _supervisor(tmp_path: Any) -> tuple[RunSupervisor, Path]:
+    """A real supervisor on a throwaway runs root, with the spawn stubbed."""
+    root = tmp_path / "runs"
+    supervisor = RunSupervisor(str(root), workspace_root=str(tmp_path))
+
+    def _no_spawn(**kwargs: Any) -> dict[str, Any]:
+        return {"id": str(kwargs.get("run_id") or ""), "status": "running"}
+
+    supervisor._create_run_once = _no_spawn  # noqa: SLF001 - the spawn is out of scope
+    return supervisor, root
+
+
+def test_creation_with_a_queue_id_gives_two_rows_and_the_record_names_the_entry(
+    tmp_path: Any,
+) -> None:
+    # Case a: a creation with a queue id stands as two rows (creating and
+    # completed), and the durable receipt gains the queue_id key.
+    supervisor, root = _supervisor(tmp_path)
+    store, db = _store_with_fake()
+    db.queue["q-01"] = {"queue_id": "q-01", "status": "launched"}
+    supervisor._mirror_run_creation_hook = store.mirror_run_creation  # noqa: SLF001 - installed like the web API does
+
+    result = supervisor.create_run(task="a task", idempotency_key="key-a", queue_id="q-01")
+    assert result["status"] == "running"
+
+    rows = [row for row in db.events if row[1] == "q-01"]
+    assert len(rows) == 2
+    states = [json.loads(row[6])["state"] for row in rows]
+    assert states == ["creating", "completed"]
+    # ts is created_at for "creating" and completed_at for "completed".
+    creating_ts = json.loads(rows[0][6])["created_at"]
+    completed_ts = json.loads(rows[1][6])["completed_at"]
+    assert rows[0][2] == creating_ts
+    assert rows[1][2] == completed_ts
+
+    # The file stays the source: the receipt on disk names the queue entry.
+    receipts = sorted((root / ".idempotency").glob("create-*.json"))
+    assert len(receipts) == 1
+    record = json.loads(receipts[0].read_text(encoding="utf-8"))
+    assert record["queue_id"] == "q-01"
+    assert record["fingerprint"]
+    assert record["state"] == "completed"
+
+
+def test_a_hook_that_raises_still_leaves_the_creation_complete(
+    tmp_path: Any,
+) -> None:
+    # Case c: a failing mirror never fails or delays the creation, and the
+    # file stays complete.
+    supervisor, root = _supervisor(tmp_path)
+
+    def broken(record: dict[str, Any]) -> str:
+        raise RuntimeError("the database is down")
+
+    supervisor._mirror_run_creation_hook = broken  # noqa: SLF001 - the failure is the point
+
+    result = supervisor.create_run(task="a task", idempotency_key="key-c", queue_id="q-01")
+    assert result["status"] == "running"
+
+    receipts = sorted((root / ".idempotency").glob("create-*.json"))
+    assert len(receipts) == 1
+    record = json.loads(receipts[0].read_text(encoding="utf-8"))
+    # The receipt is exactly the final receipt: complete, with the key and
+    # the queue id.
+    assert record["state"] == "completed"
+    assert record["queue_id"] == "q-01"
+    assert record["key"] == "key-c"
+    assert record["fingerprint"]
+    assert record["run_id"]
+    assert record["result"] == {"id": record["run_id"], "status": "running"}
+
+
+def test_a_file_store_supervisor_mirrors_nothing(tmp_path: Any) -> None:
+    # Case h: a file-store supervisor installs NO mirror hook (no Postgres
+    # queue store owns a ``queue_events`` table), so ``create_run`` does the
+    # exact same thing it always did: write the receipt and return.  Nothing
+    # is called, nothing is added.
+    supervisor, root = _supervisor(tmp_path)
+    # The file-store default: no hook.  The helper reads this on every write,
+    # so with None it is a no-op by construction.
+    assert supervisor._mirror_run_creation_hook is None  # noqa: SLF001 - the default is the point
+
+    # With the default (None) the helper is a no-op by construction, so
+    # nothing is called: the creation is exactly what a file store always did.
+    result = supervisor.create_run(task="a task", idempotency_key="key-h", queue_id="q-01")
+    assert result["status"] == "running"
+
+    # The receipt is written by the file store exactly as before, complete,
+    # and no mirror row exists anywhere: nothing was called and the creation
+    # was neither failed nor delayed by a mirror.
+    receipts = sorted((root / ".idempotency").glob("create-*.json"))
+    assert len(receipts) == 1
+    record = json.loads(receipts[0].read_text(encoding="utf-8"))
+    assert record["state"] == "completed"
+    assert record["queue_id"] == "q-01"

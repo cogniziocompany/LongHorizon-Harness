@@ -2461,6 +2461,16 @@ def create_app(
         supervisor._queue_profile_resolver = _queue_entry_profile_resolver(
             queue_store, launcher
         )
+        # easybutt0n-176 (C3 letter a): the run-creation mirror hook is
+        # installed ONCE here, in the same spot and the same way:
+        # ``create_run`` calls it AFTER every file write of a durable receipt
+        # (``RunSupervisor._mirror_run_creation_receipt``), and a failure is
+        # logged and never fails or delays the creation.  Only the Postgres
+        # store owns the ``harness.queue_events`` table the row is mirrored
+        # into, so a file-store supervisor keeps the hook at its None
+        # default and mirrors nothing.
+        if isinstance(queue_store, PgQueueStore):
+            supervisor._mirror_run_creation_hook = queue_store.mirror_run_creation
 
     # Task 235: the overseer-state tools read the migrated apparatus archive
     # (tasks/, queue/done, queue/blocked, docs/) from this checkout. Resolve
