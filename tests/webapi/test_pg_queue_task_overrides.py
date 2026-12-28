@@ -95,15 +95,17 @@ def test_column_list_covers_both_overrides_append_only() -> None:
     # growing at its tail only.  The claimed-``requested_by`` column
     # (easybutt0n-440, finding 4) is appended after the finish-policy
     # columns, and the request digest (migration 008, easybutt0n-176) after
+    # that, and the lost-executor option (easybutt0n-493, slice B2) after
     # that: it is now the LAST one; everything before it keeps its order.
-    assert columns[-12] == "time_limit_minutes"
-    assert columns[-11:-9] == OVERRIDE_COLUMNS
-    assert columns[-9] == "gtm_manager"
-    assert columns[-8:-5] == ("interrupted_run", "successor", "needs_review")
-    assert columns[-5] == "work_origin"
-    assert columns[-4:-2] == ("on_finish", "result_files")
-    assert columns[-2] == "requested_by_claimed"
-    assert columns[-1] == "arg_digest"
+    assert columns[-13] == "time_limit_minutes"
+    assert columns[-12:-10] == OVERRIDE_COLUMNS
+    assert columns[-10] == "gtm_manager"
+    assert columns[-9:-6] == ("interrupted_run", "successor", "needs_review")
+    assert columns[-6] == "work_origin"
+    assert columns[-5:-3] == ("on_finish", "result_files")
+    assert columns[-3] == "requested_by_claimed"
+    assert columns[-2] == "arg_digest"
+    assert columns[-1] == "on_lost_executor"
     assert _OVERRIDE_COLUMNS_SQL_MARKERS()
 
 

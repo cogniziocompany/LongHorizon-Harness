@@ -170,9 +170,12 @@ _QUEUE_COLUMNS = (
     _COLUMN_WORK_ORIGIN,
     _COLUMN_ON_FINISH,
     _COLUMN_RESULT_FILES,
-    _COLUMN_ON_LOST_EXECUTOR,
     _COLUMN_REQUESTED_BY_CLAIMED,
     _COLUMN_ARG_DIGEST,
+    # The list grows at its tail only (see the pin in
+    # tests/webapi/test_pg_queue_task_overrides.py): the lost-executor option
+    # (easybutt0n-493, slice B2) is appended after the digest -- the last.
+    _COLUMN_ON_LOST_EXECUTOR,
 )
 
 # LHH-QUEUE-HOTRELOAD R9: the two per-task override columns, applied in-code
@@ -398,9 +401,9 @@ def _entry_values(entry: QueueEntry) -> list[Any]:
         work_origin_json,
         on_finish,
         result_files_json,
-        on_lost_executor,
         getattr(entry, "requested_by_claimed", None) or None,
         arg_digest,
+        on_lost_executor,  # easybutt0n-493: appended last, like the digest
     ]
 
 

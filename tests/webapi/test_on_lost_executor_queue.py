@@ -367,18 +367,20 @@ def _pg_body(**extra: Any) -> dict[str, Any]:
     return body
 
 
-def _row_dict(conn: _FakeConn, row: tuple[Any, ...]) -> dict[str, Any]:
-    """A row as the store's own column list reads it.
+def _store_columns() -> tuple[str, ...]:
+    """The column list the store EFFECTIVELY uses on the fake connection.
 
     The fake connection answers the store's ``information_schema`` probe
     with nothing, so the store's effective column list (``store._cols``)
-    is the full list WITHOUT the trailing digest column -- mirror that here
-    so every position matches what ``_row_to_entry`` sees.
+    is the full list WITHOUT the digest column.  Rows handed to or read
+    from the fake must carry exactly that shape, position for position.
     """
-    full = pg_queue._QUEUE_COLUMNS
-    if "arg_digest" in full:
-        full = tuple(c for c in full if c != "arg_digest")
-    return dict(zip(full, row))
+    return tuple(c for c in pg_queue._QUEUE_COLUMNS if c != "arg_digest")
+
+
+def _row_dict(conn: _FakeConn, row: tuple[Any, ...]) -> dict[str, Any]:
+    """A stored row keyed by the column list the store reads it with."""
+    return dict(zip(_store_columns(), row))
 
 
 def _legacy_pg_row(queue_id: str) -> tuple[Any, ...]:
