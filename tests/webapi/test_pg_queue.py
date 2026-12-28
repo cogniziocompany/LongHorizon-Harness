@@ -822,3 +822,55 @@ def test_pg_store_blocked_to_launched_transition(tmp_path: Path) -> None:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_pg_a_waiting_mirror_never_delays_an_enqueue_on_the_same_store(tmp_path: Path) -> None:
+    """easybutt0n-176, review 8157873200: 4.7 seconds on one shared connection."""
+    import threading
+    import time
+
+    from lh_harness.pg_queue import OperationalError
+
+    def _params(name: str) -> dict:
+        return {"name": name, "task": "t", "workspace": "./w", "max_rounds": 5, "roles": "kimi", "requested_by": "ci"}
+
+    store = _require_backend(tmp_path)
+    other = PgQueueStore(store.database_url)
+    entry = store.create(_params("holder"))
+    record = {"queue_id": entry.queue_id, "run_id": "r-1", "state": "creating", "fingerprint": "f", "created_at": 1.0}
+    outcome: list[str] = []
+
+    def _mirror() -> None:
+        try:
+            outcome.append(store.mirror_run_creation(record))
+        except OperationalError:
+            outcome.append("timed out")
+
+    with other._txn() as txn:  # noqa: SLF001 - another session holds the entry's lock
+        other._lock_run_creation(txn, entry.queue_id)  # noqa: SLF001
+        waiting = threading.Thread(target=_mirror, daemon=True)
+        waiting.start()
+        time.sleep(0.5)
+        started = time.monotonic()
+        store.create(_params("foreground"))
+        assert time.monotonic() - started < 1.0
+        assert waiting.is_alive(), "the mirror must still be waiting, or this proves nothing"
+        waiting.join(10)
+    assert outcome == ["timed out"], "the mirror gives up by its own timeout"
+    assert store.mirror_run_creation(record) == "written", "and works again on a new connection"
+    assert store.mirror_run_creation(record) == "present"
+
+
+def test_pg_a_killed_mirror_session_costs_no_mirror_call(tmp_path: Path) -> None:
+    store = _require_backend(tmp_path)
+    entry = store.create(
+        {"name": "n", "task": "t", "workspace": "./w", "max_rounds": 5, "roles": "kimi", "requested_by": "ci"}
+    )
+    record = {"queue_id": entry.queue_id, "run_id": "r-1", "state": "creating", "fingerprint": "f", "created_at": 1.0}
+    assert store.mirror_run_creation(record) == "written"
+    pid = store._mirror_conn.info.backend_pid  # noqa: SLF001
+    with store._txn() as txn:  # noqa: SLF001
+        txn.execute("SELECT pg_terminate_backend(%s)", (pid,))
+    assert store.mirror_run_creation({**record, "state": "completed", "completed_at": 2.0}) == "written"
+    assert store._mirror_conn.info.backend_pid != pid  # noqa: SLF001
+    store.close_mirror()

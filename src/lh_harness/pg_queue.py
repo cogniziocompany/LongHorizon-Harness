@@ -14,6 +14,7 @@ exactly like a missing connection: every method raises ``OperationalError``.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -21,9 +22,9 @@ import socket
 import threading
 import time
 import uuid
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Iterator
 from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
@@ -111,6 +112,15 @@ _COLUMN_ARG_DIGEST = "arg_digest"
 # CONSTANT, so the lookup, the name check and the insert are one unit.
 _ENQUEUE_LOCK_NAME = "harness.queue.enqueue"
 _ENQUEUE_LOCK_TIMEOUT_SECONDS = 10.0
+# easybutt0n-176 (C3): the prefix of the advisory lock one run creation takes
+# per queue entry, so two callers mirroring the SAME creation write ONE row.
+_MIRROR_LOCK_PREFIX = "harness.queue.run_creation"
+# easybutt0n-176 (C3b FIX 2): the creation mirror runs on the supervisor's
+# ONE worker thread, so the store side keeps its OWN statement and lock
+# timeout -- 5 seconds, shorter than the enqueue's -- so one hanging mirror
+# call frees the worker after that instead of holding it for ever.
+_MIRROR_STATEMENT_TIMEOUT_SECONDS = 5.0
+_MIRROR_LOCK_TIMEOUT_SECONDS = 5.0
 # easybutt0n-489: taken before the first look at the schema, so two stores that
 # start on one empty database set it up one after the other.  Without it the
 # second one died on a name the first had just made.
@@ -418,7 +428,7 @@ class OperationalError(RuntimeError):
     """Raised when the Postgres backend is unavailable or the query fails."""
 
 
-def _pg_connect(database_url: str) -> Any:
+def _pg_connect(database_url: str, **options: Any) -> Any:
     try:
         # Imported lazily so hosts without psycopg still import this module.
         from psycopg import connect
@@ -428,7 +438,7 @@ def _pg_connect(database_url: str) -> Any:
         ) from exc
     url = _resolve_connection_url(database_url)
     try:
-        return connect(url)
+        return connect(url, **options)
     except Exception as exc:  # pragma: no cover - host/credential dependent
         raise OperationalError(f"cannot connect to Postgres: {exc}") from exc
 
@@ -519,6 +529,8 @@ class PgQueueStore:
         self.database_url = database_url
         self._conn = _pg_connect(database_url)
         self._conn_lock = threading.RLock()
+        self._mirror_conn: Any = None
+        self._mirror_conn_lock = threading.RLock()
         self._migrate()
         self._cols = self._queue_columns()  # easybutt0n-176: probed once
 
@@ -548,6 +560,63 @@ class PgQueueStore:
 
     def _txn(self) -> _Txn:
         return _Txn(self._conn, self._conn_lock)
+
+    def _connect_mirror(self) -> Any:
+        """Open the creation mirror's own connection; bounded like its statements.
+
+        One session more per service.  ``tcp_user_timeout`` ends a call whose
+        server vanished without a word: the statement timeout lives on the
+        server and could not.
+        """
+        seconds = int(_MIRROR_LOCK_TIMEOUT_SECONDS)
+        return _pg_connect(self.database_url, connect_timeout=seconds, tcp_user_timeout=seconds * 1000)
+
+    def _reopen_a_dead_mirror_connection(self) -> None:
+        """A kept session the server has ended is noticed BEFORE it is used.
+
+        Without this the first mirror after a server restart fails and only the
+        second works.  One round trip per mirror call, on the worker thread; a
+        lock timeout is no dead session and is never repeated here.
+        """
+        try:
+            with _Txn(self._mirror_conn) as probe:
+                probe.execute("SELECT 1")
+        except Exception:  # noqa: BLE001 - whatever is wrong with it, take a new one
+            self.close_mirror()
+            self._mirror_conn = self._connect_mirror()
+
+    def close_mirror(self) -> None:
+        """End the mirror's session; the next mirror call opens a new one."""
+        with self._mirror_conn_lock:
+            old, self._mirror_conn = self._mirror_conn, None
+            if old is not None:
+                try:
+                    old.close()
+                except Exception:  # noqa: BLE001 - it is thrown away either way
+                    pass
+
+    @contextmanager
+    def _mirror_txn(self) -> Iterator[_Txn]:
+        """One transaction on the mirror's OWN connection (easybutt0n-176, C3b).
+
+        The mirror is best effort and may wait for a lock.  On the store's one
+        connection it would hold ``_conn_lock`` for that time, and an enqueue
+        could not even begin: measured on PostgreSQL 16, 4.7 seconds.  So it
+        gets a session of its own, opened by the first mirror call.  Any failure
+        closes it, and the next call opens a new one: a dead session must not
+        stop every later mirror.
+        """
+        with self._mirror_conn_lock:
+            if self._mirror_conn is None:
+                self._mirror_conn = self._connect_mirror()
+            else:
+                self._reopen_a_dead_mirror_connection()
+            try:
+                with _Txn(self._mirror_conn) as txn:
+                    yield txn
+            except BaseException:
+                self.close_mirror()
+                raise
 
     def _migrate(self) -> None:
         """Apply the queue migrations idempotently on first connect.
@@ -792,6 +861,91 @@ class PgQueueStore:
         """Take the one enqueue lock for the rest of this transaction; the wait is bounded."""
         txn.execute(f"SET LOCAL lock_timeout = '{_ENQUEUE_LOCK_TIMEOUT_SECONDS:g}s'")
         txn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (_ENQUEUE_LOCK_NAME,))
+
+    def _lock_run_creation(self, txn: Any, queue_id: str) -> None:
+        """Take the creation lock of ONE queue entry for this transaction.
+
+        Same shape as :meth:`_lock_enqueue`: a bounded wait, then the
+        ``pg_advisory_xact_lock`` on the entry's own text, so two callers that
+        mirror the same creation at once write ONE row (easybutt0n-176).
+
+        easybutt0n-176 (C3b FIX 2): the mirror runs on the supervisor's ONE
+        worker thread, so the transaction bounds ITSELF -- both the statement
+        and the lock timeout are 5 seconds -- and a hanging call frees the
+        worker instead of holding it for ever.  The lock is taken BEFORE the
+        presence select: two mirrors of one receipt would otherwise both see
+        no row and both insert.
+        """
+        txn.execute(f"SET LOCAL statement_timeout = '{int(_MIRROR_STATEMENT_TIMEOUT_SECONDS * 1000):d}ms'")
+        txn.execute(f"SET LOCAL lock_timeout = '{_MIRROR_LOCK_TIMEOUT_SECONDS:g}s'")
+        txn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"{_MIRROR_LOCK_PREFIX}.{queue_id}",))
+
+    def mirror_run_creation(self, record: dict[str, Any]) -> str:
+        """Mirror one durable run-creation receipt into ``harness.queue_events``.
+
+        The file record ``create_run`` wrote stays the source; this stores a
+        row next to it for every creation that belongs to a queue entry
+        (easybutt0n-176, C3 letter a):
+
+        * ``"no_queue_entry"`` -- the record has no ``queue_id``, or
+          ``harness.queue`` has no row for it.  ``queue_events.queue_id`` is
+          NOT NULL and references ``harness.queue``, so such a run can have
+          NO row; the repair counts it and moves on.
+        * ``"present"`` -- the row is already there (same event, same queue
+          id, same payload run id and state); a crash that lost nothing is a
+          no-op.
+        * ``"written"`` -- the row was inserted.
+
+        The whole check-and-write runs in ONE transaction under the per-entry
+        advisory lock, so the answer is stable for concurrent callers.
+        """
+        queue_id = record.get("queue_id")
+        if not isinstance(queue_id, str) or not queue_id:
+            return "no_queue_entry"
+        run_id = record.get("run_id")
+        state = record.get("state")
+        created_at = record.get("created_at")
+        completed_at = record.get("completed_at")
+        # ts is created_at for "creating" and completed_at for "completed";
+        # the payload carries timestamps, so the row needs no separate read.
+        ts = completed_at if state == "completed" else created_at
+        key = record.get("key")
+        payload = {
+            "run_id": run_id,
+            "state": state,
+            "fingerprint": record.get("fingerprint"),
+            # The receipt's idempotency key itself is caller data; only its
+            # digest leaves the store.
+            "key_sha256": hashlib.sha256(str(key).encode("utf-8")).hexdigest() if key is not None else None,
+            "created_at": created_at,
+            "completed_at": completed_at,
+        }
+        try:
+            host = socket.gethostname()
+        except Exception:
+            host = ""
+        try:
+            with self._mirror_txn() as txn:
+                self._lock_run_creation(txn, queue_id)
+                txn.execute("SELECT 1 FROM harness.queue WHERE queue_id = %s", (queue_id,))
+                if not txn.fetchall():
+                    return "no_queue_entry"
+                txn.execute(
+                    "SELECT 1 FROM harness.queue_events "
+                    "WHERE event = %s AND queue_id = %s "
+                    "AND payload->>'run_id' = %s AND payload->>'state' = %s",
+                    ("run_creation", queue_id, run_id, state),
+                )
+                if txn.fetchall():
+                    return "present"
+                txn.execute(
+                    "INSERT INTO harness.queue_events (host, queue_id, ts, event, actor, rationale, payload) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                    (host, queue_id, ts, "run_creation", "", "", json.dumps(payload)),
+                )
+                txn.commit()
+        except Exception as exc:
+            raise OperationalError(f"could not mirror run creation: {exc}") from exc
+        return "written"
 
     def _find_non_terminal_by_dedup(self, dedup_key: str, txn: Any = None) -> QueueEntry | None:
         """Return the non-terminal entry currently holding ``dedup_key``, if any.

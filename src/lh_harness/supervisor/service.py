@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import queue as _queue_module
 import shlex
 import signal
 import stat
@@ -1327,6 +1328,116 @@ def _lifecycle_command_id(kind: str, epoch: int) -> str:
     return f"lifecycle-{kind}" if epoch <= 0 else f"lifecycle-{kind}@{epoch}"
 
 
+def repair_run_creation_mirror(runs_root: str | Path, store: Any) -> dict[str, int]:
+    """Re-mirror every durable run-creation receipt into ``harness.queue_events``.
+
+    Rule 5 (easybutt0n-176, C3 letter a): the file stays the source of truth.
+    A row lost in a crash is written again at the next start of the service, so
+    this re-reads the create-run receipts under ``<runs_root>/.idempotency`` and
+    calls ``store.mirror_run_creation`` for each that names a queue entry.  It
+    only READS the receipts -- it never writes, renames or deletes a file.
+
+    Returns the counts:
+
+    * ``written``        -- the row was (re)written by the mirror;
+    * ``present``        -- the row already stood there (a no-op);
+    * ``no_queue_entry`` -- the record names no queue entry to mirror into
+      (``queue_events.queue_id`` is NOT NULL and references ``harness.queue``,
+      so a direct run has no row);
+    * ``unreadable``     -- the receipt could not be read as a JSON object;
+    * ``failed``         -- the mirror call raised for that record.
+
+    One unreadable file, or one mirror call that raises, never stops the rest:
+    each receipt is handled on its own, and the failure is counted and logged.
+    """
+    counts = {"written": 0, "present": 0, "no_queue_entry": 0, "unreadable": 0, "failed": 0}
+    directory = Path(runs_root) / ".idempotency"
+    try:
+        # Both kinds of receipt: a keyed creation, and a queue launch, which
+        # carries no key (C3b FIX 1).
+        paths = sorted([*directory.glob("create-*.json"), *directory.glob("queue-create-*.json")])
+    except OSError:
+        paths = []
+    for path in paths:
+        # The same bounded reader ``create_run`` uses for the receipt: a broken
+        # or oversized file yields {}, which the repair counts as unreadable.
+        record = _read_json(path)
+        if not record:
+            counts["unreadable"] += 1
+            logger.warning(
+                "easybutt0n-176: could not read run-creation receipt %s; "
+                "the other receipts are still mirrored",
+                path,
+            )
+            continue
+        if not record.get("queue_id"):
+            # A direct run (no queue entry) cannot stand as a row: the foreign
+            # key makes it un-mirrorable, so the repair counts it and moves on.
+            counts["no_queue_entry"] += 1
+            continue
+        try:
+            outcome = store.mirror_run_creation(record)
+        except Exception as exc:  # noqa: BLE001 - one bad receipt must not stop the rest
+            counts["failed"] += 1
+            logger.warning(
+                "easybutt0n-176: repair could not mirror run creation %s (%s); "
+                "the file stays the source and a later start retries it",
+                record.get("run_id"),
+                type(exc).__name__,
+            )
+            continue
+        if outcome == "no_queue_entry":
+            counts["no_queue_entry"] += 1
+        elif outcome == "present":
+            counts["present"] += 1
+        elif outcome == "written":
+            counts["written"] += 1
+        else:
+            # ``mirror_run_creation`` promises exactly the three values above;
+            # anything else is a contract break, so treat it as a failure.
+            counts["failed"] += 1
+            logger.warning(
+                "easybutt0n-176: repair got unexpected mirror answer %r for run %s",
+                outcome,
+                record.get("run_id"),
+            )
+    return counts
+
+
+def run_mirror_repair_in_background(runs_root: str | Path, store: Any) -> None:
+    """Run the run-creation repair once, in the background, after start.
+
+    The web service calls this after ``launcher.start()`` and only when the
+    queue store owns the ``harness.queue_events`` table (a ``PgQueueStore``).
+    The repair runs in a daemon thread so it never delays the service coming
+    up, and it logs its counts in one line.
+    """
+
+    def _work() -> None:
+        counts = repair_run_creation_mirror(runs_root, store)
+        logger.info(
+            "easybutt0n-176: repaired run-creation mirror "
+            "(written=%d present=%d no_queue_entry=%d unreadable=%d failed=%d)",
+            counts["written"],
+            counts["present"],
+            counts["no_queue_entry"],
+            counts["unreadable"],
+            counts["failed"],
+        )
+
+    thread = threading.Thread(
+        target=_work, name="lh-harness-repair-run-creation-mirror", daemon=True
+    )
+    thread.start()
+
+
+# easybutt0n-176 (C3b FIX 2): the sentinel a caller may put on the creation
+# mirror's queue to ask the one worker to drain out and exit.  It is a module
+# object (identity-checked with ``is``), so a queued record can never be
+# mistaken for it.
+_mirror_worker_stop = object()
+
+
 class RunSupervisor:
     """Own worker processes and persist their lifecycle metadata."""
 
@@ -1353,6 +1464,27 @@ class RunSupervisor:
         # every resume byte-identical to before; the web API, which owns the
         # queue store, installs one.  See ``_queue_entry_role_profiles``.
         self._queue_profile_resolver = queue_profile_resolver
+        # easybutt0n-176 (C3 letter a): the hook that mirrors a durable run
+        # creation into ``harness.queue_events``.  Called AFTER every file
+        # write of ``create_run`` (see ``_mirror_run_creation_receipt``); a
+        # failure is logged and never fails or delays the creation.  None is
+        # the default for a supervisor with no Postgres queue store (the file
+        # store), so nothing happens then; the web API installs
+        # ``PgQueueStore.mirror_run_creation``.
+        self._mirror_run_creation_hook: Callable[[dict[str, Any]], str] | None = None
+        # easybutt0n-176 (C3b FIX 2): the creation mirror drains through ONE
+        # daemon worker per supervisor off a bounded queue (size 1000) -- no
+        # thread per call.  The queue is created here; the worker itself
+        # starts LAZILY (``_ensure_mirror_worker``) the first time a receipt
+        # is handed over.  A full queue drops the event, counts it and logs
+        # once a minute; the repair writes the row at the next start.
+        self._mirror_work_queue: "_queue_module.Queue" = _queue_module.Queue(
+            self._MIRROR_QUEUE_SIZE
+        )
+        self._mirror_worker_thread: threading.Thread | None = None
+        self._mirror_worker_lock = threading.Lock()
+        self._mirror_drop_count = 0
+        self._mirror_drop_log_at = -1.0
         # TASK 202 + 208: per-worker memory isolation.  The effective limit is
         # the explicit constructor value (already validated by the caller),
         # the LH_HARNESS_WORKER_MEMORY_MAX env override, the project config
@@ -1481,6 +1613,171 @@ class RunSupervisor:
     @staticmethod
     def _read_idempotency(path: Path) -> dict[str, Any]:
         return _read_json(path)
+
+    # easybutt0n-176 (C3b FIX 2): ONE daemon worker per supervisor drains the
+    # creation mirror -- no thread per call, so a slow or hanging store can
+    # pile events up behind the bounded queue instead of holding the creation
+    # hostage (the old per-call thread waited on the hook for up to five
+    # seconds INSIDE the creation).  The queue holds 1000 records; beyond
+    # that an event is DROPPED, counted and logged once a minute, and the
+    # repair at the next start writes the row from the file (the file stays
+    # the source, so a dropped mirror costs nothing).  The store side keeps
+    # its own statement and lock timeout of 5 seconds
+    # (``_MIRROR_STATEMENT_TIMEOUT_SECONDS``), so one hanging call cannot hold
+    # the single worker for ever.
+    _MIRROR_QUEUE_SIZE = 1000
+    _MIRROR_STATEMENT_TIMEOUT_SECONDS = 5.0
+    _MIRROR_DROP_LOG_INTERVAL_SECONDS = 60.0
+    # A mirror burst is short (one or a few creations); the worker exits
+    # after this long without a queued receipt and the NEXT receipt starts
+    # a fresh one lazily -- so an idle supervisor holds no worker thread.
+    _MIRROR_IDLE_EXIT_SECONDS = 0.1
+
+    def _mirror_worker_queue(self) -> "_queue_module.Queue":
+        """The creation mirror's bounded queue (created with the supervisor)."""
+        return self._mirror_work_queue
+
+    def _ensure_mirror_worker(self) -> None:
+        """Start the supervisor's ONE mirror worker; a failure is logged.
+
+        The worker starts LAZILY, under its own small lock, which guards
+        only the thread creation -- the creation path holds no lock for the
+        put itself.  A failure to start (an OS thread-creation error) is
+        caught and logged; the next put retries, and the repair at the next
+        start still writes the row.
+        """
+        # Always decided under the small lock: an idle worker leaves under the
+        # same lock (``_mirror_worker_loop``), so a receipt put just before
+        # this call either finds the worker still draining or starts a new one.
+        with self._mirror_worker_lock:
+            thread = self._mirror_worker_thread
+            if thread is not None and thread.is_alive():
+                return
+            worker = threading.Thread(
+                target=self._mirror_worker_loop,
+                name="lh-harness-mirror-run-creation",
+                daemon=True,
+            )
+            try:
+                worker.start()
+            except (RuntimeError, OSError) as exc:
+                # The worker could not start: log and carry on -- the creation
+                # is unaffected, and the repair writes the row at the next
+                # start.  The next put retries the start.
+                logger.warning(
+                    "easybutt0n-176: could not start the run-creation mirror worker "
+                    "(%s); the creation is unaffected, the repair writes the row "
+                    "at the next start",
+                    type(exc).__name__,
+                )
+                return
+            self._mirror_worker_thread = worker
+
+    def _mirror_worker_loop(self) -> None:
+        """Drain the mirror queue: one hook call per written record.
+
+        Each hook call is bounded by the store's own 5 second statement and
+        lock timeout, so one hanging call frees the worker after that.  A
+        hook failure is logged with the run id and the error class only and
+        swallowed -- the worker keeps draining, and the repair writes the row
+        at the next start.  ``_mirror_worker_stop`` marks the loop's exit;
+        the queue is left with whatever it still holds (the process is going
+        down anyway, and the repair covers the rest).
+
+        An idle worker exits after ``_MIRROR_IDLE_EXIT_SECONDS`` without a
+        queued receipt; the NEXT receipt starts a fresh one lazily
+        (``_ensure_mirror_worker``), so an idle supervisor holds no mirror
+        thread at all.
+        """
+        work_queue = self._mirror_work_queue
+        while True:
+            try:
+                item = work_queue.get(timeout=self._MIRROR_IDLE_EXIT_SECONDS)
+            except _queue_module.Empty:
+                # Nothing to mirror for a while: exit, but only if that is
+                # still true under the lock.  Without the second look a receipt
+                # put between the timeout and the exit would see a live thread,
+                # start none, and wait in the queue for the next creation.
+                with self._mirror_worker_lock:
+                    if not work_queue.empty():
+                        continue
+                    if self._mirror_worker_thread is threading.current_thread():
+                        self._mirror_worker_thread = None
+                    return
+            try:
+                if item is _mirror_worker_stop:
+                    return
+                record = item
+                hook = self._mirror_run_creation_hook
+                if hook is None:
+                    continue
+                run_id = str(record.get("run_id") or "")
+                try:
+                    hook(record)
+                except BaseException as exc:  # noqa: BLE001 - the worker must keep draining
+                    logger.warning(
+                        "easybutt0n-176: mirror of run creation %s failed (%s); the "
+                        "file stays the source and the repair writes the row at the "
+                        "next start",
+                        run_id,
+                        type(exc).__name__,
+                    )
+            finally:
+                work_queue.task_done()
+
+    def _mirror_run_creation_receipt(self, record: dict[str, Any]) -> None:
+        """Hand one just-written creation receipt to the mirror worker.
+
+        ``create_run`` calls this AFTER each of its file writes.  The file is
+        the source of truth; the row in ``harness.queue_events`` is a mirror
+        that a restart can repair.  Rule 4 as FIXED (C3b FIX 2), letter of
+        the law:
+
+        * no hook installed (a file-store supervisor) -> nothing happens;
+        * the creation does ``put_nowait`` and GOES ON: no wait, no thread
+          per call, and no lock is held for the put (only the worker's own
+          small lock, and only around the thread start);
+        * the record handed over is the one as it was WRITTEN, after
+          masking -- never the original in-memory dict (C3b FIX 3):
+          ``_write_idempotency`` masked a COPY for the file, so the original
+          could still carry a token-shaped string the file does not;
+        * a queue-full drop is counted and logged once a minute; the repair
+          at the next start writes the row;
+        * a hook failure is logged with the run id and the error CLASS only
+          and swallowed -- the creation neither fails nor is delayed.
+        """
+        hook = self._mirror_run_creation_hook
+        if hook is None:
+            return
+        # FIX 3: the hook sees the record as it was WRITTEN, after masking --
+        # ``_masked_record`` builds a NEW dict, so this never mutates the
+        # record the caller (or the fingerprint) still reads.  For a
+        # queue-create record there is no key, so the store's payload carries
+        # ``key_sha256: null``; for a keyed receipt the masked key is what
+        # was written.  Online and repair read the same bytes back, so they
+        # give byte-equal payloads for the same file.
+        written_record = _masked_record(record)
+        # A put cannot raise here except when the queue is full; it takes no
+        # wait and holds no lock of the creation's own.
+        try:
+            self._mirror_worker_queue().put_nowait(written_record)
+        except _queue_module.Full:
+            # FIX 2: the queue is full -- DROP the event, count it, and log
+            # once a minute.  The file stays the source, so the repair at
+            # the next start writes the row; the creation goes on.
+            dropped = self._mirror_drop_count + 1
+            self._mirror_drop_count = dropped
+            now = time.monotonic()
+            if now - self._mirror_drop_log_at >= self._MIRROR_DROP_LOG_INTERVAL_SECONDS:
+                self._mirror_drop_log_at = now
+                logger.warning(
+                    "easybutt0n-176: the run-creation mirror queue is full; %d mirror "
+                    "event(s) dropped so far (log repeats once a minute). The "
+                    "creation is unaffected; the repair writes the row at the next "
+                    "start.",
+                    dropped,
+                )
+        self._ensure_mirror_worker()
 
     @staticmethod
     def _write_task_file(path: Path, task: str) -> None:
@@ -3114,6 +3411,120 @@ class RunSupervisor:
 
         key = self._idempotency_key(idempotency_key)
         if not key:
+            if queue_id:
+                # easybutt0n-176, C3b FIX 1: a REAL queue launch carries a
+                # queue_id but NO idempotency key -- the only queue caller is
+                # the launcher, which supplies ``queue_id`` without a key -- so
+                # before this change the durable receipt path was bypassed for
+                # every real queued creation (review finding 1).  The launch
+                # therefore gets its own durable receipt, RECORD ONLY:
+                #
+                # * written "creating" BEFORE the launch and "completed" after
+                #   it returned, through the same atomic, masking writer as
+                #   the keyed path (``_write_idempotency``);
+                # * the run id must be known before the FIRST write: use
+                #   ``run_id`` when given, otherwise derive it EXACTLY the way
+                #   ``_create_run_once`` would (``run_id or "<ts>_<uuid8>"``)
+                #   and pass that value in -- the id's form is unchanged;
+                # * the record carries no key, no result, no task; its
+                #   fingerprint covers the SAME request fields as the keyed
+                #   path, so both receipt kinds agree for equal requests;
+                # * NOTHING ever reads this file to replay, refuse or block a
+                #   launch -- it exists so the mirror (and its repair at the
+                #   next start) can see what a queued creation did;
+                # * a failed write of the receipt is logged with the run id
+                #   and the error class and the launch goes on anyway;
+                # * a launch that RAISES leaves the record at "creating".
+                #   That is right, not a bug: the launch never completed, so
+                #   no "completed" receipt exists, and the repair mirrors the
+                #   "creating" row instead.  Nothing is cleaned up here.
+                # The call shape below stays exactly what it was before:
+                # same keyword arguments, same return value, same exceptions.
+                queue_receipt_run_id = run_id or (
+                    f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}_{uuid.uuid4().hex[:8]}"
+                )
+                queue_request = {
+                    "task": task,
+                    "agent": agent,
+                    "model": model,
+                    "role_configs": role_configs,
+                    "workspace": workspace,
+                    "max_rounds": max_rounds,
+                    "prompt_language": prompt_language,
+                    "run_id": run_id,
+                    "reasoning_effort": reasoning_effort,
+                    "mcp_profile": mcp_profile,
+                    "allow_auditor_write_mcp": allow_auditor_write_mcp,
+                    "youtrack_issue_id": youtrack_issue_id,
+                    "base_check": base_check,
+                }
+                queue_fingerprint = hashlib.sha256(
+                    json.dumps(queue_request, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+                ).hexdigest()
+                receipt_path = self.runs_root / ".idempotency" / (
+                    "queue-create-"
+                    + hashlib.sha256(
+                        f"{queue_id}\0{attempt}\0{queue_receipt_run_id}".encode("utf-8")
+                    ).hexdigest()
+                    + ".json"
+                )
+                created_at = time.time()
+
+                def _write_queue_receipt(state: str, completed_at: float | None) -> None:
+                    record = {
+                        "schema_version": 1,
+                        "operation": "queue-create",
+                        "queue_id": queue_id,
+                        "attempt": attempt,
+                        "run_id": queue_receipt_run_id,
+                        "state": state,
+                        "created_at": created_at,
+                        "fingerprint": queue_fingerprint,
+                    }
+                    if state == "completed":
+                        record["completed_at"] = completed_at
+                    try:
+                        self._write_idempotency(receipt_path, record)
+                        # Mirror the just-written receipt (rule 4), the same
+                        # way the keyed path does after EACH of its writes:
+                        # the "creating" write and the "completed" write each
+                        # stand as a row, so the repair sees both states of
+                        # one creation.
+                        self._mirror_run_creation_receipt(record)
+                    except Exception as exc:  # noqa: BLE001 - record-only: never fail the launch
+                        logger.warning(
+                            "easybutt0n-176: queue-create receipt for run %s could not be "
+                            "written (%s); the launch is unaffected, the record is record-only",
+                            queue_receipt_run_id,
+                            type(exc).__name__,
+                        )
+
+                _write_queue_receipt("creating", None)
+                created = self._create_run_once(
+                    task=task,
+                    agent=agent,
+                    model=model,
+                    role_configs=role_configs,
+                    workspace=workspace,
+                    max_rounds=max_rounds,
+                    prompt_language=prompt_language,
+                    run_id=queue_receipt_run_id,
+                    reasoning_effort=reasoning_effort,
+                    mcp_profile=mcp_profile,
+                    allow_auditor_write_mcp=allow_auditor_write_mcp,
+                    youtrack_issue_id=youtrack_issue_id,
+                    base_check=base_check,
+                    workspace_base_mode=workspace_base_mode,
+                    workspace_base_summary=workspace_base_summary,
+                    queue_id=queue_id,
+                    trio=trio,
+                    work_origin=work_origin,
+                    attempt=attempt,
+                    on_finish=on_finish,
+                    result_files=result_files,
+                )
+                _write_queue_receipt("completed", time.time())
+                return created
             return self._create_run_once(
                 task=task,
                 agent=agent,
@@ -3237,15 +3648,23 @@ class RunSupervisor:
                                 expected_fingerprint=fingerprint,
                             )
                             if recovered is not None:
-                                self._write_idempotency(
-                                    path,
-                                    {
-                                        **existing,
-                                        "state": "completed",
-                                        "result": recovered,
-                                        "completed_at": time.time(),
-                                    },
-                                )
+                                recovered_record = {
+                                    **existing,
+                                    "state": "completed",
+                                    "result": recovered,
+                                    # easybutt0n-176 (C3 letter a): the receipt
+                                    # names the queue entry of the run it
+                                    # belongs to, so the repair and the mirror
+                                    # can find it again after a restart.  An
+                                    # old record without the key still reads
+                                    # as today (``.get``).
+                                    "queue_id": queue_id,
+                                    "completed_at": time.time(),
+                                }
+                                self._write_idempotency(path, recovered_record)
+                                # Mirror the just-written receipt (rule 4): the
+                                # file stays the source, the row is a copy.
+                                self._mirror_run_creation_receipt(recovered_record)
                                 return {**recovered, "idempotent": True}
                             # A crashed caller may have persisted the reservation
                             # before it created the run directory.  Reuse that stable
@@ -3302,18 +3721,25 @@ class RunSupervisor:
             # Record the reservation before spawning the worker.  A crash or
             # client disconnect after launch can therefore be reconciled by a
             # retry instead of starting a second process.
-            self._write_idempotency(
-                path,
-                {
-                    "schema_version": 1,
-                    "operation": "create",
-                    "key": key,
-                    "fingerprint": fingerprint,
-                    "run_id": reserved_run_id,
-                    "state": "creating",
-                    "created_at": time.time(),
-                },
-            )
+            reservation_record = {
+                "schema_version": 1,
+                "operation": "create",
+                "key": key,
+                "fingerprint": fingerprint,
+                "run_id": reserved_run_id,
+                "state": "creating",
+                # easybutt0n-176 (C3 letter a): the queue entry the run
+                # belongs to, or null for a direct run.  The fingerprint
+                # above is a SHA-256 over the request and does NOT cover
+                # queue_id, so this key changes neither the fingerprint nor
+                # how an old record (without the key) reads.
+                "queue_id": queue_id,
+                "created_at": time.time(),
+            }
+            self._write_idempotency(path, reservation_record)
+            # Mirror the just-written receipt (rule 4): the file stays the
+            # source, the row is a copy a restart can repair.
+            self._mirror_run_creation_receipt(reservation_record)
             created = self._create_run_once(
                 task=task,
                 agent=agent,
@@ -3343,20 +3769,25 @@ class RunSupervisor:
             # and once the node has the agent the caller uses a new key.
             # A relaunch that FAILS before any Popen (no scratch directory)
             # raises instead, never reaches this write, and stays retryable.
-            self._write_idempotency(
-                path,
-                {
-                    "schema_version": 1,
-                    "operation": "create",
-                    "key": key,
-                    "fingerprint": fingerprint,
-                    "run_id": reserved_run_id,
-                    "state": "completed",
-                    "result": created,
-                    "created_at": time.time(),
-                    "completed_at": time.time(),
-                },
-            )
+            completed_record = {
+                "schema_version": 1,
+                "operation": "create",
+                "key": key,
+                "fingerprint": fingerprint,
+                "run_id": reserved_run_id,
+                "state": "completed",
+                # easybutt0n-176 (C3 letter a): same queue_id as the
+                # reservation receipt above, so the repair sees both rows of
+                # one creation (creating + completed).
+                "queue_id": queue_id,
+                "result": created,
+                "created_at": time.time(),
+                "completed_at": time.time(),
+            }
+            self._write_idempotency(path, completed_record)
+            # Mirror the just-written receipt (rule 4): the file stays the
+            # source, the row is a copy a restart can repair.
+            self._mirror_run_creation_receipt(completed_record)
             return created
 
     def _create_run_once(

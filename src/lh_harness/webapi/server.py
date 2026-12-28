@@ -64,7 +64,12 @@ from . import mcp_jsonrpc as mcp_protocol
 from ..build_info import build_info
 from ..credential_mask import mask_credential_value, mask_credentials
 from ..model_catalog import discover_model_catalog
-from ..supervisor.service import IdempotencyConflict, RunSupervisor, _finish_policy_line
+from ..supervisor.service import (
+    IdempotencyConflict,
+    RunSupervisor,
+    _finish_policy_line,
+    run_mirror_repair_in_background,
+)
 from ..supervisor.lifecycle import (
     ACTIVE_STATUSES,
     TERMINAL_STATUSES,
@@ -2461,6 +2466,16 @@ def create_app(
         supervisor._queue_profile_resolver = _queue_entry_profile_resolver(
             queue_store, launcher
         )
+        # easybutt0n-176 (C3 letter a): the run-creation mirror hook is
+        # installed ONCE here, in the same spot and the same way:
+        # ``create_run`` calls it AFTER every file write of a durable receipt
+        # (``RunSupervisor._mirror_run_creation_receipt``), and a failure is
+        # logged and never fails or delays the creation.  Only the Postgres
+        # store owns the ``harness.queue_events`` table the row is mirrored
+        # into, so a file-store supervisor keeps the hook at its None
+        # default and mirrors nothing.
+        if isinstance(queue_store, PgQueueStore):
+            supervisor._mirror_run_creation_hook = queue_store.mirror_run_creation
 
     # Task 235: the overseer-state tools read the migrated apparatus archive
     # (tasks/, queue/done, queue/blocked, docs/) from this checkout. Resolve
@@ -2494,6 +2509,17 @@ def create_app(
     async def _lifespan(app: FastAPI) -> Any:
         if launcher is not None:
             await launcher.start()
+        # easybutt0n-176 (C3 letter a): once the service is up, repair the
+        # run-creation mirror in the background.  Only the Postgres store owns
+        # the ``harness.queue_events`` table the rows are written into, so the
+        # file store keeps exactly what it had before: nothing runs.  The
+        # receipt files live under ``supervisor.runs_root`` (where
+        # ``create_run`` writes them), not the app's ``runs_root`` argument.
+        # The mirror hook itself is only installed when the supervisor owns
+        # the store (see the launcher block above), so the repair is gated on
+        # the same pair: no supervisor, no receipts to repair.
+        if supervisor is not None and isinstance(queue_store, PgQueueStore):
+            run_mirror_repair_in_background(supervisor.runs_root, queue_store)
         # LHH-WEB-LEAK-FIX c1: the RSS watchdog runs for the lifetime of the
         # web process.  It only logs; it never exits or restarts anything.
         rss_stop_event = _start_rss_watchdog()
@@ -2502,6 +2528,10 @@ def create_app(
         finally:
             if rss_stop_event is not None:
                 rss_stop_event.set()
+            # easybutt0n-176: the creation mirror's own session ends with the
+            # service; a late mirror call would only open a new one.
+            if isinstance(queue_store, PgQueueStore):
+                queue_store.close_mirror()
             if launcher is not None:
                 await launcher.stop()
 
