@@ -2311,7 +2311,7 @@ def test_a_retry_while_a_relaunch_is_in_flight_is_refused_and_the_key_still_work
     assert not _workers(marker), "the test ended every worker it started"
 
 
-def test_a_refused_launch_that_spawned_nothing_does_not_complete_the_key(
+def test_a_refused_launch_is_replayed_whole_with_its_reason(
     tmp_path: Path,
     runs_root: Path,
     workspace: Path,
@@ -2319,29 +2319,16 @@ def test_a_refused_launch_that_spawned_nothing_does_not_complete_the_key(
     handle: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """T4 (FIX 3): a launch that spawned NOTHING must not complete the key.
+    """A launch refused on purpose is final for its key and keeps its reason.
 
-    easybutt0n-176, review comment 8134414381 (point R1, FIX 3).  The third
-    fix, on its own: a launch that started NO worker must not be recorded as
-    a COMPLETED idempotency result for its key.
+    easybutt0n-176, review comment 8135364103 (point N1).  The agent has no
+    worker on this node, so the product refuses the launch and RETURNS the
+    refusal.  Every later answer to the same key must be that same refusal,
+    with ``launch_refused`` and its ``failure_reason``: no second run
+    directory, no worker, no generic "failed" without a cause.
 
-    A completed result is replayed verbatim by every later retry of that
-    key.  So a completed record for a launch that never started anything
-    spends the key for ever: the retry hands back the failed record
-    instead of trying again, and no worker ever runs.
-
-    The refusal used here is the PRODUCT's own: the launch is refused
-    because the agent has no worker on this node, so ``create_run``
-    refuses it, writes the refusal into the run record and RETURNS -- it
-    does not raise, and it starts nothing.  The refusal itself is the real
-    one, end to end.
-
-    The one thing stubbed is the PATH resolution -- "is the agent's CLI
-    installed on this node?" -- which is a HOST question.  The repository's
-    own suite-wide fixture stubs exactly this (``tests/conftest.py`` makes
-    every agent look installed, so a developer box without the CLIs does
-    not refuse every run); this test asks the other question back.  The
-    refusal LOGIC is never stubbed.
+    Only the PATH lookup is stubbed (is the CLI installed on this host?);
+    the refusal itself is the product's own.
     """
 
     from lh_harness import agent_registry
@@ -2369,17 +2356,28 @@ def test_a_refused_launch_that_spawned_nothing_does_not_complete_the_key(
     assert result.get("status") == "failed", result
     assert not _workers(marker), "a refused launch starts no worker"
 
-    # The refused launch spawned nothing, so it must NOT be recorded as a
-    # completed idempotency result for the key.
+    reason = result.get("failure_reason")
+    assert reason and "launch_refused" in reason, result
+
+    for _ in range(2):
+        again = supervisor.create_run(
+            task="sleep a while",
+            agent="codex",
+            role_configs={"manager": {"agent": "codex"}},
+            workspace=str(workspace),
+            run_id=run_id,
+            idempotency_key=key,
+            max_rounds=1,
+        )
+        assert again.get("idempotent") is True, again
+        assert again.get("launch_refused") is True, again
+        assert again.get("failure_reason") == reason, again
+        assert again.get("status") == "failed", again
+        assert not _workers(marker), "a replayed refusal starts no worker"
+
     record = _idempotency_record(runs_root, key)
-    assert record.get("state") != "completed", (
-        "a launch that spawned nothing must not be recorded as completed, got %r"
-        % (record.get("state"),)
-    )
-    assert not isinstance(record.get("result"), dict), (
-        "a launch that spawned nothing must not record a result, got %r"
-        % (record.get("result"),)
-    )
+    assert record.get("state") == "completed", record
+    assert [p.name for p in runs_root.iterdir() if p.is_dir() and p.name.startswith(run_id)] == [run_id]
     registry.end_all()
     assert not _workers(marker), "the test ended every worker it started"
 

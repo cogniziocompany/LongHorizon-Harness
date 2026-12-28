@@ -1038,43 +1038,6 @@ def decide_launch_state_for_terminal_run(
     )
 
 
-def _launch_result_started_a_worker(result: Any) -> bool:
-    """Did this launch result start a worker process?
-
-    easybutt0n-176, review comment 8134414381 (point R1, FIX 3).  A launch
-    that started nothing -- a refused launch, a launch refused because the
-    agent has no worker on this node -- must NOT be recorded as a COMPLETED
-    idempotency result for its key.  A completed result is replayed
-    verbatim by every later retry of that key, so recording one for a launch
-    that never started a worker spends the key for ever.
-
-    The answer comes from the result itself: a launch that started a
-    worker carries that worker's pid, both at the top level and in the
-    owner record it promoted.  A launch that started nothing carries
-    neither, and its own ``launch_refused`` marker says so outright.
-    """
-
-    if not isinstance(result, dict):
-        return False
-    if result.get("launch_refused"):
-        # The product said so outright: nothing was launched.
-        return False
-    owner = result.get("owner")
-    owner_pid = 0
-    if isinstance(owner, dict):
-        try:
-            owner_pid = int(owner.get("pid", 0) or 0)
-        except (TypeError, ValueError):
-            owner_pid = 0
-    if owner_pid > 0:
-        return True
-    try:
-        result_pid = int(result.get("pid", 0) or 0)
-    except (TypeError, ValueError):
-        result_pid = 0
-    return result_pid > 0
-
-
 def _read_json(path: Path) -> dict[str, Any]:
     return _read_json_file(path, max_bytes=8 * 1024 * 1024)
 
@@ -3241,47 +3204,25 @@ class RunSupervisor:
                 on_finish=on_finish,
                 result_files=result_files,
             )
-            # easybutt0n-176, review comment 8134414381 (point R1, FIX 3):
-            # a launch that spawned NOTHING must not be recorded as a
-            # COMPLETED idempotency result for this key.  A completed
-            # result is replayed verbatim by every later retry of the key,
-            # so recording one for a launch that never started a worker
-            # spends the key for ever: the retry would hand back the failed
-            # record instead of trying again.
-            #
-            # The launch transaction says whether anything was spawned: a
-            # result that carries no worker pid and no run id of a started
-            # worker is a refusal, not a launch.  Such a result is recorded
-            # as a FAILED reservation, which keeps the key retryable for
-            # the same run id.
-            if _launch_result_started_a_worker(created):
-                self._write_idempotency(
-                    path,
-                    {
-                        "schema_version": 1,
-                        "operation": "create",
-                        "key": key,
-                        "fingerprint": fingerprint,
-                        "run_id": reserved_run_id,
-                        "state": "completed",
-                        "result": created,
-                        "created_at": time.time(),
-                        "completed_at": time.time(),
-                    },
-                )
-            else:
-                self._write_idempotency(
-                    path,
-                    {
-                        "schema_version": 1,
-                        "operation": "create",
-                        "key": key,
-                        "fingerprint": fingerprint,
-                        "run_id": reserved_run_id,
-                        "state": "creating",
-                        "created_at": time.time(),
-                    },
-                )
+            # A relaunch that fails before any Popen RAISES out of the launch
+            # transaction above, so it never reaches this write and its key
+            # stays retryable.  Every result that is RETURNED -- a started
+            # worker, or a launch refused on purpose -- is final for this key
+            # and is replayed whole, with its reason.
+            self._write_idempotency(
+                path,
+                {
+                    "schema_version": 1,
+                    "operation": "create",
+                    "key": key,
+                    "fingerprint": fingerprint,
+                    "run_id": reserved_run_id,
+                    "state": "completed",
+                    "result": created,
+                    "created_at": time.time(),
+                    "completed_at": time.time(),
+                },
+            )
             return created
 
     def _create_run_once(
