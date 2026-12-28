@@ -3278,6 +3278,120 @@ class RunSupervisor:
 
         key = self._idempotency_key(idempotency_key)
         if not key:
+            if queue_id:
+                # easybutt0n-176, C3b FIX 1: a REAL queue launch carries a
+                # queue_id but NO idempotency key -- the only queue caller is
+                # the launcher, which supplies ``queue_id`` without a key -- so
+                # before this change the durable receipt path was bypassed for
+                # every real queued creation (review finding 1).  The launch
+                # therefore gets its own durable receipt, RECORD ONLY:
+                #
+                # * written "creating" BEFORE the launch and "completed" after
+                #   it returned, through the same atomic, masking writer as
+                #   the keyed path (``_write_idempotency``);
+                # * the run id must be known before the FIRST write: use
+                #   ``run_id`` when given, otherwise derive it EXACTLY the way
+                #   ``_create_run_once`` would (``run_id or "<ts>_<uuid8>"``)
+                #   and pass that value in -- the id's form is unchanged;
+                # * the record carries no key, no result, no task; its
+                #   fingerprint covers the SAME request fields as the keyed
+                #   path, so both receipt kinds agree for equal requests;
+                # * NOTHING ever reads this file to replay, refuse or block a
+                #   launch -- it exists so the mirror (and its repair at the
+                #   next start) can see what a queued creation did;
+                # * a failed write of the receipt is logged with the run id
+                #   and the error class and the launch goes on anyway;
+                # * a launch that RAISES leaves the record at "creating".
+                #   That is right, not a bug: the launch never completed, so
+                #   no "completed" receipt exists, and the repair mirrors the
+                #   "creating" row instead.  Nothing is cleaned up here.
+                # The call shape below stays exactly what it was before:
+                # same keyword arguments, same return value, same exceptions.
+                queue_receipt_run_id = run_id or (
+                    f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}_{uuid.uuid4().hex[:8]}"
+                )
+                queue_request = {
+                    "task": task,
+                    "agent": agent,
+                    "model": model,
+                    "role_configs": role_configs,
+                    "workspace": workspace,
+                    "max_rounds": max_rounds,
+                    "prompt_language": prompt_language,
+                    "run_id": run_id,
+                    "reasoning_effort": reasoning_effort,
+                    "mcp_profile": mcp_profile,
+                    "allow_auditor_write_mcp": allow_auditor_write_mcp,
+                    "youtrack_issue_id": youtrack_issue_id,
+                    "base_check": base_check,
+                }
+                queue_fingerprint = hashlib.sha256(
+                    json.dumps(queue_request, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+                ).hexdigest()
+                receipt_path = self.runs_root / ".idempotency" / (
+                    "queue-create-"
+                    + hashlib.sha256(
+                        f"{queue_id}\0{attempt}\0{queue_receipt_run_id}".encode("utf-8")
+                    ).hexdigest()
+                    + ".json"
+                )
+                created_at = time.time()
+
+                def _write_queue_receipt(state: str, completed_at: float | None) -> None:
+                    record = {
+                        "schema_version": 1,
+                        "operation": "queue-create",
+                        "queue_id": queue_id,
+                        "attempt": attempt,
+                        "run_id": queue_receipt_run_id,
+                        "state": state,
+                        "created_at": created_at,
+                        "fingerprint": queue_fingerprint,
+                    }
+                    if state == "completed":
+                        record["completed_at"] = completed_at
+                    try:
+                        self._write_idempotency(receipt_path, record)
+                        # Mirror the just-written receipt (rule 4), the same
+                        # way the keyed path does after EACH of its writes:
+                        # the "creating" write and the "completed" write each
+                        # stand as a row, so the repair sees both states of
+                        # one creation.
+                        self._mirror_run_creation_receipt(record)
+                    except Exception as exc:  # noqa: BLE001 - record-only: never fail the launch
+                        logger.warning(
+                            "easybutt0n-176: queue-create receipt for run %s could not be "
+                            "written (%s); the launch is unaffected, the record is record-only",
+                            queue_receipt_run_id,
+                            type(exc).__name__,
+                        )
+
+                _write_queue_receipt("creating", None)
+                created = self._create_run_once(
+                    task=task,
+                    agent=agent,
+                    model=model,
+                    role_configs=role_configs,
+                    workspace=workspace,
+                    max_rounds=max_rounds,
+                    prompt_language=prompt_language,
+                    run_id=queue_receipt_run_id,
+                    reasoning_effort=reasoning_effort,
+                    mcp_profile=mcp_profile,
+                    allow_auditor_write_mcp=allow_auditor_write_mcp,
+                    youtrack_issue_id=youtrack_issue_id,
+                    base_check=base_check,
+                    workspace_base_mode=workspace_base_mode,
+                    workspace_base_summary=workspace_base_summary,
+                    queue_id=queue_id,
+                    trio=trio,
+                    work_origin=work_origin,
+                    attempt=attempt,
+                    on_finish=on_finish,
+                    result_files=result_files,
+                )
+                _write_queue_receipt("completed", time.time())
+                return created
             return self._create_run_once(
                 task=task,
                 agent=agent,

@@ -21,9 +21,12 @@ read back the stored payload and see the lock/transaction shape.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import threading
+import time
+import uuid
 from typing import Any
 
 import pytest
@@ -565,3 +568,290 @@ def test_repair_a_failed_mirror_call_is_counted_and_does_not_stop(tmp_path: Any)
     assert len(rows) == 1
     assert json.loads(rows[0][6])["run_id"] == "r-2"
     assert [row for row in db.events if row[1] == "q-01"] == []
+
+
+# ---------------------------------------------------------------------------
+# easybutt0n-176, C3b FIX 1: the REAL queue path (a launcher-shaped call --
+# ``queue_id`` WITHOUT an idempotency key) gets its own durable receipt, and
+# the mirror sees it.  Review finding 1: the first specification's tests used
+# a key together with a queue_id, which nothing in production does; the only
+# queue caller is the launcher, and it supplies ``queue_id`` without a key.
+#
+# These run the REAL ``Launcher.tick()`` against a real ``QueueStore`` and a
+# real ``RunSupervisor`` whose spawn (``_create_run_once``) is stubbed like
+# the case-a/c/h tests above: no worker process, no network.  The receipt
+# file is RECORD ONLY -- nothing reads it to replay, refuse or block a
+# launch -- so its content is checked here exactly as a record: one file per
+# launch attempt, ``creating`` before the launch, ``completed`` after, and
+# one mirror row per state through the installed hook.
+# ---------------------------------------------------------------------------
+
+
+def _real_launcher(tmp_dir: Path) -> tuple[Any, Any, Any, Path]:
+    """A real ``Launcher`` over a real file ``QueueStore`` with a spawn-stubbed
+    ``RunSupervisor``.
+
+    The stubbed spawn leaves the SAME post-spawn state the real one leaves:
+    ``control/status.json`` promoted to ``running`` and the run's owner
+    record -- so the launcher's post-launch confirmation sees a live run.
+    ``supervisor.status`` is stubbed to read that file: the real ``status()``
+    reconciles a run with no worker pid from its files alone (a never-spawned
+    run is flipped to ``failed`` -- the launcher-died rule), and that
+    reconciliation is out of scope for a receipt test.  Nothing else about the
+    launch path is touched: eligibility, the guards, ``mark_launched`` and the
+    receipt writes are all production code.
+    """
+    from lh_harness.launcher import Launcher
+    from lh_harness.queue import QueueStore, default_queue_config
+
+    root = tmp_dir / "runs"
+    root.mkdir(parents=True)
+    supervisor = RunSupervisor(str(root), workspace_root=str(tmp_dir))
+
+    def _no_spawn(**kwargs: Any) -> dict[str, Any]:
+        # The SAME id rule the real ``_create_run_once`` applies: when the
+        # caller gives no run id, it derives "<ts>_<uuid8>" itself.  The
+        # stub mirrors that so the launch looks the same to the launcher
+        # WHETHER or not the caller pre-derived the id (the fix 1 path does;
+        # the base code does not) -- the stub must not couple to the fix.
+        run_id = str(kwargs.get("run_id") or "") or (
+            f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}_{uuid.uuid4().hex[:8]}"
+        )
+        control = root / run_id / "control"
+        control.mkdir(parents=True, exist_ok=True)
+        (control / "status.json").write_text(
+            json.dumps({"status": "running", "run_id": run_id}), encoding="utf-8"
+        )
+        (control / "owner.json").write_text(
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "workspace": str(kwargs.get("workspace") or ""),
+                    "task": str(kwargs.get("task") or ""),
+                    "agent": str(kwargs.get("agent") or "codex"),
+                    "pid": 0,
+                    "state": "creating",
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
+        return {"id": run_id, "status": "running"}
+
+    supervisor._create_run_once = _no_spawn  # noqa: SLF001 - the spawn is out of scope
+
+    def _stub_status(run_id: Any) -> dict[str, Any]:
+        path = root / str(run_id) / "control" / "status.json"
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"status": "running", "run_id": str(run_id)}
+
+    supervisor.status = _stub_status  # noqa: SLF001 - see the docstring above
+
+    def _no_probe(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    store = QueueStore(root)
+    config = default_queue_config()
+    launcher = Launcher(supervisor, store, queue_config=config, probe_open_pr=_no_probe)
+    # The workspace itself is NOT created here, exactly like the workspaces
+    # of ``test_launcher.py`` (``./w1`` and friends): a path the operator
+    # named but has not created is not "a workspace that is not a repo", so
+    # the preflight accepts it and the (stubbed) worker would create it.
+    return launcher, store, supervisor, root
+
+
+def _one_pending_entry(store: Any, workspace: str) -> Any:
+    return store.create(
+        {
+            "name": "a queued task",
+            "task": "do something",
+            "workspace": workspace,
+            "trio": "kimi",
+            "priority": 0,
+            "requested_by": "ci",
+        }
+    )
+
+
+def _queued_receipts(root: Path) -> list[dict[str, Any]]:
+    """The queue-create receipts on disk, oldest first (by ``created_at``).
+
+    The name is a digest of queue id + attempt + run id, so it carries NO
+    order: the file name sort would not be the launch order.
+    """
+    records = [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in (root / ".idempotency").glob("queue-create-*.json")
+    ]
+    return sorted(records, key=lambda record: (record["created_at"], record["attempt"]))
+
+
+def _queued_rows(db: Any, queue_id: str) -> list[dict[str, Any]]:
+    """The mirror rows for one queue entry, oldest first."""
+    return [
+        json.loads(row[6])
+        for row in db.events
+        if row[1] == queue_id and row[3] == "run_creation"
+    ]
+
+
+def test_a_real_launcher_launch_gives_one_queue_create_receipt_and_two_mirror_calls(
+    tmp_path: Any,
+) -> None:
+    # t1: one REAL ``Launcher`` with a fake spawn launches one pending entry
+    # (queue_id, NO key): exactly ONE ``queue-create-*.json`` file ends in
+    # state ``completed``, the hook is called TWICE (creating + completed),
+    # and NOTHING ELSE about the launch changes -- the returned value and the
+    # owner record are the same with and without a mirror hook.  The two
+    # sub-launches each get their own runs root so their receipts never mix.
+
+    def _launch(sub: str, use_hook: bool) -> tuple[Any, Any, dict[str, Any], _FakeDb]:
+        launcher, qstore, supervisor, root = _real_launcher(tmp_path / sub)
+        # BOTH sub-launches use the same workspace string so the owner
+        # records below compare field for field.
+        entry = _one_pending_entry(qstore, "./ws-t1")
+        # The FAKE store holds the mirror rows; the REAL file store mints its
+        # own ``q-<hex>`` id, so the fake is seeded with the id the file
+        # store ACTUALLY minted -- a hardcoded id would name a queue the
+        # mirror never finds.
+        store, db = _store_with_fake()
+        db.queue[entry.queue_id] = {"queue_id": entry.queue_id, "status": "launched"}
+        if use_hook:
+            supervisor._mirror_run_creation_hook = store.mirror_run_creation  # noqa: SLF001 - installed like the web API does
+        asyncio.run(launcher.tick())
+        # The store writes a FRESH entry object (``mark_launched`` returns a
+        # re-read), so the assertion reads the entry back from the store.
+        entry = qstore.get(entry.queue_id)
+        assert entry.status == "launched"
+        assert entry.run_id
+        owner = json.loads((root / entry.run_id / "control" / "owner.json").read_text(encoding="utf-8"))
+        return entry, owner, {"id": entry.run_id, "status": entry.status}, db
+
+    # With the hook installed (the web API's shape), the launch leaves the
+    # receipt and the mirror rows behind...
+    entry_hooked, owner_hooked, result_hooked, db = _launch("t1h", True)
+
+    # ... and the EXACT same launch without any hook returns the same result
+    # and writes the same owner record: the record-only receipt changes
+    # nothing the launcher observes.  The run ids of the two sub-launches
+    # differ (each derives its own), so they are excluded from the compare.
+    entry_plain, owner_plain, result_plain, _db_plain = _launch("t1n", None)
+    for owner in (owner_hooked, owner_plain):
+        owner.pop("run_id", None)
+    assert owner_hooked == owner_plain
+    assert result_hooked["status"] == result_plain["status"] == "launched"
+    assert result_hooked["id"] and result_plain["id"]
+
+    # Exactly ONE queue-create file for the launch (no keyed create-*.json
+    # receipt: the launcher supplies no idempotency key).
+    root = tmp_path / "t1h" / "runs"
+    receipts = _queued_receipts(root)
+    assert len(receipts) == 1
+    record = receipts[0]
+    assert record["state"] == "completed"
+    # Record-only content: no key, no result, no task.
+    assert "key" not in record
+    assert "result" not in record
+    assert "task" not in record
+    assert record["operation"] == "queue-create"
+    assert record["queue_id"] == entry_hooked.queue_id
+    assert record["attempt"] == 1
+    assert record["run_id"] == entry_hooked.run_id
+    assert record["fingerprint"]
+    assert record["created_at"] <= record["completed_at"]
+    # The mirror saw BOTH states of the same creation: two rows for the
+    # queue entry, creating first, then completed -- and the payload's
+    # key_sha256 is null (a queue-create record has no idempotency key).
+    rows = _queued_rows(db, entry_hooked.queue_id)
+    assert [row["state"] for row in rows] == ["creating", "completed"]
+    assert all(row["key_sha256"] is None for row in rows)
+    assert all(row["run_id"] == entry_hooked.run_id for row in rows)
+    assert all(row["fingerprint"] == record["fingerprint"] for row in rows)
+
+
+def test_the_second_launch_attempt_gives_a_second_receipt_and_both_rows(
+    tmp_path: Any,
+) -> None:
+    # t2: the SAME entry launched a second time as attempt 2 gives a SECOND
+    # ``queue-create-*.json`` file (the name digests the attempt), and both
+    # creations stand as rows: four mirror rows, two per receipt.
+    launcher, qstore, supervisor, root = _real_launcher(tmp_path / "t2")
+    entry = _one_pending_entry(qstore, "./ws-t2")
+    # The FAKE store holds the mirror rows; the REAL file store mints its
+    # own ``q-<hex>`` id, so the fake is seeded with the id the file store
+    # ACTUALLY minted -- a hardcoded id would name a queue the mirror never
+    # finds.
+    store, db = _store_with_fake()
+    db.queue[entry.queue_id] = {"queue_id": entry.queue_id, "status": "launched"}
+    supervisor._mirror_run_creation_hook = store.mirror_run_creation  # noqa: SLF001
+    asyncio.run(launcher.tick())
+    # The store writes a FRESH entry object (``mark_launched`` returns a
+    # re-read), so the assertion reads the entry back from the store.
+    entry = qstore.get(entry.queue_id)
+    assert entry.status == "launched"
+    run_id_1 = entry.run_id
+
+    # The first attempt's run ends (the workspace frees) and the SAME entry
+    # is requeued as attempt 2 -- the retry the launcher itself performs is
+    # out of scope, so the test sets the fields the retry would leave.
+    (root / run_id_1 / "control" / "status.json").write_text(
+        json.dumps({"status": "failed", "run_id": run_id_1}), encoding="utf-8"
+    )
+    entry.attempt = 2
+    entry.status = "pending"
+    entry.run_id = None
+    entry.launched_at = None
+    qstore.update(entry)
+    asyncio.run(launcher.tick())
+    entry = qstore.get(entry.queue_id)
+    assert entry.status == "launched"
+    assert entry.attempt == 2
+    run_id_2 = entry.run_id
+    assert run_id_2 != run_id_1
+
+    receipts = _queued_receipts(root)
+    assert len(receipts) == 2
+    assert [record["attempt"] for record in receipts] == [1, 2]
+    assert [record["run_id"] for record in receipts] == [run_id_1, run_id_2]
+    assert all(record["state"] == "completed" for record in receipts)
+    # The two receipts are DISTINCT files: the attempt is part of the name
+    # digest, so attempt 2 never overwrites attempt 1.
+    names = {record_file.name for record_file in (root / ".idempotency").glob("queue-create-*.json")}
+    assert len(names) == 2
+
+    rows = _queued_rows(db, entry.queue_id)
+    assert len(rows) == 4
+    assert [row["state"] for row in rows] == ["creating", "completed", "creating", "completed"]
+    assert [row["run_id"] for row in rows] == [run_id_1, run_id_1, run_id_2, run_id_2]
+
+
+def test_a_failed_queue_create_receipt_write_never_stops_the_launch(
+    tmp_path: Any,
+) -> None:
+    # t8: the WRITE of the receipt fails (a read-only idempotency directory):
+    # the launch goes on exactly as if the record did not exist.
+    import os
+
+    launcher, qstore, supervisor, root = _real_launcher(tmp_path / "t8")
+    entry = _one_pending_entry(qstore, "./ws-t8")
+
+    idem = root / ".idempotency"
+    idem.mkdir(parents=True)
+    os.chmod(idem, 0o555)
+    try:
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            pytest.skip("root ignores directory permissions; the write cannot be failed this way")
+        asyncio.run(launcher.tick())
+    finally:
+        os.chmod(idem, 0o755)
+
+    # The launch succeeded despite the receipt being unwritable: the entry
+    # is launched, the run dir exists, and NO receipt file was left behind.
+    entry = qstore.get(entry.queue_id)
+    assert entry.status == "launched"
+    assert entry.run_id
+    assert (root / entry.run_id).is_dir()
+    assert list((root / ".idempotency").glob("queue-create-*.json")) == []
