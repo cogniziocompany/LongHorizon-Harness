@@ -2112,12 +2112,13 @@ class RunSupervisor:
         workspace = str(owner.get("workspace") or "")
         if not workspace:
             return
-        record = self._last_park_record(run_id)
         current_epoch = resume_epoch(owner)
         try:
             evidence = park_epoch_evidence(run_id, workspace, current_epoch)
         except WorkspaceUnparkError as exc:
             raise ValueError(f"resume refused: {exc}") from exc
+        # Real ref/stash evidence comes FIRST; the record is only a later hint.
+        record = self._last_park_record(run_id)
         if evidence["exists"]:
             # Evidence is authoritative for the ids; the matching record is a
             # hint for from_branch and (when necessary) a stash id to verify.
