@@ -315,6 +315,39 @@ Write the reply to the person who asked for this task. You are the only role tha
 }
 
 
+# easybutt0n-493 slice B1: the question the human gate offers on a run marked
+# "ask" BEFORE a lost executor is started again.  ``{round}`` names the round
+# the lost attempt belongs to; ``{record}`` the file its record survives in
+# (or the "no record" marker); ``{tool_calls}`` how many tool calls it made.
+LOST_EXECUTOR_RESTART_QUESTION: dict[PromptLanguage, str] = {
+    "en": (
+        "The executor of round {round} was cut off; its actions may already have happened. "
+        "Its record is {record}, {tool_calls} tool calls; start it again?"
+    ),
+    "zh": (
+        "第 {round} 轮的 executor 被中断了；它的动作可能已经生效。"
+        "它的记录是 {record}，共 {tool_calls} 次工具调用；要再次启动它吗？"
+    ),
+}
+
+
+# easybutt0n-493 slice B1: the two answers that answer offer to that question,
+# in offer order.
+LOST_EXECUTOR_RESTART_ANSWERS: dict[PromptLanguage, tuple[str, ...]] = {
+    "en": ("Start again, check first", "Stop the run"),
+    "zh": ("重新启动，先检查", "停止运行"),
+}
+
+
+# easybutt0n-493 slice B1: when a person answered the gate with "start again",
+# the free text they gave is added to the resumed executor's ONE lost-attempt
+# section and nowhere else.  ``{text}`` is exactly what the person wrote.
+LOST_EXECUTOR_HUMAN_DECISION_LINE: dict[PromptLanguage, str] = {
+    "en": "- You were started again because a person chose to; their note to you is: {text}",
+    "zh": "- 你之所以被重新启动，是因为有人选择了；他们给你的备注是：{text}",
+}
+
+
 # easybutt0n-493: appended ONCE, at the very end of the resumed executor's
 # prompt, when an earlier attempt of THIS round was cut off.  ``{record}`` is
 # the file the attempt's record survives in -- nothing else of its content.

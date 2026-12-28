@@ -12,6 +12,7 @@ from .prompt_texts import (
     GUI_EXECUTOR_INSTRUCTIONS,
     LOST_EXECUTOR_ATTEMPT_AUDITOR_LINE,
     LOST_EXECUTOR_ATTEMPT_SECTION,
+    LOST_EXECUTOR_HUMAN_DECISION_LINE,
     MANAGER_INSTRUCTIONS,
     TASK_CONTRACT_RULES,
     USER_CLARIFICATION_NOTE,
@@ -145,6 +146,7 @@ def build_role_executor_prompt(
     language: str = "en",
     tool_hint: str = "",
     lost_attempt_record: str | None = None,
+    human_decision_text: str | None = None,
 ) -> str:
     lang = normalize_prompt_language(language)
     gui = next_step == MANAGER_NEXT_GUI
@@ -155,11 +157,20 @@ def build_role_executor_prompt(
     # the very end, and ONLY for a resumed executor whose earlier attempt of
     # this same round was cut off.  With no lost attempt the prompt stays
     # byte-equal to before this change.
-    lost_section = (
-        f"\n{LOST_EXECUTOR_ATTEMPT_SECTION[lang].format(record=lost_attempt_record.strip()).strip()}\n"
-        if lost_attempt_record and lost_attempt_record.strip()
-        else ""
-    )
+    # easybutt0n-493 slice B1: when the person answered the "ask" gate with a
+    # "start again" decision, their given text rides INSIDE that same one
+    # section and nowhere else in the prompt; absent a lost attempt it is
+    # ignored (there is no section it belongs to).
+    lost_section_body = ""
+    if lost_attempt_record and lost_attempt_record.strip():
+        lost_section_body = LOST_EXECUTOR_ATTEMPT_SECTION[lang].format(
+            record=lost_attempt_record.strip()
+        ).strip()
+        if human_decision_text and human_decision_text.strip():
+            lost_section_body += "\n" + LOST_EXECUTOR_HUMAN_DECISION_LINE[lang].format(
+                text=human_decision_text.strip()
+            ).strip()
+    lost_section = f"\n{lost_section_body}\n" if lost_section_body else ""
     if lang == "en":
         return f"""\
 {role_instructions.strip()}{hint_line}

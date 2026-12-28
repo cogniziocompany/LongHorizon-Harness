@@ -4664,8 +4664,16 @@ def create_app(
         expected_revision_int = _strict_optional_revision(body.get("expected_revision"))
         user_input = _body_text(body.get("user_input", body.get("instructions", "")), field="user_input", max_chars=50_000)
         # Fleet/chat gateways cannot safely carry non-ASCII bytes in tool args,
-        # so the resolve gate enforces ASCII-only operator input.
-        if user_input:
+        # so the resolve gate enforces ASCII-only operator input.  One exception:
+        # an answer this very approval offered.  The harness wrote that text, and
+        # refusing it leaves a zh run stuck at its own buttons (easybutt0n-493).
+        offered = {
+            str(answer).strip()
+            for item in (state_for_run.list_approvals() if user_input else [])
+            if item.get("approval_id") == approval_id
+            for answer in (item.get("answers") or [])
+        }
+        if user_input and user_input.strip() not in offered:
             try:
                 user_input.encode("ascii")
             except UnicodeEncodeError:

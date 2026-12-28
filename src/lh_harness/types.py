@@ -43,6 +43,12 @@ DEFAULT_MAX_ROUNDS = 25
 
 RoleNextStep = Literal["gui", "cli", "done", "blocked", "invalid", "ask"]
 PromptLanguage = Literal["en", "zh"]
+# easybutt0n-493 slice B1: the two and ONLY two values of
+# ``HarnessConfig.on_lost_executor`` (and of the CLI's
+# ``--on-lost-executor``): "continue" keeps today's behavior byte for byte,
+# "ask" asks the human before a lost executor is started again.  Named here so
+# the dataclass validation and the parser share one source of truth.
+ON_LOST_EXECUTOR_CHOICES = ("continue", "ask")
 
 
 @dataclass
@@ -159,6 +165,13 @@ class HarnessConfig:
     # English is the production default; Chinese remains available for
     # OSWorldv2-compatible role prompts and operator-facing control headers.
     prompt_language: PromptLanguage = "en"
+    # easybutt0n-493 slice B1: what a resumed round with a LOST executor
+    # attempt does about starting it again.  "continue" is today's behavior,
+    # byte for byte; "ask" opens the human gate BEFORE the new
+    # ``executor_role_start`` is written and records the person's decision as
+    # a ``lost_executor_decision`` event.  Only these two values exist; any
+    # other value is refused at run start, before any episode.
+    on_lost_executor: str = "continue"
 
     # Environment overrides for the context-injection ceilings, in
     # (variable, field) order. Kept as a table so a fourth cap cannot be added
@@ -170,6 +183,15 @@ class HarnessConfig:
     )
 
     def __post_init__(self) -> None:
+        # easybutt0n-493 slice B1: the option has exactly two values.  A
+        # third spelling is refused HERE -- at config construction, which
+        # happens before any episode of a run -- instead of being accepted
+        # and misbehaving mid-run.
+        if self.on_lost_executor not in ON_LOST_EXECUTOR_CHOICES:
+            raise ValueError(
+                f"on_lost_executor must be one of {ON_LOST_EXECUTOR_CHOICES}, "
+                f"not {self.on_lost_executor!r}"
+            )
         # An unparseable or non-positive override keeps the existing value, but
         # it is WARNED rather than swallowed. A setting that looks like it
         # applied and silently did not is worse than one that rejects the input:
