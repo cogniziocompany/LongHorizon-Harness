@@ -50,7 +50,7 @@ from .lifecycle import (
 )
 from ..agent_registry import normalise_reasoning_effort, supports_reasoning_effort
 from .. import worker_isolation
-from ..workspace_park import park_workspace
+from ..workspace_park import WorkspaceUnparkError, park_workspace, unpark_workspace
 from ..run_outcome import OutcomeCache
 from ..types import (
     DEFAULT_CLAUDE_MODEL,
@@ -1628,6 +1628,61 @@ class RunSupervisor:
                 result.get("error") or "unknown reason",
             )
         return result
+
+    def _unpark_before_continue(self, run_id: str, owner: dict[str, Any]) -> None:
+        """Put back the parked workspace of ``run_id`` before an in-place continue.
+
+        The park record lives in the run's role events (``workspace.parked``);
+        no park -> nothing to do.  A park with no backup ref (clean, pushed
+        tree) has nothing to restore either: the resume goes on exactly as
+        before easybutt0n-140.  A failed restore raises ValueError so the
+        resume is refused with the reason and the run stays terminal; the
+        library has put the tree back to its entry state by then.
+        """
+        workspace = str(owner.get("workspace") or "")
+        if not workspace:
+            return
+        record = self._last_park_record(run_id)
+        if record is None or not record.get("parked"):
+            return
+        if not record.get("backup_ref"):
+            logger.info("resume %s: park had no backup ref (clean and pushed); nothing to restore", run_id)
+            return
+        try:
+            unpark_workspace(
+                run_id,
+                workspace,
+                backup_ref=record.get("backup_ref"),
+                stash_commit=record.get("stash_commit"),
+                stash_message=record.get("stash"),
+                from_branch=record.get("from_branch"),
+                record_event=lambda event_type, payload: self._record_park_event(
+                    run_id, event_type, payload
+                ),
+            )
+        except WorkspaceUnparkError as exc:
+            raise ValueError(f"resume refused: {exc}") from exc
+
+    def _last_park_record(self, run_id: str) -> dict[str, Any] | None:
+        """The newest ``workspace.parked`` payload of the run's role events."""
+        logs = self._run_logs_dir(run_id)
+        events = logs / "role_orchestration" / "events.jsonl"
+        latest: dict[str, Any] | None = None
+        try:
+            with events.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except ValueError:
+                        continue
+                    if record.get("type") == "workspace.parked":
+                        latest = record.get("payload") or None
+        except OSError:
+            return None
+        return latest
 
     def _maybe_park_terminal_workspace(self, run_id: str, status: dict[str, Any]) -> None:
         """Park the workspace when ``status`` names a terminal lifecycle.
@@ -3991,6 +4046,12 @@ class RunSupervisor:
             # worker would otherwise rebuild its state from an untrusted ledger.
             if mode == "continue":
                 self._validate_latest_round_checkpoint(run_id, run_dir)
+                # easybutt0n-140: the terminal observation that made this run
+                # resumable also PARKED its workspace (TASK 260). Continuing in
+                # place without putting that state back starts the worker on an
+                # empty base (run A, 20261227T201106Z_7880fdc9). Restore it, or
+                # refuse the resume with a reason; never a silent start.
+                self._unpark_before_continue(run_id, owner)
                 return self._continue_run_in_place(
                     run_id,
                     run_dir=run_dir,
