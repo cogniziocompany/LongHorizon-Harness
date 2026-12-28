@@ -141,6 +141,19 @@ def is_workspace_writer_role(role: str | None) -> bool:
     return role not in READ_ONLY_ROLES
 
 
+def without_harness_credentials(source: Mapping[str, str]) -> dict[str, str]:
+    """Copy of ``source`` without the harness's own control-plane credentials.
+
+    Holds for every agent child, also when no executor user is configured: a
+    model that prints its environment must not find a key it never needs.
+    """
+    return {
+        key: value
+        for key, value in source.items()
+        if key not in HARNESS_ONLY_ENV_NAMES and not key.startswith(HARNESS_ONLY_ENV_PREFIXES)
+    }
+
+
 def executor_child_env(
     role: str | None,
     source: Mapping[str, str],
@@ -156,12 +169,7 @@ def executor_child_env(
     ``USER``/``LOGNAME`` and the temp-dir variables at the executor user's own
     directories.
     """
-    env = {
-        key: value
-        for key, value in source.items()
-        if key not in HARNESS_ONLY_ENV_NAMES and not key.startswith(HARNESS_ONLY_ENV_PREFIXES)
-    }
-    env = scrub_foreign_gateway_keys(env, role)
+    env = scrub_foreign_gateway_keys(without_harness_credentials(source), role)
     env["HOME"] = home
     env["USER"] = user
     env["LOGNAME"] = user
@@ -854,6 +862,7 @@ __all__ = [
     "current",
     "deactivate",
     "executor_child_env",
+    "without_harness_credentials",
     "git_safe_directory_overrides",
     "is_workspace_writer_role",
     "kill_user_processes",

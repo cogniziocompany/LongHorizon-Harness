@@ -14,7 +14,11 @@ from pathlib import Path
 
 from ..types import DEFAULT_TMP_DIR, ExecResult
 from ..credential_mask import mask_credentials, mask_credentials_bytes
-from ..role_isolation import ExecutorIsolationCleanupError, ExecutorIsolationError
+from ..role_isolation import (
+    ExecutorIsolationCleanupError,
+    ExecutorIsolationError,
+    without_harness_credentials,
+)
 from ..supervisor.control_bus import _ensure_dir_fd_nofollow, _open_private_regular_at
 from ..trajectory_artifacts import StreamingTrajectoryArtifactWriter
 from ..utils.process_group import (
@@ -176,8 +180,10 @@ class LocalEnvironment:
             # environment built from scratch (the auditor's) cannot be
             # diluted by the parent's.
             if child_env is None:
-                child_env = os.environ.copy()
-                child_env.pop("LH_HARNESS_WEB_TOKEN", None)
+                # Without an executor user the child used to inherit every
+                # control-plane credential but this token; a run printed the
+                # auditor's GitHub token that way (easybutt0n-440).
+                child_env = without_harness_credentials(os.environ)
             else:
                 child_env = dict(child_env)
                 child_env.pop("LH_HARNESS_WEB_TOKEN", None)

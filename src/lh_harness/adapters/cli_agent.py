@@ -241,7 +241,9 @@ class CommandAgentAdapter:
             # role's credential).  (An environment wrapper that builds its own
             # child env -- the auditor's -- does not accept child_env here and
             # starts from scratch anyway.)
-            exec_kwargs["child_env"] = scrub_foreign_gateway_keys(os.environ, role)
+            exec_kwargs["child_env"] = scrub_foreign_gateway_keys(
+                role_isolation.without_harness_credentials(os.environ), role
+            )
         result = await env.exec(command, **exec_kwargs)  # type: ignore[arg-type]
         # easybutt0n-415: mask the child's output at the source, before any
         # field of the EpisodeResult is derived from it.  Two layers, in this
