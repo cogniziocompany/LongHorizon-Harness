@@ -75,14 +75,20 @@ def _records(path: Path) -> list[dict[str, Any]]:
 def _git(repo: Path, *args: str) -> str:
     try:
         result = subprocess.run(
-            ["git", "-C", str(repo), *args],
+            ["git", "-C", str(repo), "-c", "diff.autoRefreshIndex=false", *args],
             check=True,
             capture_output=True,
             text=True,
             timeout=20,
+            # Reading a run's evidence must not take the index lock: a checkpoint
+            # commit at the same moment would fail and end the attempt. `git diff`
+            # ignores this variable, hence diff.autoRefreshIndex above.
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        raise InteractionError(f"local Git operation failed: {exc}", 422) from exc
+        reason = (getattr(exc, "stderr", None) or "") if isinstance(exc, subprocess.CalledProcessError) else ""
+        detail = f"{exc} {reason.strip()[:500]}".strip()
+        raise InteractionError(f"local Git operation failed: {detail}", 422) from exc
     return result.stdout.strip()
 
 

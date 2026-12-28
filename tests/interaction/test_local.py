@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import threading
 import time
@@ -7,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from lh_harness.interaction import local as local_module
 from lh_harness.interaction.local import INTERACTIVE_STAGES, InteractionError, LocalInteractiveService
 from lh_harness.supervisor.control_bus import ControlBus
 from lh_harness.types import EpisodeResult
@@ -447,6 +449,27 @@ def test_checkpoint_distinguishes_task_prefix_from_secret_tokens(tmp_path: Path,
     assert service._checkpoint_workspace(repo, "attempt-check") != before
     (repo / "task_report.py").write_text("TOKEN = 'sk-1234567890abcdef'\n", encoding="utf-8")
     with pytest.raises(InteractionError, match="potential secret"):
+        service._checkpoint_workspace(repo, "attempt-check")
+
+
+def test_reading_workspace_status_does_not_write_the_index(repo: Path) -> None:
+    index = repo / ".git" / "index"
+    tracked = next(path for path in repo.iterdir() if path.is_file())
+    os.utime(tracked, (1_000_000_000, 1_000_000_000))
+    before = index.read_bytes()
+    assert local_module._git(repo, "status", "--porcelain") == ""
+    local_module._git(repo, "diff", "HEAD", "--")
+    assert index.read_bytes() == before
+    # The same read without the setting refreshes the index, so it takes the lock.
+    subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], check=True, capture_output=True)
+    assert index.read_bytes() != before
+
+
+def test_failed_checkpoint_reports_the_reason_from_git(tmp_path: Path, repo: Path, agents: dict[str, RoleAgent]) -> None:
+    service = _service(tmp_path, repo, agents)
+    (repo / "more.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (repo / ".git" / "index.lock").touch()
+    with pytest.raises(InteractionError, match="index.lock"):
         service._checkpoint_workspace(repo, "attempt-check")
 
 
