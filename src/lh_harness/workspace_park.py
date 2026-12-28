@@ -594,11 +594,11 @@ def unpark_workspace(
          own restore commit -> refuse BEFORE any reset, clean or checkout.
          Upstream moving ahead while the local branch stayed put is not a
          refusal: the run resumes on its own base and merges upstream later.
-      3. crash recovery, read-only: HEAD is already the restore commit of
-         this park and the marker is missing -> write the marker, done.
-         HEAD is the backup ref and the tree is exactly our half apply ->
-         put back, apply again.  Any other dirty tree -> refuse, change
-         nothing.
+      3. crash recovery: HEAD or the branch tip is already the restore commit
+         of this park and the marker is missing -> put HEAD on that branch,
+         write the marker, done, without applying or committing again.  HEAD
+         is the backup ref and the tree is exactly our half apply -> put back,
+         apply again.  Any other dirty tree -> refuse, change nothing.
       4. ``checkout -B <from_branch> <backup_ref>`` (``--detach`` at the
          backup ref when the run had no branch), then ``stash apply --index``
          of the recorded commit.  The stash's parent IS the backup ref commit,
@@ -674,18 +674,27 @@ def unpark_workspace(
     branch = _restore_branch_name(from_branch, stash_message)
     entry = _entry_state(repo, branch)
     branch_tip = entry["branch_tip"]
-    if (
-        branch_tip is not None
-        and branch_tip != ref_commit
-        and not _is_restore_commit(repo, run_id, branch_tip, ref_commit)
-    ):
+    tip_is_restore = branch_tip is not None and _is_restore_commit(
+        repo, run_id, branch_tip, ref_commit
+    )
+    if branch_tip is not None and branch_tip != ref_commit and not tip_is_restore:
         raise WorkspaceUnparkError(
             f"branch {branch} moved after the park "
             f"(tip {branch_tip[:12]} != base {ref_commit[:12]}); refusing to move it"
         )
     recovered = _classify_resume_tree(repo, run_id, ref_commit, commit)
-    if recovered == "restore_commit":
+    if recovered == "restore_commit" or tip_is_restore:
         # Steps 4 and 5 completed, the marker did not get written: finish.
+        # HEAD may have moved elsewhere since; never rewind the branch tip
+        # back to the backup ref and rebuild an already-present restore.
+        if recovered == "half_applied":
+            raise WorkspaceUnparkError(
+                f"workspace {repo} has uncommitted changes after the park; refusing to overwrite them"
+            )
+        if recovered not in (None, "restore_commit"):
+            raise WorkspaceUnparkError(recovered)
+        if recovered is None:
+            _git(repo, "checkout", branch)
         return _unpark_done(
             repo, result, run_id=run_id, ref_commit=ref_commit, commit=commit,
             reason="finished_after_crash", record_event=record_event,

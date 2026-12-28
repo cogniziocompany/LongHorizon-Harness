@@ -918,3 +918,66 @@ def test_unpark_upstream_ahead_but_local_branch_unchanged_proceeds(tmp_path: Pat
     assert not (repo / "upstream.txt").exists()
     assert _git(repo, "rev-list", "--left-right", "--count", "main...origin/main") == "1\t1"
     assert _git(repo, "status", "--porcelain") == ""
+
+
+def test_unpark_restore_shaped_person_commit_at_tip_is_not_rewound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S8: the subject/parent shape alone must never license a branch rewind."""
+
+    repo = _make_repo(tmp_path)
+    _dirty(repo)
+    result = _park(RUN, repo)
+    _git(repo, "checkout", "-q", "main")
+    (repo / "person.txt").write_text("human work\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", f"lh-harness unpark {RUN}")
+    person = _git(repo, "rev-parse", "main")
+    _git(repo, "checkout", "-q", "--detach", "origin/main")
+    stash_before = _stash_list(repo)
+    # A rebuild would have a different commit time and therefore a new sha.
+    monkeypatch.setitem(GIT_ENV, "GIT_COMMITTER_DATE", "2001-02-03T04:05:06Z")
+    monkeypatch.setenv("GIT_AUTHOR_DATE", "2001-02-03T04:05:06Z")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2001-02-03T04:05:06Z")
+
+    out = _unpark(RUN, repo, result)
+
+    assert out["unparked"] is True and out["restored_head"] == person, out
+    assert _branch(repo) == "main" and _head(repo) == person
+    _assert_person_commit_preserved(repo, "main", person)
+    assert (repo / "person.txt").read_text(encoding="utf-8") == "human work\n"
+    assert _stash_list(repo) == stash_before
+    assert unpark_marker_path(repo).exists()
+
+
+@pytest.mark.parametrize("head_location", ["detached", "other_branch"])
+def test_unpark_restore_at_branch_tip_finishes_without_second_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, head_location: str
+) -> None:
+    """S9b/c: HEAD elsewhere still finishes from the existing restore tip."""
+
+    repo = _make_repo(tmp_path)
+    _dirty(repo)
+    result = _park(RUN, repo)
+    assert _run_unpark_stopping_after(repo, RUN, result, "commit", []) is None
+    restore = _git(repo, "rev-parse", "main")
+    if head_location == "detached":
+        _git(repo, "checkout", "-q", "--detach", "origin/main")
+    else:
+        _git(repo, "checkout", "-q", "-B", "feat/observer", "origin/main")
+    stash_before = _stash_list(repo)
+    monkeypatch.setitem(GIT_ENV, "GIT_COMMITTER_DATE", "2001-02-03T04:05:06Z")
+    monkeypatch.setenv("GIT_AUTHOR_DATE", "2001-02-03T04:05:06Z")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2001-02-03T04:05:06Z")
+
+    out = _unpark(RUN, repo, result)
+
+    assert out["unparked"] is True and out["restored_head"] == restore, out
+    assert _branch(repo) == "main" and _head(repo) == restore
+    assert _git(repo, "rev-parse", "main") == restore
+    subjects = _git(repo, "log", "--format=%s", f"{result['backup_ref']}..main").splitlines()
+    assert subjects.count(f"lh-harness unpark {RUN}") == 1
+    assert (repo / "notes.txt").read_text(encoding="utf-8") == "round 1\n"
+    assert _git(repo, "status", "--porcelain") == ""
+    assert _stash_list(repo) == stash_before
+    assert unpark_marker_path(repo).exists()
