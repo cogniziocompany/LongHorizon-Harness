@@ -58,7 +58,7 @@ def _git(
     env.setdefault("GIT_COMMITTER_NAME", "lh-harness")
     env.setdefault("GIT_COMMITTER_EMAIL", "lh-harness@example.invalid")
     proc = subprocess.run(
-        git_argv("-C", str(repo), *args),
+        git_argv("--no-optional-locks", "-C", str(repo), *args),
         capture_output=True,
         text=True,
         env=env,
@@ -259,14 +259,23 @@ def park_workspace(
                     stash_message,
                 )
             except WorkspaceParkError as exc:
-                result["error"] = f"created backup ref {backup_ref} but stash failed: {exc}"
-                _maybe_emit(record_event, run_id, result)
-                return result
+                # ``stash push`` can create refs/stash and then fail its final
+                # reset (for example on index.lock).  The work is already
+                # stored: recognise OUR top entry and finish the park rather
+                # than emitting a failed record which hides the stash.
+                stored = _git_output(repo, "rev-parse", "refs/stash")
+                subject = _git_output(repo, "log", "-1", "--format=%s", stored) if stored else None
+                if not stored or not subject or not subject.strip().endswith(stash_message):
+                    result["error"] = f"created backup ref {backup_ref} but stash failed: {exc}"
+                    _maybe_emit(record_event, run_id, result)
+                    return result
+                result["stash_commit"] = stored
+            else:
+                # The message is not an id (entries can be reordered or
+                # dropped); unpark needs the commit.  If rev-parse fails the
+                # park still stands, only the id is missing.
+                result["stash_commit"] = _git_output(repo, "rev-parse", "refs/stash")
             result["stash"] = stash_message
-            # easybutt0n-140: the message is not an id (entries can be reordered
-            # or dropped); unpark needs the commit. rev-parse of the ref we just
-            # created; if it fails the park still stands, only the id is missing.
-            result["stash_commit"] = _git_output(repo, "rev-parse", "refs/stash")
 
     try:
         _git(repo, "checkout", "--detach", f"origin/{default_branch}")
@@ -467,7 +476,7 @@ def _stash_union_tree(repo: Path, commit: str) -> str | None:
         if _git_output(repo, "rev-parse", "--verify", "--quiet", f"{commit}^3"):
             listing = _git_output(repo, "ls-tree", "-r", f"{commit}^3") or ""
             proc = subprocess.run(
-                git_argv("-C", str(repo), "update-index", "--index-info"),
+                git_argv("--no-optional-locks", "-C", str(repo), "update-index", "--index-info"),
                 input=listing, capture_output=True, text=True,
                 env=child_env(None, **env_idx), timeout=_GIT_TIMEOUT,
             )
@@ -627,6 +636,27 @@ def unpark_workspace(
     if not repo.is_dir() or not _is_git_repo(repo) or not _is_inside_worktree(repo):
         raise WorkspaceUnparkError(f"workspace {repo} is not a git worktree")
     if not backup_ref:
+        # A clean and pushed park genuinely has nothing to restore.  A newer
+        # empty record above an older dirty park is different: never discard
+        # evidence merely because the newest record lost its ids (the v6
+        # double-park fault).  These probes are read-only and change nothing.
+        expected_ref = f"{_BACKUP_REF_NS}/{run_id}"
+        expected_message = f"{_PARK_MESSAGE_PREFIX}{run_id}"
+        ref_commit = _git_output(repo, "rev-parse", "--verify", "--quiet", expected_ref)
+        listing = _git_output(repo, "stash", "list", "--format=%H %gs") or ""
+        stash_commits = []
+        for line in listing.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[1].strip().endswith(expected_message):
+                stash_commits.append(parts[0])
+        if ref_commit or stash_commits:
+            ref_detail = ref_commit[:12] if ref_commit else "absent"
+            stash_detail = ",".join(commit[:12] for commit in stash_commits) if stash_commits else "absent"
+            raise WorkspaceUnparkError(
+                f"park record has no backup ref but parked work exists: "
+                f"backup ref {expected_ref} ({ref_detail}), stash {expected_message} "
+                f"({stash_detail}); refusing to resume without the parked work"
+            )
         # easybutt0n-140 (PR 326 review, point 4): parked=True with no backup
         # ref and no stash means the tree was clean and pushed.  The resume
         # goes on as before this PR; nothing is touched and nothing refuses.

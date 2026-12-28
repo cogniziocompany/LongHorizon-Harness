@@ -1992,52 +1992,57 @@ class RunSupervisor:
             logger.exception("park service-event recording failed for run event %s", event_type)
 
     def _park_workspace(self, run_id: str) -> dict[str, Any] | None:
-        """Park the run's workspace now that the run is terminal.
+        """Park once per run and resume epoch, across observer processes.
 
-        Fires exactly once per terminal transition: the park result is recorded
-        durably (``park.json``) and a second terminal observation of the same
-        generation is a no-op.  Failures are recorded and logged, never raised
-        into the poller.
+        The supervisor poller and a Web status request can observe the same
+        terminal state concurrently.  ``ControlBus._locked`` is the run's own
+        cross-process file lock beside owner.json: marker check, park and
+        marker write are ONE transaction.  It is not a supervisor-wide lock,
+        so unrelated runs still park in parallel.  Failures are recorded and
+        logged, never raised into the poller.
         """
 
         try:
             bus = self._bus(run_id)
-            owner = bus.read_owner()
-            status = bus.read_status()
+            with bus._locked():
+                owner = bus.read_owner()
+                status = bus.read_status()
+                if not owner:
+                    return None
+                # Idempotency: a previous epoch's park must not be reused after
+                # a resume reopens the run.  Re-checked only after the lock.
+                epoch = resume_epoch(status) or resume_epoch(owner)
+                park_marker = str(owner.get("parked_epoch") or "")
+                if park_marker and int(park_marker or 0) >= epoch:
+                    return None
+                workspace = str(owner.get("workspace") or "")
+                if not workspace:
+                    return None
+                try:
+                    result = park_workspace(
+                        run_id,
+                        workspace,
+                        owner=owner,
+                        record_event=lambda event_type, payload: (
+                            self._record_park_event(run_id, event_type, payload),
+                            self._record_park_service_event(event_type, payload),
+                        ),
+                        record_report=lambda report_payload: self._record_park_report(run_id, report_payload),
+                    )
+                except Exception:
+                    logger.exception("park failed unexpectedly for run %s", run_id)
+                    return None
+                # Write through the SAME control transaction.  Calling
+                # update_owner here would try to flock the file a second time.
+                try:
+                    current = _read_json_file(bus.owner_path)
+                    updated = {**current, "parked_epoch": str(epoch)}
+                    bus._atomic_json_write(bus.owner_path, bus._mask_owner(updated))
+                except Exception:
+                    logger.exception("park marker write failed for run %s", run_id)
         except (ValueError, OSError, RuntimeError):
-            logger.exception("park: cannot read run state for %s", run_id)
+            logger.exception("park: cannot lock or read run state for %s", run_id)
             return None
-        if not owner:
-            return None
-        # Idempotency: a previous epoch's park must not be reused after a
-        # resume reopens the run.
-        epoch = resume_epoch(status) or resume_epoch(owner)
-        park_marker = str(owner.get("parked_epoch") or "")
-        if park_marker and int(park_marker or 0) >= epoch:
-            return None
-        workspace = str(owner.get("workspace") or "")
-        if not workspace:
-            return None
-        try:
-            result = park_workspace(
-                run_id,
-                workspace,
-                owner=owner,
-                record_event=lambda event_type, payload: (
-                    self._record_park_event(run_id, event_type, payload),
-                    self._record_park_service_event(event_type, payload),
-                ),
-                record_report=lambda report_payload: self._record_park_report(run_id, report_payload),
-            )
-        except Exception:
-            logger.exception("park failed unexpectedly for run %s", run_id)
-            return None
-        # Durable one-shot marker, scoped by resume generation so a resumed
-        # run parks again when it later reaches a terminal state.
-        try:
-            self._bus(run_id).update_owner(lambda value: {**value, "parked_epoch": str(epoch)})
-        except Exception:
-            logger.exception("park marker write failed for run %s", run_id)
         if result.get("parked"):
             logger.info(
                 "workspace parked for run %s: from=%s to=origin/%s backup_ref=%s stash=%s",
@@ -2071,10 +2076,9 @@ class RunSupervisor:
         record = self._last_park_record(run_id)
         if record is None or not record.get("parked"):
             return
-        if not record.get("backup_ref"):
-            logger.info("resume %s: park had no backup ref (clean and pushed); nothing to restore", run_id)
-            return
         try:
+            # The library distinguishes a genuinely clean park from an empty
+            # newest record while this run's ref or stash still exists.
             unpark_workspace(
                 run_id,
                 workspace,
@@ -2082,9 +2086,9 @@ class RunSupervisor:
                 stash_commit=record.get("stash_commit"),
                 stash_message=record.get("stash"),
                 from_branch=record.get("from_branch"),
-                record_event=lambda event_type, payload: self._record_park_event(
-                    run_id, event_type, payload
-                ),
+                record_event=(
+                    lambda event_type, payload: self._record_park_event(run_id, event_type, payload)
+                ) if record.get("backup_ref") else None,
             )
         except WorkspaceUnparkError as exc:
             raise ValueError(f"resume refused: {exc}") from exc
