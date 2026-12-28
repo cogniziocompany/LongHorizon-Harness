@@ -159,6 +159,9 @@ def _store_with_fake(db: _FakeDb | None = None) -> tuple[PgQueueStore, _FakeDb]:
     store.database_url = ""
     store._conn = _FakePgConn(db)  # noqa: SLF001 - test needs the live connection
     store._conn_lock = threading.RLock()
+    store._mirror_conn = None
+    store._mirror_conn_lock = threading.RLock()
+    store._connect_mirror = lambda: _FakePgConn(db)  # noqa: SLF001 - its own session
     return store, db
 
 
@@ -1004,3 +1007,60 @@ def test_the_creation_lock_is_taken_before_the_presence_select() -> None:
     first_select = next(i for i, sql in enumerate(order) if sql.startswith("select 1 from harness."))
     assert lock < first_select
     assert any(sql.startswith("set local statement_timeout") for sql in order[:lock])
+
+
+# ---------------------------------------------------------------------------
+# The mirror has its own connection: it never stands in front of an enqueue
+# ---------------------------------------------------------------------------
+
+
+def test_a_waiting_mirror_does_not_hold_the_connection_of_the_store() -> None:
+    store, db = _repair_store()
+    entered, release = threading.Event(), threading.Event()
+    real = db.dispatch
+
+    def _dispatch(sql: str, params: Any) -> list[Any]:
+        if "pg_advisory_xact_lock" in sql.lower():
+            entered.set()
+            release.wait(30)
+        return real(sql, params)
+
+    db.dispatch = _dispatch  # type: ignore[method-assign]
+    mirror = threading.Thread(target=store.mirror_run_creation, args=(_record(),), daemon=True)
+    mirror.start()
+    try:
+        assert entered.wait(5)
+        done = threading.Event()
+
+        def _foreground() -> None:
+            with store._txn() as txn:  # noqa: SLF001 - what every enqueue starts with
+                txn.execute("SELECT 1 FROM harness.queue WHERE queue_id = %s", ("q-01",))
+            done.set()
+
+        threading.Thread(target=_foreground, daemon=True).start()
+        assert done.wait(2), "the store's own connection must be free while the mirror waits"
+    finally:
+        release.set()
+    mirror.join(5)
+    assert len(db.events) == 1
+
+
+def test_a_failed_mirror_call_opens_a_new_connection_for_the_next(tmp_path: Any) -> None:
+    from lh_harness.pg_queue import OperationalError
+
+    store, db = _repair_store()
+    opened: list[_FakePgConn] = []
+
+    def _connect() -> _FakePgConn:
+        opened.append(_FakePgConn(db))
+        return opened[-1]
+
+    store._connect_mirror = _connect  # noqa: SLF001
+    real = db.dispatch
+    db.dispatch = lambda sql, params: (_ for _ in ()).throw(RuntimeError("server closed the connection"))  # type: ignore[method-assign]
+    with pytest.raises(OperationalError):
+        store.mirror_run_creation(_record())
+    db.dispatch = real  # type: ignore[method-assign]
+    assert store.mirror_run_creation(_record()) == "written"
+    assert store.mirror_run_creation(_record()) == "present"
+    assert len(opened) == 2, "one after the failure, then kept"

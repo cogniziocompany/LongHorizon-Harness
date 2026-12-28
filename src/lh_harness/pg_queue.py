@@ -22,9 +22,9 @@ import socket
 import threading
 import time
 import uuid
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Iterator
 from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
@@ -428,7 +428,7 @@ class OperationalError(RuntimeError):
     """Raised when the Postgres backend is unavailable or the query fails."""
 
 
-def _pg_connect(database_url: str) -> Any:
+def _pg_connect(database_url: str, **options: Any) -> Any:
     try:
         # Imported lazily so hosts without psycopg still import this module.
         from psycopg import connect
@@ -438,7 +438,7 @@ def _pg_connect(database_url: str) -> Any:
         ) from exc
     url = _resolve_connection_url(database_url)
     try:
-        return connect(url)
+        return connect(url, **options)
     except Exception as exc:  # pragma: no cover - host/credential dependent
         raise OperationalError(f"cannot connect to Postgres: {exc}") from exc
 
@@ -529,6 +529,8 @@ class PgQueueStore:
         self.database_url = database_url
         self._conn = _pg_connect(database_url)
         self._conn_lock = threading.RLock()
+        self._mirror_conn: Any = None
+        self._mirror_conn_lock = threading.RLock()
         self._migrate()
         self._cols = self._queue_columns()  # easybutt0n-176: probed once
 
@@ -558,6 +560,35 @@ class PgQueueStore:
 
     def _txn(self) -> _Txn:
         return _Txn(self._conn, self._conn_lock)
+
+    def _connect_mirror(self) -> Any:
+        """Open the creation mirror's own connection; bounded like its statements."""
+        return _pg_connect(self.database_url, connect_timeout=int(_MIRROR_LOCK_TIMEOUT_SECONDS))
+
+    @contextmanager
+    def _mirror_txn(self) -> Iterator[_Txn]:
+        """One transaction on the mirror's OWN connection (easybutt0n-176, C3b).
+
+        The mirror is best effort and may wait for a lock.  On the store's one
+        connection it would hold ``_conn_lock`` for that time, and an enqueue
+        could not even begin: measured on PostgreSQL 16, 4.7 seconds.  So it
+        gets a session of its own, opened by the first mirror call.  Any failure
+        closes it, and the next call opens a new one: a dead session must not
+        stop every later mirror.
+        """
+        with self._mirror_conn_lock:
+            if self._mirror_conn is None:
+                self._mirror_conn = self._connect_mirror()
+            try:
+                with _Txn(self._mirror_conn) as txn:
+                    yield txn
+            except BaseException:
+                broken, self._mirror_conn = self._mirror_conn, None
+                try:
+                    broken.close()
+                except Exception:  # noqa: BLE001 - it is thrown away either way
+                    pass
+                raise
 
     def _migrate(self) -> None:
         """Apply the queue migrations idempotently on first connect.
@@ -866,7 +897,7 @@ class PgQueueStore:
         except Exception:
             host = ""
         try:
-            with self._txn() as txn:
+            with self._mirror_txn() as txn:
                 self._lock_run_creation(txn, queue_id)
                 txn.execute("SELECT 1 FROM harness.queue WHERE queue_id = %s", (queue_id,))
                 if not txn.fetchall():
