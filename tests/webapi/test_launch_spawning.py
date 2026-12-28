@@ -720,6 +720,16 @@ def _owner_path(runs_root: Path, run_id: str) -> Path:
     return runs_root / run_id / "control" / "owner.json"
 
 
+def _read_json_file(path: Path) -> dict[str, Any]:
+    """Read one durable control record, as the product wrote it."""
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
 def _read_owner(runs_root: Path, run_id: str) -> dict[str, Any]:
     return json.loads(_owner_path(runs_root, run_id).read_text(encoding="utf-8"))
 
@@ -1407,10 +1417,16 @@ def test_two_racing_same_key_retries_after_one_launcher_died_poll_start_one_work
 ) -> None:
     """Two concurrent same-key retries after the poll start ONE worker.
 
-    The winner must be decided by an ATOMIC claim in the durable files, not
-    by a best-effort check that two racing retries can both pass.  The two
-    retries run in SEPARATE PROCESSES, so nothing in any one process's
-    memory can decide the winner: only the files on disk can.
+    What this test proves is the OUTCOME: exactly one worker exists at the
+    end, under the same run id, and the loser never started a second one.
+    The two retries run in SEPARATE PROCESSES, so nothing in any one
+    process's memory can decide the winner -- only the files on disk can.
+
+    It does NOT prove that the CLAIM is what decides the winner.  The claim
+    is the mechanism the product uses to make that outcome hold, but this
+    test observes the outcome, not the mechanism.  The claim's own rules
+    are pinned by the tests that name the claim: a dead claimer releases
+    the key, and a live claimer's claim is refused.
     """
 
     marker = "lh-test-worker-%s" % uuid.uuid4().hex
@@ -1456,4 +1472,454 @@ def test_two_racing_same_key_retries_after_one_launcher_died_poll_start_one_work
             f"the winner used the SAME run id, got {winner.run_id!r}"
         )
     registry.end(workers) == workers
+    assert not _workers(marker), "the test ended every worker it started"
+
+
+# ---------------------------------------------------------------------------
+# easybutt0n-176, review comment 8133655984 (points N1, N2, N3).
+#
+# The child RELAUNCHER program.  It performs ONE same-key retry against a
+# runs root, in its own PROCESS, and pauses at the named hook so the parent
+# can SIGKILL it there by its exact pid:
+#
+#   "claim"    -- the retry WON the launcher-died claim and the durable
+#                 owner record carries it, but the launch transaction has
+#                 NOT started yet.  This is the window of review point N1:
+#                 a claimer that dies here used to block its key for ever.
+#   "scratch"  -- the launch transaction is about to create the run scratch
+#                 directory.  This is the window of review point N2: a
+#                 relaunch that fails BEFORE any Popen started nothing, so
+#                 the failure must record the launcher-died reason and the
+#                 same key must stay retryable.
+#
+# The worker is a real, harmless sleep process.
+_RELAUNCH_SOURCE = r'''
+import os
+import sys
+import time
+
+runs_root, workspace, run_id, key, hook, reached, report_path = sys.argv[1:8]
+marker = os.environ["LH_TEST_WORKER_MARKER"]
+sys.path.insert(0, os.environ["LH_TEST_SRC"])
+
+from lh_harness import worker_isolation
+from lh_harness.supervisor import service as svc
+
+# Pin the isolation decision to the log-only plan, so the worker is a
+# direct child whose pid and argv the test can read.
+worker_isolation.probe_systemd_run = lambda: None
+worker_isolation.cgroup_subtree_writable = lambda *a, **k: False
+
+
+def _worker_command(self, **kwargs):
+    rid = kwargs.get("run_id")
+    return [
+        sys.executable,
+        "-c",
+        "import time; time.sleep(600)",
+        "--lh_harness",
+        "--run-id=%s" % rid,
+        "--lh-test-worker=%s" % marker,
+    ]
+
+
+svc.RunSupervisor._worker_command = _worker_command
+
+
+def _pause(tag):
+    with open(reached, "w", encoding="utf-8") as handle:
+        handle.write(tag)
+    while True:
+        time.sleep(0.05)
+
+
+def _record(message):
+    import json
+    with open(report_path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps({"succeeded": False, "message": message}))
+
+
+# Hook "claim": pause right after the durable CLAIM is written and before the
+# launch transaction promotes the owner.  The claim is written through
+# ``ControlBus.update_owner`` (an atomic read-modify-write), so that is the
+# seam: the pause happens after the claim is ON DISK.
+_real_update_owner = svc.ControlBus.update_owner
+
+
+def update_owner(self, update):
+    updated = _real_update_owner(self, update)
+    if (
+        hook == "claim"
+        and str(updated.get("launch_claimed_by_pid") or "")
+        and str(updated.get("state") or "") == "creating"
+    ):
+        _pause("claim")
+    return updated
+
+
+svc.ControlBus.update_owner = update_owner
+
+# Hook "scratch": the scratch directory cannot be created ONCE, so the launch
+# fails BEFORE any Popen.  The failure is a REAL failure of the real
+# method, not a mock: the directory is simply not creatable this once.
+_real_create_run_scratch_dir = svc.RunSupervisor._create_run_scratch_dir
+_state = {"failed": False}
+
+
+def _create_run_scratch_dir(self, run_id):
+    if hook == "scratch" and not _state["failed"]:
+        _state["failed"] = True
+        raise OSError("the scratch folder could not be created")
+    return _real_create_run_scratch_dir(self, run_id)
+
+
+svc.RunSupervisor._create_run_scratch_dir = _create_run_scratch_dir
+
+supervisor = svc.RunSupervisor(runs_root, workspace_root=workspace)
+try:
+    result = supervisor.create_run(
+        task="sleep a while",
+        agent="codex",
+        workspace=workspace,
+        run_id=run_id,
+        idempotency_key=key,
+        max_rounds=1,
+    )
+    import json
+    with open(report_path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps({"succeeded": True, "id": str(result.get("id") or "")}))
+except Exception as exc:
+    _record("%s: %s" % (type(exc).__name__, exc))
+    sys.stderr.write("relaunch failed: %s: %s\n" % (type(exc).__name__, exc))
+'''
+
+
+class _Relauncher:
+    """A child process that performs ONE same-key retry of a launcher-died run."""
+
+    def __init__(self, proc: subprocess.Popen[bytes], report_path: Path) -> None:
+        self.proc = proc
+        self.report_path = report_path
+        self.identity = svc._pid_start_identity(proc.pid)
+        self.succeeded = False
+        self.message = ""
+        self.run_id = ""
+
+    @property
+    def pid(self) -> int:
+        return self.proc.pid
+
+    def wait(self, timeout: float = TEST_TIMEOUT) -> "dict[str, Any]":
+        try:
+            self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+            raise AssertionError("the relauncher never finished") from None
+        try:
+            report = json.loads(self.report_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            stderr = b""
+            if self.proc.stderr is not None:
+                stderr = self.proc.stderr.read()
+            raise AssertionError(
+                "the relauncher reported nothing: %s: %s"
+                % (exc, stderr.decode("utf-8", "replace")[-2000:])
+            ) from None
+        self.succeeded = bool(report.get("succeeded"))
+        self.message = str(report.get("message") or "")
+        self.run_id = str(report.get("id") or "")
+        return report
+
+    def kill(self) -> None:
+        """End this relauncher by its EXACT pid, after reading it.
+
+        Never raises: it runs from a cleanup path that must not replace the
+        real failure with a cleanup failure.
+        """
+
+        cmdline = _read_cmdline(self.pid)
+        if not cmdline:
+            return
+        if "child_relauncher.py" not in cmdline:
+            # The pid is no longer this test's relauncher.
+            return
+        _kill_pid(self.pid, self.identity)
+
+
+def _start_relauncher(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    run_id: str,
+    key: str,
+    hook: str,
+    marker: str,
+    registry: "_Registry",
+) -> tuple[_Relauncher, Path, Path]:
+    """Start the child relauncher and wait until it reaches its hook."""
+
+    script = tmp_path / "child_relauncher.py"
+    script.write_text(_RELAUNCH_SOURCE, encoding="utf-8")
+    reached = tmp_path / ("reached_%s" % uuid.uuid4().hex)
+    report_path = tmp_path / ("relaunch_report_%s.json" % uuid.uuid4().hex)
+    env = dict(os.environ)
+    env["LH_TEST_WORKER_MARKER"] = marker
+    env["LH_TEST_SRC"] = SRC_ROOT
+    env["PYTHONPATH"] = SRC_ROOT
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(script),
+            str(runs_root),
+            str(workspace),
+            run_id,
+            key,
+            hook,
+            str(reached),
+            str(report_path),
+        ],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    relauncher = _Relauncher(proc, report_path)
+    # The relauncher is tracked the moment it exists, so a failure below
+    # still ends it instead of leaking it.
+    registry.track(proc.pid)
+    deadline = time.monotonic() + TEST_TIMEOUT
+    while time.monotonic() < deadline:
+        if reached.exists():
+            return relauncher, reached, report_path
+        if proc.poll() is not None:
+            # The child exited.  For the "scratch" hook that is the EXPECTED
+            # outcome -- the relaunch is supposed to fail before any Popen --
+            # so the caller gets to read what it reported.  For every other
+            # hook the child was supposed to pause, and an exit means it
+            # never reached the hook.
+            if hook == "scratch":
+                return relauncher, reached, report_path
+            stderr = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
+            relauncher.kill()
+            registry.forget(proc.pid)
+            raise AssertionError(
+                f"the relauncher died before its {hook!r} hook: {stderr[-2000:]}"
+            )
+        time.sleep(0.05)
+    relauncher.kill()
+    registry.forget(proc.pid)
+    raise AssertionError(f"the relauncher never reached the {hook!r} hook")
+
+
+def test_a_relaunch_killed_between_the_claim_and_the_transaction_lets_the_key_run_again(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    decoy: Any,
+    registry: Any,
+    handle: Any,
+) -> None:
+    """A claimer that dies before it promotes the owner must not block its key.
+
+    easybutt0n-176, review comment 8133655984 (point N1).  The launcher-died
+    CLAIM is what makes two racing same-key retries start exactly ONE
+    worker.  But the claim was honoured with no liveness check at all: a
+    claimer that died between winning the claim and promoting the owner
+    (here: killed by its EXACT pid at the "claim" hook) left its claim
+    behind, and the key was blocked for ever.
+
+    The claim therefore records the claimer's start identity, and a claim
+    whose claimer is GONE counts as unclaimed: a later retry may take it
+    over and start exactly ONE worker, under the SAME run id.
+    """
+
+    marker = "lh-test-worker-%s" % uuid.uuid4().hex
+    registry.marker = marker
+    run_id = "176c11k"
+    key = "176-c11-k"
+
+    supervisor = _second_supervisor(handle, runs_root, workspace, marker)
+    _kill_in_creating_and_poll_status(
+        tmp_path, runs_root, workspace, run_id, key, marker, registry, supervisor
+    )
+    assert not _workers(marker), "the poll must not start a worker"
+    _release_orphaned_workspace_marker(runs_root, decoy.pid)
+
+    # The relaunch WINS the claim and is then killed, by its exact pid,
+    # before the launch transaction promotes the owner.  The claim is
+    # durable; the claimer is not.
+    relauncher, _reached, _report = _start_relauncher(
+        tmp_path, runs_root, workspace, run_id, key, "claim", marker, registry
+    )
+    owner = _read_owner(runs_root, run_id)
+    claimed_by = str(owner.get("launch_claimed_by_pid") or "")
+    assert claimed_by, "the relauncher must have won the claim"
+    assert owner.get("launch_claimed_by_start_identity"), (
+        "the claim must record the claimer's start identity"
+    )
+    cmdline = _read_cmdline(relauncher.pid)
+    assert "child_relauncher.py" in cmdline, cmdline
+    # The exact pid, read back before it is ended.  Never by name.
+    assert _kill_pid(relauncher.pid, relauncher.identity), (
+        "the relauncher was ended by its exact pid"
+    )
+    # The child is reaped here, so the pid is really gone: a killed child
+    # that nobody waited for stays in ``/proc`` as a zombie and would still
+    # answer a liveness probe.
+    try:
+        relauncher.proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+        raise AssertionError("the relauncher was not reaped") from None
+    registry.forget(relauncher.pid)
+    assert not _alive(relauncher.pid), "the claimer is gone"
+
+    # The claimer is gone: the claim releases the key.  The retry starts
+    # exactly ONE worker, under the SAME run id.
+    created = supervisor.create_run(
+        task="sleep a while",
+        agent="codex",
+        workspace=str(workspace),
+        run_id=run_id,
+        idempotency_key=key,
+        max_rounds=1,
+    )
+    worker_pid = _track_supervisor_worker(supervisor, run_id, registry)
+    handle.track_worker(worker_pid)
+    assert created["id"] == run_id, (
+        f"the retry uses the SAME run id, got {created.get('id')!r}"
+    )
+
+    workers = _workers(marker)
+    assert len(workers) == 1, f"exactly one worker, got {workers}"
+    registry.end(workers)
+    assert not _workers(marker), "the test ended every worker it started"
+
+
+def test_a_relaunch_that_fails_before_the_spawn_keeps_the_same_key_retryable(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    decoy: Any,
+    registry: Any,
+    handle: Any,
+) -> None:
+    """A relaunch that fails BEFORE any Popen leaves the key retryable.
+
+    easybutt0n-176, review comment 8133655984 (point N2).  The relaunch of a
+    launcher-died run wins the claim and then fails before any worker
+    process exists -- here the run's scratch directory cannot be created
+    (a REAL failure of the real method, once).  Nothing was started, so the
+    failure must record the launcher-died reason -- the ONE wording that
+    means "nothing was started" -- and the SAME key must be able to try
+    again and start exactly ONE worker.
+    """
+
+    marker = "lh-test-worker-%s" % uuid.uuid4().hex
+    registry.marker = marker
+    run_id = "176c11m"
+    key = "176-c11-m"
+
+    supervisor = _second_supervisor(handle, runs_root, workspace, marker)
+    _kill_in_creating_and_poll_status(
+        tmp_path, runs_root, workspace, run_id, key, marker, registry, supervisor
+    )
+    assert not _workers(marker), "the poll must not start a worker"
+    _release_orphaned_workspace_marker(runs_root, decoy.pid)
+
+    # The relaunch fails before any Popen: the scratch folder cannot be
+    # created ONCE.
+    relauncher, _reached, _report = _start_relauncher(
+        tmp_path, runs_root, workspace, run_id, key, "scratch", marker, registry
+    )
+    relauncher.wait(timeout=TEST_TIMEOUT)
+    assert not relauncher.succeeded, "the relaunch was expected to fail"
+    assert not _workers(marker), "a failed relaunch starts no worker"
+
+    status = _read_json_file(runs_root / run_id / "control" / "status.json")
+    assert status.get("failure_reason") == svc.LAUNCHER_DIED_FAILURE_REASON, (
+        "a failure before any Popen records the launcher-died reason, got %r"
+        % (status.get("failure_reason"),)
+    )
+
+    # The key is still usable: the retry starts exactly ONE worker.
+    created = supervisor.create_run(
+        task="sleep a while",
+        agent="codex",
+        workspace=str(workspace),
+        run_id=run_id,
+        idempotency_key=key,
+        max_rounds=1,
+    )
+    worker_pid = _track_supervisor_worker(supervisor, run_id, registry)
+    handle.track_worker(worker_pid)
+    assert created["id"] == run_id, (
+        f"the retry uses the SAME run id, got {created.get('id')!r}"
+    )
+
+    workers = _workers(marker)
+    assert len(workers) == 1, f"exactly one worker, got {workers}"
+    registry.end(workers)
+    assert not _workers(marker), "the test ended every worker it started"
+
+
+def test_an_owner_in_the_spawning_state_with_the_died_reason_is_never_relaunched(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    decoy: Any,
+    registry: Any,
+    handle: Any,
+) -> None:
+    """A reservation in "spawning" is UNKNOWN: never relaunched.
+
+    easybutt0n-176, review comment 8133655984 (point N3).  The owner record
+    says the launcher died inside the ambiguous window ("spawning"), so a
+    worker may or may not exist.  The same-key retry must therefore be
+    REFUSED with the operator sentence -- naming the run and demanding a
+    human decision -- and must NEVER start a second worker.
+    """
+
+    marker = "lh-test-worker-%s" % uuid.uuid4().hex
+    registry.marker = marker
+    run_id = "176c11n"
+    key = "176-c11-n"
+
+    supervisor = _second_supervisor(handle, runs_root, workspace, marker)
+    _kill_in_creating_and_poll_status(
+        tmp_path, runs_root, workspace, run_id, key, marker, registry, supervisor
+    )
+    assert not _workers(marker), "the poll must not start a worker"
+    _release_orphaned_workspace_marker(runs_root, decoy.pid)
+
+    # The reservation is in the ambiguous window: the launcher is gone and
+    # the state is "spawning".  The died reason is the one the poll wrote.
+    owner = _read_owner(runs_root, run_id)
+    owner["state"] = svc.LAUNCH_STATE_SPAWNING
+    owner["launcher_pid"] = decoy.pid
+    owner["launcher_start_identity"] = "proc:0"
+    _write_owner(runs_root, run_id, owner)
+
+    # The rule reads the owner state ITSELF and answers UNKNOWN.
+    decision, reason = svc.decide_launch_state_for_terminal_run(
+        owner,
+        {"status": "failed", "failure_reason": svc.LAUNCHER_DIED_FAILURE_REASON},
+        run_id=run_id,
+    )
+    assert decision == svc.LAUNCH_UNKNOWN, decision
+    assert "operator must decide" in reason, reason
+
+    with pytest.raises(svc.IdempotencyConflict) as refusal:
+        supervisor.create_run(
+            task="sleep a while",
+            agent="codex",
+            workspace=str(workspace),
+            run_id=run_id,
+            idempotency_key=key,
+            max_rounds=1,
+        )
+    message = str(refusal.value)
+    assert "already being created" in message, message
+    assert "operator must decide" in message, message
+    assert run_id in message, message
+    assert not _workers(marker), "an unknown launch is never relaunched"
+    registry.end_all()
     assert not _workers(marker), "the test ended every worker it started"

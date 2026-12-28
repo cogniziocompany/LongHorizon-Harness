@@ -807,6 +807,40 @@ def _launcher_is_alive(launcher_pid: int, launcher_start_identity: str) -> bool:
     return current == launcher_start_identity
 
 
+def _claim_is_held_by_a_live_claimer(owner: dict[str, Any]) -> bool:
+    """Is the launcher-died CLAIM still held by a live process?
+
+    easybutt0n-176, review comment 8133655984 (point N1).  The claim record
+    carries the claimer's pid AND its start identity.  A claim is honoured
+    only while its claimer is still the SAME live process -- the pid must
+    exist AND its start identity must still match, which is exactly the
+    answer ``_launcher_is_alive`` gives for a launcher.
+
+    A claim whose claimer is gone releases the key: a claimer that died
+    before it promoted the owner must not block the key for ever.
+
+    A claim record with NO identity (written before this rule existed) is
+    never treated as live.  The rule is "never guess": a claim that cannot
+    be PROVEN live does not block the key, and it is not guessed into
+    "live" either.
+    """
+
+    if not isinstance(owner, dict):
+        return False
+    try:
+        claimer_pid = int(owner.get("launch_claimed_by_pid", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    if claimer_pid <= 0:
+        return False
+    claimer_identity = str(owner.get("launch_claimed_by_start_identity") or "")
+    if not claimer_identity:
+        # An old claim without the identity: it cannot be proven live, so it
+        # does not hold the key.  No guess either way about the process.
+        return False
+    return _launcher_is_alive(claimer_pid, claimer_identity)
+
+
 def decide_launch_state(
     owner: dict[str, Any],
     status: dict[str, Any],
@@ -901,7 +935,13 @@ def decide_launch_state_for_terminal_run(
       existed is NOT affected;
     * the reservation still names a launcher, and that launcher is gone --
       so a live launch is BUSY and an old reservation without the launcher
-      fields is refused (no guess).
+      fields is refused (no guess);
+    * the reservation state is NOT "spawning" -- easybutt0n-176, review
+      comment 8133655984 (point N3).  A run whose owner state is "spawning"
+      died INSIDE the ambiguous window: a worker may or may not exist, so
+      the answer is UNKNOWN and the run is NEVER relaunched.  This case is
+      decided from the OWNER STATE, read here, not from anything the caller
+      remembered to pass in.
 
     In that case the answer is NOTHING_SPAWNED and the SAME run id may be
     launched again, exactly once.  Every other terminal result keeps today's
@@ -946,6 +986,15 @@ def decide_launch_state_for_terminal_run(
         return LAUNCH_LEGACY_REFUSE, "request is already being created"
     if _launcher_is_alive(launcher_pid, launcher_start_identity):
         return LAUNCH_BUSY, "request is already being created"
+
+    # easybutt0n-176, review comment 8133655984 (point N3): the owner state
+    # is read HERE, from the reservation itself.  A reservation in the
+    # "spawning" state means the launcher died inside the ambiguous window:
+    # a worker may or may not exist, so the answer is UNKNOWN and the run is
+    # NEVER relaunched.  The refusal names the run and demands an operator
+    # decision, exactly like the ordinary launch rule.
+    if str(owner.get("state") or "") == LAUNCH_STATE_SPAWNING:
+        return LAUNCH_UNKNOWN, launch_unknown_reason(run_id)
 
     return (
         LAUNCH_NOTHING_SPAWNED,
@@ -1565,6 +1614,22 @@ class RunSupervisor:
         reservation state, not a new outcome, so the state vocabulary stays
         the one vocabulary.
 
+        easybutt0n-176, review comment 8133655984 (point N1): the claim must
+        not outlive its claimer.  A claimer that dies BETWEEN winning the
+        claim and promoting the owner (``bus.write_owner(reservation)``)
+        would otherwise block its key for ever, because the claim was
+        honoured with no liveness check at all.  The claim therefore records
+        the claimer's START IDENTITY next to its pid, and is honoured only
+        while that claimer is still the SAME live process (pid present AND
+        the same start identity -- the existing ``_pid_start_identity``
+        helper, the same answer ``_launcher_is_alive`` gives).
+
+        A claim whose claimer is gone counts as UNCLAIMED and may be taken
+        over by a new retry.  A claim record that carries NO identity (an
+        old record written before this rule existed) is never treated as
+        live: a claim that cannot be proven live must not block the key
+        for ever, and it must not be guessed into "live" either.
+
         Returns True when THIS caller won the claim, False when somebody
         else already holds it.
         """
@@ -1591,14 +1656,29 @@ class RunSupervisor:
             claimed_by = str(current.get("launch_claimed_by_pid") or "")
             if claimed_by:
                 # Somebody else already claimed it.  Keep their claim; the
-                # loser refuses.
-                return current
+                # loser refuses -- UNLESS that claimer is gone.  A claim
+                # whose claimer died before it promoted the owner blocks the
+                # key for ever, so a dead claimer releases the key.
+                if _claim_is_held_by_a_live_claimer(current):
+                    return current
+                # The claimer is gone (or the claim cannot be proven live):
+                # the key is free again for the same run id.
+                return {
+                    **current,
+                    "state": LAUNCH_STATE_CREATING,
+                    "launcher_pid": claimer_pid,
+                    "launcher_start_identity": claimer_identity,
+                    "launch_claimed_by_pid": claimer_pid,
+                    "launch_claimed_by_start_identity": claimer_identity,
+                    "launch_claimed_at": time.time(),
+                }
             return {
                 **current,
                 "state": LAUNCH_STATE_CREATING,
                 "launcher_pid": claimer_pid,
                 "launcher_start_identity": claimer_identity,
                 "launch_claimed_by_pid": claimer_pid,
+                "launch_claimed_by_start_identity": claimer_identity,
                 "launch_claimed_at": time.time(),
             }
 
@@ -2921,7 +3001,7 @@ class RunSupervisor:
                     if reservation_dir.exists():
                         owner = _read_json(reservation_dir / "control" / "owner.json")
                         status = _read_json(reservation_dir / "control" / "status.json")
-                        terminal_decision, _terminal_reason = (
+                        terminal_decision, terminal_reason = (
                             decide_launch_state_for_terminal_run(
                                 owner,
                                 status,
@@ -2945,6 +3025,15 @@ class RunSupervisor:
                             )
                             # Fall through to the launch transaction below:
                             # the SAME run id, launched exactly once.
+                        elif terminal_decision == LAUNCH_UNKNOWN:
+                            # easybutt0n-176, review comment 8133655984
+                            # (point N3): the owner state is "spawning", so
+                            # a worker may or may not exist.  The outcome is
+                            # UNKNOWN: refuse with the operator sentence and
+                            # NEVER relaunch.  The terminal result is not
+                            # replayed either -- replaying it would hand back
+                            # a run that may still be alive.
+                            raise IdempotencyConflict(terminal_reason)
                         else:
                             recovered = self._existing_run_result(
                                 reserved_run_id,
@@ -3175,6 +3264,12 @@ class RunSupervisor:
         on_finish: str | None = None,
         result_files: list[str] | None = None,
     ) -> dict[str, Any]:
+        # easybutt0n-176, review comment 8133655984 (point N2): set when this
+        # launch is a RELAUNCH of a run whose launcher died before the spawn.
+        # A relaunch that fails before any Popen started nothing, so the
+        # failure is recorded with the launcher-died reason and the same key
+        # stays retryable.
+        _launcher_died_relaunch = False
         workspace_path.mkdir(parents=True, exist_ok=True)
         # Re-resolve after mkdir: a pre-existing symlink or a concurrently
         # introduced symlink must not redirect the worker outside the boundary.
@@ -3193,6 +3288,19 @@ class RunSupervisor:
                 raise ValueError("run reservation path is outside its run boundary") from None
             existing_owner = _read_json(run_dir / "control" / "owner.json")
             existing_status = _read_json(run_dir / "control" / "status.json")
+            # easybutt0n-176, review comment 8133655984 (point N2): a run
+            # that is being relaunched because its launcher died before the
+            # spawn is a RELAUNCH, and a relaunch that fails BEFORE any Popen
+            # has started nothing.  The flag travels with the reservation so
+            # the launch transaction can record the launcher-died reason
+            # (the ONE wording that means "nothing was started") and leave
+            # the same key retryable.  A failure AFTER a Popen is a different
+            # case and is not affected.
+            _launcher_died_relaunch = bool(
+                existing_owner.get("launch_claimed_by_pid")
+                and str(existing_status.get("failure_reason") or "")
+                == LAUNCHER_DIED_FAILURE_REASON
+            )
             if _idempotency_fingerprint and existing_owner:
                 marker = str(existing_owner.get("idempotency_fingerprint") or "")
                 if marker != _idempotency_fingerprint:
@@ -3264,6 +3372,11 @@ class RunSupervisor:
             # identity travels with it.
             "launcher_pid": os.getpid(),
             "launcher_start_identity": _pid_start_identity(os.getpid()),
+            # easybutt0n-176, review comment 8133655984 (point N2): marks a
+            # RELAUNCH of a run whose launcher died before the spawn.  A
+            # failure before any Popen then records the launcher-died
+            # reason, so the same key may try again.
+            "launcher_died_relaunch": bool(_launcher_died_relaunch),
             "started_at": started_at,
             "task": task,
             "agent": agent,
@@ -3475,13 +3588,28 @@ class RunSupervisor:
         try:
             scratch_dir = self._create_run_scratch_dir(run_id)
         except Exception as exc:
+            # easybutt0n-176, review comment 8133655984 (point N2): this
+            # failure happens BEFORE any Popen, so NOTHING was started.  A
+            # relaunch of a launcher-died run that fails here must therefore
+            # record the launcher-died reason -- the ONE wording that means
+            # "nothing was started" -- so the SAME key may try again for the
+            # SAME run id.  With any other wording the run looks like a
+            # failure of a worker that ran, and the key is spent for ever.
+            #
+            # A launch that got as far as a Popen is a DIFFERENT case: a
+            # worker may exist, and nothing about it is changed here.
+            failure_reason = (
+                LAUNCHER_DIED_FAILURE_REASON
+                if bool(reservation.get("launcher_died_relaunch"))
+                else f"worker could not be launched: no run scratch directory ({exc})"
+            )
             bus.write_status({
                 **bus.read_status(),
                 "run_id": run_id,
                 "status": "failed",
                 "alive": False,
                 "finished_at": time.time(),
-                "failure_reason": f"worker could not be launched: no run scratch directory ({exc})",
+                "failure_reason": failure_reason,
             })
             raise
         reservation = {**reservation, "scratch_dir": str(scratch_dir)}
