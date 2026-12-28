@@ -1633,14 +1633,20 @@ class RunSupervisor:
         """Put back the parked workspace of ``run_id`` before an in-place continue.
 
         The park record lives in the run's role events (``workspace.parked``);
-        no park -> nothing to do. A failed restore raises ValueError so the
-        resume is refused and the run stays terminal.
+        no park -> nothing to do.  A park with no backup ref (clean, pushed
+        tree) has nothing to restore either: the resume goes on exactly as
+        before easybutt0n-140.  A failed restore raises ValueError so the
+        resume is refused with the reason and the run stays terminal; the
+        library has put the tree back to its entry state by then.
         """
         workspace = str(owner.get("workspace") or "")
         if not workspace:
             return
         record = self._last_park_record(run_id)
         if record is None or not record.get("parked"):
+            return
+        if not record.get("backup_ref"):
+            logger.info("resume %s: park had no backup ref (clean and pushed); nothing to restore", run_id)
             return
         try:
             unpark_workspace(

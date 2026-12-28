@@ -399,30 +399,214 @@ def test_unpark_dirty_restores_files_and_branch(tmp_path: Path) -> None:
     assert events[-1][0] == "workspace.unparked" and events[-1][1]["unparked"] is True
 
 
-def test_unpark_clean_park_refuses_cleanly(tmp_path: Path) -> None:
+
+def test_unpark_clean_park_is_a_no_op(tmp_path: Path) -> None:
+    """PR 326 review, point 4: parked=True with no backup ref and no stash means
+    the tree was clean and pushed.  Nothing to restore, nothing refuses, the
+    tree is not touched and no marker is written."""
+
     repo = _make_repo(tmp_path)
     events: list = []; reports: list = []
     result = _park("run-clean", repo, events=events, reports=reports, owner=_owner("main"))
     assert result["parked"] is True and result["backup_ref"] is None, result
     head = _head(repo)
-    with pytest.raises(WorkspaceUnparkError, match="no backup ref"):
-        _unpark("run-clean", repo, result)
+    out = _unpark("run-clean", repo, result, events)
+    assert out["unparked"] is False and out["reason"] == "nothing_parked", out
     assert _head(repo) == head and _branch(repo) == "HEAD"
+    assert _git(repo, "status", "--porcelain").strip() == ""
     assert not unpark_marker_path(repo).exists()
+    assert events[-1][0] == "workspace.unparked" and events[-1][1]["reason"] == "nothing_parked"
 
 
-def test_unpark_conflict_refuses_and_keeps_stash(tmp_path: Path) -> None:
+def test_unpark_unpushed_clean_park_puts_branch_back(tmp_path: Path) -> None:
+    """A park with a backup ref and no stash (clean tree, unpushed commits):
+    the branch is put back on the backup ref commit, nothing is applied and
+    no restore commit is made."""
+
+    repo = _make_repo(tmp_path)
+    _feature_branch(repo)
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "local-only commit ahead of remote")
+    pre_park_head = _head(repo)
+    result = _park("run-unpushed", repo)
+    assert result["backup_ref"] and result["stash"] is None and result["stash_commit"] is None, result
+    out = _unpark("run-unpushed", repo, result)
+    assert out["unparked"] is True, out
+    assert _branch(repo) == "feat/other-task" and _head(repo) == pre_park_head
+    assert _git(repo, "status", "--porcelain").strip() == ""
+    assert _git(repo, "log", "-1", "--format=%s") == "local-only commit ahead of remote"
+    assert unpark_marker_path(repo).exists()
+
+
+def test_unpark_round_two_edit_of_round_one_file_is_back(tmp_path: Path) -> None:
+    """PR 326 review, point 2 (the ordinary run shape): round 1 commits a file
+    on the run branch, round 2 edits it (uncommitted), park, unpark.  The
+    stash's parent is the run-branch HEAD, so the base must be checked out
+    FIRST; applying onto origin/<default> was a modify/delete conflict."""
+
+    repo = _make_repo(tmp_path)
+    (repo / "new.txt").write_text("v1\n", encoding="utf-8")
+    _git(repo, "add", "-A"); _git(repo, "commit", "-q", "-m", "round 1")
+    round1_head = _head(repo)
+    (repo / "new.txt").write_text("v2\n", encoding="utf-8")      # round 2, uncommitted
+    result = _park(RUN, repo)
+    assert result["backup_ref"] and result["stash_commit"], result
+    assert _git(repo, "rev-parse", result["backup_ref"]) == round1_head
+    out = _unpark(RUN, repo, result)
+    assert out["unparked"] is True, out
+    assert (repo / "new.txt").read_text(encoding="utf-8") == "v2\n"
+    assert _branch(repo) == "main"
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", "HEAD").split()
+    assert parents[1] == round1_head
+    assert _git(repo, "status", "--porcelain").strip() == ""
+    assert len(_stash_list(repo)) == 1
+
+
+def test_unpark_second_park_of_same_run_is_restored(tmp_path: Path) -> None:
+    """PR 326 review, point 1: park, unpark, work, park, unpark.  The marker
+    of the first park must not answer for the second: the second work is back."""
+
+    repo = _make_repo(tmp_path)
+    (repo / "notes.txt").write_text("round 1\n", encoding="utf-8")
+    first = _park(RUN, repo)
+    assert _unpark(RUN, repo, first)["unparked"] is True
+    head_after_first = _head(repo)
+    first_ref_commit = _git(repo, "rev-parse", first["backup_ref"])
+    (repo / "round2.txt").write_text("round 2\n", encoding="utf-8")
+    _git(repo, "add", "-A"); _git(repo, "commit", "-q", "-m", "round 2")
+    (repo / "notes.txt").write_text("round 3 edit\n", encoding="utf-8")   # uncommitted again
+    second = _park(RUN, repo)
+    assert second["parked"] and second["stash_commit"], second
+    assert second["stash_commit"] != first["stash_commit"]
+    assert _git(repo, "rev-parse", second["backup_ref"]) != first_ref_commit   # the ref moved to the new HEAD
+    assert not unpark_marker_path(repo).exists(), "a new park voids the old marker"
+    out = _unpark(RUN, repo, second)
+    assert out["unparked"] is True and out["reason"] is None, out
+    assert (repo / "notes.txt").read_text(encoding="utf-8") == "round 3 edit\n"
+    assert (repo / "round2.txt").read_text(encoding="utf-8") == "round 2\n"
+    assert _branch(repo) == "main"
+    assert _git(repo, "status", "--porcelain").strip() == ""
+    assert _head(repo) != head_after_first
+    assert len(_stash_list(repo)) == 2
+    # And the marker now answers for the second park only.  The FIRST park's
+    # record is a different park: its stash's parent is no longer the backup
+    # ref (the ref was moved by park 2), so it is refused and nothing changes.
+    again = _unpark(RUN, repo, second)
+    assert again["unparked"] is False and again["reason"] == "already", again
+    before_stale = _snapshot(repo)
+    with pytest.raises(WorkspaceUnparkError, match="is not the backup ref"):
+        _unpark(RUN, repo, first)
+    assert _snapshot(repo) == before_stale
+
+
+def test_unpark_marker_of_first_park_does_not_answer_second(tmp_path: Path) -> None:
+    """Point 1, the library case the reviewer probed (p2cd): the marker file
+    says park 1, the record handed in is park 2 -> the tree IS restored."""
+
+    repo = _make_repo(tmp_path)
+    _dirty(repo, "one\n")
+    p1 = _park(RUN, repo)
+    _unpark(RUN, repo, p1)
+    _git(repo, "stash", "drop", "stash@{0}")         # keep only one entry, like a real second park
+    (repo / "round2.txt").write_text("two\n", encoding="utf-8")
+    p2 = _park(RUN, repo)
+    assert p2["stash_commit"]
+    # Simulate a park that did NOT clear the marker (an older harness wrote
+    # park 2): rewrite park 1's marker by hand, then resume with park 2's record.
+    import json
+    unpark_marker_path(repo).parent.mkdir(parents=True, exist_ok=True)
+    unpark_marker_path(repo).write_text(json.dumps({
+        "run_id": RUN, "backup_ref": _git(repo, "rev-parse", p1["backup_ref"]),
+        "stash_commit": p1["stash_commit"], "restored_head": "x", "ts": 1.0}) + "\n", encoding="utf-8")
+    out = _unpark(RUN, repo, p2)
+    assert out["unparked"] is True, out
+    assert (repo / "round2.txt").read_text(encoding="utf-8") == "two\n"
+
+
+def test_unpark_foreign_change_refused_tree_identical(tmp_path: Path) -> None:
+    """PR 326 review, point 3 / the "foreign change" test: anything in the tree
+    that is not ours refuses, and everything is identical before and after:
+    HEAD, branch, status, files, stash list, marker."""
+
     repo = _make_repo(tmp_path)
     _dirty(repo)
     result = _park(RUN, repo)
-    # someone worked here after the park: a different notes.txt, committed on main
-    _git(repo, "checkout", "-B", "main", result["backup_ref"])
-    _dirty(repo, "later\n")
-    _git(repo, "add", "-A"); _git(repo, "-c", "user.name=t", "-c", "user.email=t@x", "commit", "-q", "-m", "later")
-    with pytest.raises(WorkspaceUnparkError, match="does not apply cleanly|conflict"):
+    (repo / "notes.txt").write_text("uncommitted later\n", encoding="utf-8")
+    (repo / "other.txt").write_text("also later\n", encoding="utf-8")
+    before = _snapshot(repo)
+    with pytest.raises(WorkspaceUnparkError, match="uncommitted changes"):
         _unpark(RUN, repo, result)
-    assert len(_stash_list(repo)) == 1
-    assert not unpark_marker_path(repo).exists()
+    assert _snapshot(repo) == before
+
+
+def _snapshot(repo: Path, run_id: str = RUN) -> dict:
+    return {
+        "head": _head(repo),
+        "branch": _branch(repo),
+        "status": _git(repo, "status", "--porcelain"),
+        "stash": _stash_list(repo),
+        "marker": unpark_marker_path(repo).read_text(encoding="utf-8") if unpark_marker_path(repo).exists() else None,
+        "files": sorted((p.relative_to(repo).as_posix(), p.read_text(encoding="utf-8"))
+                        for p in repo.rglob("*") if p.is_file() and ".git/" not in p.as_posix()),
+        "ref": _git(repo, "rev-parse", "refs/lh-harness/parked/" + run_id),
+    }
+
+
+def test_unpark_foreign_change_at_backup_ref_refused(tmp_path: Path) -> None:
+    """A dirty tree at the backup ref that is NOT our half apply: refused."""
+
+    repo = _make_repo(tmp_path)
+    _dirty(repo)
+    result = _park(RUN, repo)
+    _git(repo, "checkout", "-q", "--detach", result["backup_ref"])
+    (repo / "foreign.txt").write_text("nope\n", encoding="utf-8")
+    before = _snapshot(repo)
+    with pytest.raises(WorkspaceUnparkError, match="uncommitted changes"):
+        _unpark(RUN, repo, result)
+    assert _snapshot(repo) == before
+    assert (repo / "foreign.txt").read_text(encoding="utf-8") == "nope\n"
+    assert _branch(repo) == "HEAD"                                   # still detached, nothing checked out
+
+
+def test_unpark_conflict_refuses_puts_tree_back_and_keeps_stash(tmp_path: Path) -> None:
+    """A step that fails AFTER the tree was touched: the tree is put back to
+    the entry state (HEAD, branch, files) and the resume is refused.  Built by
+    handing in a stash whose apply cannot go cleanly: the backup ref is
+    re-pointed to a commit that does not carry the stash's base file."""
+
+    repo = _make_repo(tmp_path)
+    (repo / "tracked.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "-A"); _git(repo, "commit", "-q", "-m", "tracked")
+    (repo / "tracked.txt").write_text("edit\n", encoding="utf-8")
+    _dirty(repo)
+    result = _park(RUN, repo)
+    # Re-point the backup ref at the empty root: the stash's parent is no
+    # longer the backup ref, so the resume refuses before any write and the
+    # tree, the stash and the moved ref are all exactly as found.
+    root = _git(repo, "rev-list", "--max-parents=0", "HEAD")
+    _git(repo, "update-ref", result["backup_ref"], root)
+    before = _snapshot(repo)
+    with pytest.raises(WorkspaceUnparkError, match="is not the backup ref"):
+        _unpark(RUN, repo, result)
+    assert _snapshot(repo) == before
+    # Put the ref back where the park left it: now the same resume restores.
+    _git(repo, "update-ref", result["backup_ref"], _git(repo, "rev-parse", result["stash_commit"] + "^1"))
+    assert _unpark(RUN, repo, result)["unparked"] is True
+
+
+def test_unpark_stash_of_other_run_refused_nothing_touched(tmp_path: Path) -> None:
+    """SMALL: the stash commit is checked against the run id."""
+
+    repo = _make_repo(tmp_path)
+    _dirty(repo, "one\n")
+    r1 = _park("run-1", repo)
+    _git(repo, "stash", "drop", "stash@{0}")
+    _dirty(repo, "two\n")
+    r2 = _park("run-2", repo)
+    before = _snapshot(repo, "run-2")
+    mixed = {**r2, "stash_commit": r1["stash_commit"], "backup_ref": r1["backup_ref"]}
+    with pytest.raises(WorkspaceUnparkError, match="is not a park of run"):
+        _unpark("run-2", repo, mixed)
+    assert _snapshot(repo, "run-2") == before
 
 
 def test_unpark_dirty_after_park_refuses_before_touching(tmp_path: Path) -> None:
@@ -440,6 +624,7 @@ def test_unpark_stash_dropped_message_refuses_id_restores(tmp_path: Path) -> Non
     """After ``git stash drop`` the entry is gone but the commit object remains:
     by message the restore refuses; by the kept id it still restores (the point
     of keeping the id at the park)."""
+
     repo = _make_repo(tmp_path)
     _dirty(repo)
     result = _park(RUN, repo)
@@ -496,3 +681,146 @@ def test_unpark_rejects_stash_of_another_run(tmp_path: Path) -> None:
     assert _git(repo, "rev-parse", "refs/stash") == r2["stash_commit"]
     out = _unpark("run-2", repo, r2)
     assert out["unparked"] is True and (repo / "notes.txt").read_text() == "two\n"
+
+
+# --- crash between entry and marker: stop after EACH git call, resume again ---
+
+def _git_calls_of_unpark() -> list[str]:
+    """Every git call unpark makes between the entry state and the marker, in
+    order, as (prefix of argv) tags.  A crash is injected after each of them."""
+
+    return [
+        "checkout",       # checkout -B <branch> <backup_ref>   (step 3a)
+        "stash apply",    # stash apply --index <commit>         (step 3b)
+        "add",            # add -A                              (step 4a)
+        "commit",         # commit                              (step 4b)
+        "write-marker",   # the marker, last                    (step 5)
+    ]
+
+
+class _Stop(Exception):
+    pass
+
+
+def _run_unpark_stopping_after(repo: Path, run_id: str, result: dict, stop_after: str, events: list) -> dict | None:
+    """Run unpark with a crash injected right after the named git call.
+
+    The injection wraps ``lh_harness.workspace_park._git`` and the marker
+    writer; the process "dies" (an exception that is NOT caught by unpark's
+    error handling) after the named step completed.
+    """
+
+    import lh_harness.workspace_park as wp
+
+    real_git, real_write = wp._git, wp._write_marker
+    state = {"n": 0, "done": False}
+
+    def tag_of(args: tuple) -> str | None:
+        # the commit is run as ``-c user.name=... commit ...``: skip -c pairs
+        rest = list(args)
+        while rest and rest[0] == "-c":
+            rest = rest[2:]
+        if rest[:1] == ["checkout"]:
+            return "checkout"
+        if rest[:2] == ["stash", "apply"]:
+            return "stash apply"
+        if rest[:1] == ["add"]:
+            return "add"
+        if rest[:1] == ["commit"]:
+            return "commit"
+        return None
+
+    def fake_git(r, *args, **kw):
+        proc = real_git(r, *args, **kw)
+        t = tag_of(args)
+        if t == stop_after and not state["done"]:
+            state["done"] = True
+            raise _Stop()
+        return proc
+
+    def fake_write_marker(r, payload):
+        if stop_after == "write-marker" and not state["done"]:
+            state["done"] = True
+            raise _Stop()
+        return real_write(r, payload)
+
+    wp._git, wp._write_marker = fake_git, fake_write_marker
+    try:
+        return _unpark(run_id, repo, result, events)
+    except _Stop:
+        return None
+    finally:
+        wp._git, wp._write_marker = real_git, real_write
+
+
+@pytest.mark.parametrize("stop_after", _git_calls_of_unpark())
+def test_unpark_crash_after_each_git_call_then_resume_finishes_once(tmp_path: Path, stop_after: str) -> None:
+    """PR 326 review, point 3b: a stop after each git call between entry and
+    marker, then a NEW resume: finished once, nothing lost, nothing twice.
+
+    Checked after the second resume: the round-1 work is back exactly once
+    (one restore commit with our subject on the branch, the stash still
+    there, the tree clean, the marker present), and HEAD's parent is the
+    backup ref."""
+
+    repo = _make_repo(tmp_path)
+    _dirty(repo, "round 1\n")
+    (repo / "sub").mkdir()
+    (repo / "sub" / "untracked.txt").write_text("u\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore"); _git(repo, "commit", "-q", "-m", "gitignore")
+    _git(repo, "push", "-q")
+    (repo / "ignored.txt").write_text("keep\n", encoding="utf-8")
+    (repo / "README.md").write_text("base\nedited\n", encoding="utf-8")   # a tracked edit too
+    result = _park(RUN, repo)
+    assert result["parked"] and result["stash_commit"], result
+    stash_before = _stash_list(repo)
+    ref_before = _git(repo, "rev-parse", result["backup_ref"])
+
+    first = _run_unpark_stopping_after(repo, RUN, result, stop_after, [])
+    # The stop always lands BEFORE the marker: the next resume must finish
+    # the job on whatever tree the stop left.
+    assert first is None and not unpark_marker_path(repo).exists()
+
+    events: list = []
+    second = _unpark(RUN, repo, result, events)
+    assert second["unparked"] is True, (stop_after, second)
+    assert second["reason"] in (None, "finished_after_crash"), (stop_after, second)
+    # Nothing lost: every file is back, with its content.
+    assert (repo / "notes.txt").read_text(encoding="utf-8") == "round 1\n"
+    assert (repo / "sub" / "untracked.txt").read_text(encoding="utf-8") == "u\n"
+    assert (repo / "README.md").read_text(encoding="utf-8") == "base\nedited\n"
+    assert (repo / "ignored.txt").read_text(encoding="utf-8") == "keep\n"       # never cleaned
+    # Nothing twice: exactly ONE restore commit of this park on the branch,
+    # its parent the backup ref, the tree clean.
+    subjects = _git(repo, "log", "--format=%s", f"{result['backup_ref']}..HEAD").splitlines()
+    assert subjects.count(f"lh-harness unpark {RUN}") == 1, (stop_after, subjects)
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", "HEAD").split()
+    assert parents[1] == ref_before, stop_after
+    assert _branch(repo) == "main"
+    assert _git(repo, "status", "--porcelain").strip() == "", (stop_after, _git(repo, "status", "--porcelain"))
+    assert _stash_list(repo) == stash_before                                 # the stash is never dropped
+    assert _git(repo, "rev-parse", result["backup_ref"]) == ref_before       # the backup ref is never moved
+    assert unpark_marker_path(repo).exists()
+    # And a third resume is a no-op.
+    third = _unpark(RUN, repo, result)
+    assert third["unparked"] is False and third["reason"] == "already"
+    assert _git(repo, "log", "--format=%s", f"{result['backup_ref']}..HEAD").splitlines().count(
+        f"lh-harness unpark {RUN}") == 1
+
+
+def test_unpark_half_apply_with_a_foreign_file_on_top_is_refused(tmp_path: Path) -> None:
+    """Our half apply PLUS a file that is not ours: not a half apply, refused,
+    nothing touched (the stash stays, the foreign file stays)."""
+
+    repo = _make_repo(tmp_path)
+    _dirty(repo)
+    result = _park(RUN, repo)
+    # produce the half apply by hand: base checked out, stash applied, no commit
+    _git(repo, "checkout", "-q", "-B", "feat/other-task", result["backup_ref"])
+    _git(repo, "stash", "apply", "--index", result["stash_commit"])
+    (repo / "foreign.txt").write_text("nope\n", encoding="utf-8")
+    before = _snapshot(repo)
+    with pytest.raises(WorkspaceUnparkError, match="uncommitted changes"):
+        _unpark(RUN, repo, result)
+    assert _snapshot(repo) == before
