@@ -950,9 +950,13 @@ async def _run_impl(
                 executor_raw_save_name = (
                     f"executor_episode_attempt_{_first_free_executor_episode_attempt(round_dir)}_raw_trajectory.jsonl"
                 )
-                live_stream = round_dir / executor_raw_name
-                if live_stream.exists():
-                    live_stream.replace(round_dir / executor_raw_save_name)
+                for live_name, save_name in (
+                    (executor_raw_name, executor_raw_save_name),
+                    (_normalized_name(executor_raw_name), _normalized_name(executor_raw_save_name)),
+                ):
+                    live_stream = round_dir / live_name
+                    if live_stream.exists():
+                        live_stream.replace(round_dir / save_name)
             executor_final_screenshot = (
                 await _capture_environment_screenshot(env)
                 if next_step == MANAGER_NEXT_GUI
@@ -2618,6 +2622,10 @@ def _save_role_result(
             artifact_source,
             round_dir=round_dir,
             role_name=role_name,
+            # easybutt0n-493: after a failed KEEP the canonical normalized file
+            # may still be the LOST attempt's; this episode's one gets the name
+            # that belongs to its own raw record.
+            trajectory_name=_normalized_name(raw_trajectory_name) if raw_trajectory_name else None,
         )
     except (OSError, ValueError) as exc:
         logger.warning("trajectory screenshot persistence failed for %s: %s", role_name, exc)
@@ -4055,6 +4063,12 @@ def _keep_lost_executor_record(round_dir: Path, attempt: int) -> tuple[str | Non
             move_error = f"{source_name}: {exc}"
             logger.warning("lost executor record move failed for %s: %s", source, exc)
     return record_file, record_bytes, move_error
+
+
+def _normalized_name(raw_name: str) -> str:
+    """The normalized file that belongs to a raw stream file, by name."""
+
+    return raw_name.replace("_raw_trajectory.jsonl", "_trajectory.jsonl")
 
 
 def _first_free_executor_episode_attempt(round_dir: Path) -> int:

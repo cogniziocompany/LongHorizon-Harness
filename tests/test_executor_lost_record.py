@@ -569,6 +569,45 @@ async def test_t6_a_failed_move_keeps_the_run_going_and_the_old_file_intact(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failing", ["raw", "normalized", "both"])
+async def test_t6b_each_stream_survives_its_own_failed_move(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    """Whichever KEEP move fails, both old streams exist byte for byte afterwards."""
+
+    await _run_manager(
+        tmp_path, resume=False, replies=[_PLAN, _EXECUTED, _CLEAN_AUDIT, _PLAN, _Killed("killed mid-executor")]
+    )
+    round_dir = _round_dir(tmp_path, 2)
+    old_raw = (_claude_tool_use_line("tu_t6b") + "\n").encode("utf-8")
+    old_normalized = b'{"kind":"text","text":"normalized record of the lost attempt"}\n'
+    _seed_lost_raw_stream(tmp_path, 2, old_raw)
+    (round_dir / "executor_trajectory.jsonl").write_bytes(old_normalized)
+
+    from lh_harness import manager as manager_module
+
+    real_replace = manager_module.os.replace
+
+    def _fails(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+        name = Path(dst).name
+        kind = "raw" if name.endswith("_raw_trajectory.jsonl") else "normalized"
+        if name.startswith("executor_lost_") and failing in (kind, "both"):
+            raise OSError("simulated: permissions")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(manager_module.os, "replace", _fails)
+    report, _agent = await _run_manager(tmp_path, resume=True, replies=[_EXECUTED, _CLEAN_AUDIT, _DONE])
+    assert report["status"] == "complete"
+
+    kept = [path.read_bytes() for path in round_dir.glob("executor*_trajectory.jsonl")]
+    assert kept.count(old_raw) == 1, "the raw stream of the lost attempt survives"
+    assert kept.count(old_normalized) == 1, "the normalized stream of the lost attempt survives"
+    assert (round_dir / "executor_episode_attempt_1_raw_trajectory.jsonl").is_file()
+    assert (round_dir / "executor_episode_attempt_1_trajectory.jsonl").is_file()
+    assert not list(round_dir.glob("executor_retry_*"))
+
+
+@pytest.mark.asyncio
 async def test_the_round_after_a_resumed_loss_in_the_same_worker_stays_byte_equal(
     tmp_path: Path,
 ) -> None:

@@ -125,8 +125,13 @@ def persist_trajectory_artifacts(
     *,
     round_dir: Path,
     role_name: str,
+    trajectory_name: str | None = None,
 ) -> dict[str, Any]:
-    """Finalize embedded screenshots in the Dashboard's private run record."""
+    """Finalize embedded screenshots in the Dashboard's private run record.
+
+    ``trajectory_name`` replaces the default name of the normalized file when
+    that name still holds the record of a lost attempt (easybutt0n-493).
+    """
 
     if not _ROLE_RE.fullmatch(role_name):
         raise ValueError(f"invalid trajectory role: {role_name!r}")
@@ -153,10 +158,11 @@ def persist_trajectory_artifacts(
         total_bytes += new_bytes
         normalized.append(step)
 
-    trajectory_name = f"{role_name}_trajectory.jsonl"
+    trajectory_name = trajectory_name or f"{role_name}_trajectory.jsonl"
     manifest_name = f"{role_name}_screenshots.json"
     trajectory_payload = _jsonl_bytes(normalized)
     manifest = _manifest(role_name, screenshots, total_bytes, live=False)
+    manifest["trajectory_file"] = trajectory_name
     manifest_payload = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     _atomic_bytes_write(round_dir / trajectory_name, trajectory_payload)
     _atomic_bytes_write(round_dir / manifest_name, manifest_payload)
