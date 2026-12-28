@@ -364,6 +364,7 @@ def test_resume_after_deadline_at_each_park_git_call_restores_or_refuses(
     except ValueError as exc:
         message = str(exc)
         assert stop_index in (8, 9), (stop_index, message)
+        assert f"refs/lh-harness/parked/{run_id}.e0" in message
         assert "uncommitted changes" in message
     else:
         assert (repo / "notes.txt").read_bytes() == expected, stop_index
