@@ -98,6 +98,14 @@ _COLUMN_WORK_ORIGIN = "work_origin"
 # QueueEntry.on_finish / QueueEntry.result_files (queue.py).
 _COLUMN_ON_FINISH = "on_finish"
 _COLUMN_RESULT_FILES = "result_files"
+# easybutt0n-493 (slice B2): the lost-executor option, ``on_lost_executor`` --
+# "continue" (the default, and the value a row written before the column
+# reads back as) or "ask"; the two come from ON_LOST_EXECUTOR_CHOICES
+# (types.py), there is no second list.  Mirrors the file store's persistence
+# of QueueEntry.on_lost_executor (queue.py); a row written before the column
+# reads back NULL, exactly how the file store loads an entry written before
+# the field existed ("continue").
+_COLUMN_ON_LOST_EXECUTOR = "on_lost_executor"
 # easybutt0n-440: the CLIENT's own ``requested_by`` text, kept aside when the
 # server stamped the VERIFIED identity into ``requested_by`` (an
 # ``on_finish = "end"`` enqueue).  Mirrors the file store's persistence of
@@ -164,6 +172,10 @@ _QUEUE_COLUMNS = (
     _COLUMN_RESULT_FILES,
     _COLUMN_REQUESTED_BY_CLAIMED,
     _COLUMN_ARG_DIGEST,
+    # The list grows at its tail only (see the pin in
+    # tests/webapi/test_pg_queue_task_overrides.py): the lost-executor option
+    # (easybutt0n-493, slice B2) is appended after the digest -- the last.
+    _COLUMN_ON_LOST_EXECUTOR,
 )
 
 # LHH-QUEUE-HOTRELOAD R9: the two per-task override columns, applied in-code
@@ -231,6 +243,19 @@ ALTER TABLE harness.queue
     ADD COLUMN IF NOT EXISTS result_files JSONB;
 """
 
+# easybutt0n-493 (slice B2): the lost-executor option on the Postgres queue
+# backend, mirroring the file store's persistence of QueueEntry.on_lost_executor
+# (queue.py).  Same ADD COLUMN IF NOT EXISTS pattern as the on_finish column
+# above: a no-op once the column exists; a row written before it reads back
+# NULL and the entry loads as "continue", exactly how the file store loads an
+# entry written before the field existed.
+_MIGRATION_ON_LOST_EXECUTOR_SQL = """\
+-- easybutt0n-493 (slice B2): what happens when the run's executor is lost
+-- (on_lost_executor: "continue" or "ask"), on the Postgres queue backend.
+ALTER TABLE harness.queue
+    ADD COLUMN IF NOT EXISTS on_lost_executor VARCHAR(16);
+"""
+
 # easybutt0n-440: the client's own ``requested_by`` text, kept aside when the
 # server stamped the VERIFIED identity into ``requested_by`` (an
 # ``on_finish = "end"`` enqueue).  Mirrors the file store's persistence of
@@ -256,6 +281,7 @@ def _entry_values(entry: QueueEntry) -> list[Any]:
     from .queue import (  # lazy: import cycle
         DEFAULT_GTM_MANAGER,
         DEFAULT_ON_FINISH,
+        DEFAULT_ON_LOST_EXECUTOR,
         GTM_MANAGERS,
         ON_FINISH_VALUES,
     )
@@ -324,6 +350,14 @@ def _entry_values(entry: QueueEntry) -> list[Any]:
         if isinstance(result_files, (list, tuple)) and result_files
         else None
     )
+    # The lost-executor option (easybutt0n-493, slice B2).  A missing value is
+    # the default.  Any other value is written as it is, also a damaged one:
+    # turning it into "continue" here would hide that a run was told to ask;
+    # the launch refuses a value that is not one of the two.
+    on_lost_executor = getattr(entry, "on_lost_executor", None)
+    if on_lost_executor is None:
+        on_lost_executor = DEFAULT_ON_LOST_EXECUTOR
+    on_lost_executor = str(on_lost_executor)[:16]
     arg_digest = getattr(entry, "arg_digest", None)  # easybutt0n-176: NULL if none
     return [
         entry.queue_id,
@@ -363,6 +397,7 @@ def _entry_values(entry: QueueEntry) -> list[Any]:
         result_files_json,
         getattr(entry, "requested_by_claimed", None) or None,
         arg_digest,
+        on_lost_executor,  # easybutt0n-493: appended last, like the digest
     ]
 
 
@@ -647,6 +682,9 @@ class PgQueueStore:
                 # easybutt0n-440: the finish-policy columns, in the same single
                 # committed unit as the migrations above.
                 txn.execute(_MIGRATION_ON_FINISH_SQL)
+                # easybutt0n-493 (slice B2): the lost-executor option column,
+                # in the same single committed unit as the migrations above.
+                txn.execute(_MIGRATION_ON_LOST_EXECUTOR_SQL)
                 # easybutt0n-440: the claimed-requested_by column, in the same
                 # single committed unit as the migrations above.
                 txn.execute(_MIGRATION_REQUESTED_BY_CLAIMED_SQL)
@@ -1352,6 +1390,10 @@ class PgQueueStore:
             # approval-and-wait behavior and must not lose its result files.
             on_finish=entry.on_finish,
             result_files=list(entry.result_files),
+            # The lost-executor option carries over (easybutt0n-493, slice
+            # B2), exactly like the file store's requeue: a retry of an
+            # "ask" entry must not silently fall back to "continue".
+            on_lost_executor=entry.on_lost_executor,
             not_before=float(not_before) if not_before is not None else None,
             wait_reason=(
                 str(wait_reason)[:_MAX_WAIT_REASON_CHARS]

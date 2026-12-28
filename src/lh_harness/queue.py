@@ -25,7 +25,7 @@ from threading import Lock
 from typing import Any
 
 from .supervisor.control_bus import _atomic_bytes_write
-from .types import DEFAULT_MAX_ROUNDS, MAX_ROUNDS
+from .types import DEFAULT_MAX_ROUNDS, MAX_ROUNDS, ON_LOST_EXECUTOR_CHOICES
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +154,7 @@ KNOWN_REQUEST_KEYS = frozenset(
         "work_origin",
         "on_finish",
         "result_files",
+        "on_lost_executor",
     }
 )
 
@@ -386,6 +387,44 @@ def validate_on_finish(value: Any) -> str:
     if text not in ON_FINISH_VALUES:
         raise ValueError(
             "on_finish must be one of: " + ", ".join(ON_FINISH_VALUES)
+        )
+    return text
+
+
+# --------------------------------------------------- on_lost_executor --
+# easybutt0n-493 (slice B2): what happens when a run's executor is LOST.
+# "continue" (the default, and the value a missing field takes) keeps
+# today's behavior byte for byte; "ask" asks the human before a lost
+# executor is started again.  The two values are ``ON_LOST_EXECUTOR_CHOICES``
+# in ``types.py`` -- the ONE source the CLI parser, the dataclass validation
+# and this queue option all read (no second list); the default mirrors the
+# dataclass default in ``types.py`` the same way ``DEFAULT_ON_FINISH``
+# mirrors ``ON_FINISH_VALUES``.
+DEFAULT_ON_LOST_EXECUTOR = "continue"
+
+
+def validate_on_lost_executor(value: Any) -> str:
+    """``"continue"`` or ``"ask"``; a missing field means ``"continue"``.
+
+    Any other value raises ``ValueError`` so the enqueue path's existing 422
+    mapping refuses it -- an unknown value is never stored, and the message
+    names the allowed values.
+
+    Unlike an ``on_finish = "end"`` enqueue, this field needs NO caller
+    permission: asking is the STRICTER way, so no ``end_allowed``-style gate
+    may keep a caller from choosing it.
+    """
+
+    if value is None:
+        return DEFAULT_ON_LOST_EXECUTOR
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(
+            "on_lost_executor must be one of: " + ", ".join(ON_LOST_EXECUTOR_CHOICES)
+        )
+    text = value.strip()
+    if text not in ON_LOST_EXECUTOR_CHOICES:
+        raise ValueError(
+            "on_lost_executor must be one of: " + ", ".join(ON_LOST_EXECUTOR_CHOICES)
         )
     return text
 
@@ -700,6 +739,13 @@ class QueueEntry:
     # of them, each at most 200 characters.  Empty on every entry that does
     # not use "end" (and on every legacy entry).
     result_files: list[str] = field(default_factory=list)
+    # What happens when the run's executor is lost (easybutt0n-493, slice
+    # B2).  ``"continue"`` (the default, and the value a missing field
+    # takes) keeps today's behavior byte for byte; ``"ask"`` asks the human
+    # before a lost executor is started again.  A legacy entry (an old JSON
+    # file written before the field existed, or a Postgres row written
+    # before the column) reads back as ``"continue"``.
+    on_lost_executor: str = DEFAULT_ON_LOST_EXECUTOR
     # The digest of the normalized request this entry was created from
     # (easybutt0n-176): 64 hex characters over the fields that decide the work
     # (see ``compute_arg_digest``).  ``None`` on a LEGACY entry: it reads back
@@ -767,6 +813,7 @@ class QueueEntry:
             "work_origin",
             "on_finish",
             "result_files",
+            "on_lost_executor",
             "arg_digest",  # easybutt0n-176: a legacy entry reads back as None
         ):
             if key in data:
@@ -783,6 +830,11 @@ class QueueEntry:
             kwargs["on_finish"] = DEFAULT_ON_FINISH
         if kwargs.get("result_files") is None:
             kwargs["result_files"] = []
+        # Same for the lost-executor option (easybutt0n-493): an entry
+        # written before the field existed reads back as "continue" --
+        # today's behavior -- never as "ask".
+        if kwargs.get("on_lost_executor") is None:
+            kwargs["on_lost_executor"] = DEFAULT_ON_LOST_EXECUTOR
         # Same for the client's own claimed text (easybutt0n-440): an entry
         # written before the field existed (old JSON without the key) or a
         # Postgres row written before the column reads back as "no claim was
@@ -1454,6 +1506,11 @@ def compute_arg_digest(request: dict[str, Any]) -> str:
             continue
         if key == "requester" and isinstance(value, dict):
             value = {k: v for k, v in value.items() if k not in _ARG_DIGEST_EXCLUDED}
+        # easybutt0n-493: "continue" is the DEFAULT -- it is dropped from the
+        # digest so every existing digest stays equal to what it was before
+        # the field existed; only "ask" (the non-default) is covered.
+        if key == "on_lost_executor" and value == DEFAULT_ON_LOST_EXECUTOR:
+            continue
         covered[key] = value
     payload = json.dumps(covered, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -1582,6 +1639,13 @@ def _normalize_request(
     # refused by ``validate_on_finish`` with the allowed values named.
     on_finish = validate_on_finish(body.get("on_finish"))
     result_files = validate_result_files(body.get("result_files"))
+    # easybutt0n-493 (slice B2): the lost-executor option.  A missing field
+    # means "continue" (today's behavior, unchanged); any other value is
+    # refused by ``validate_on_lost_executor`` with the allowed values named
+    # (a plain ValueError -> the enqueue path's 422).  Unlike an
+    # ``on_finish = "end"`` enqueue it needs NO caller permission: asking is
+    # the stricter way.
+    on_lost_executor = validate_on_lost_executor(body.get("on_lost_executor"))
     # "end" is the one mode that needs the result files: a run that closes
     # itself has to say WHAT it produced, otherwise "finished" would be
     # unfalsifiable.  The list is REQUIRED here and refused with a message
@@ -1633,6 +1697,10 @@ def _normalize_request(
         # "end" closes the run itself.
         "on_finish": on_finish,
         "result_files": result_files,
+        # easybutt0n-493 (slice B2): the lost-executor option ("continue" is
+        # the default and the value a missing field takes; only "ask" differs
+        # from today's behavior).
+        "on_lost_executor": on_lost_executor,
     }
 
 
@@ -2506,6 +2574,11 @@ class QueueStore:
             # result files it has to produce.  Copied, not shared.
             on_finish=entry.on_finish,
             result_files=list(entry.result_files),
+            # The lost-executor option carries over (easybutt0n-493, slice
+            # B2): a retry of a run that was told to ASK before a lost
+            # executor restarts must not silently fall back to "continue" --
+            # the weaker way.
+            on_lost_executor=entry.on_lost_executor,
             not_before=float(not_before) if not_before is not None else None,
             wait_reason=str(wait_reason)[:64] if (not_before is not None and wait_reason) else None,
             arg_digest=entry.arg_digest,  # easybutt0n-176: a retry is the SAME work

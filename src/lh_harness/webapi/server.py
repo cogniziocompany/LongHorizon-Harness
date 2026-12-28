@@ -94,6 +94,7 @@ from ..queue import (
     default_queue_config,
     queue_config_from_config,
     read_lease,
+    validate_on_lost_executor,
     validate_time_limit_minutes,
     _select_queue_store,
 )
@@ -4171,6 +4172,9 @@ def create_app(
             else:
                 mcp_profile = _body_text(body.get("mcp_profile"), field="mcp_profile", max_chars=64, strip=False)
             youtrack_issue_id = _body_text(body.get("youtrack_issue_id"), field="youtrack_issue_id", max_chars=64) or None
+            # easybutt0n-493: the direct create takes the option like the
+            # queue does; a request that asks must never get a run that does not.
+            on_lost_executor = validate_on_lost_executor(body.get("on_lost_executor"))
             # Workspace branch guard: identical semantics to the queue
             # Launcher's launch path (task 195 / task 200).  A non-default
             # checked-out branch must not be used as-is; the run gets a base
@@ -4215,6 +4219,7 @@ def create_app(
                 reasoning_effort=reasoning_effort,
                 mcp_profile=mcp_profile,
                 youtrack_issue_id=youtrack_issue_id,
+                on_lost_executor=on_lost_executor,
                 idempotency_key=_bounded_command_id(request.headers.get("Idempotency-Key")),
             )
             if base is not None:

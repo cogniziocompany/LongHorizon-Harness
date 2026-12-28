@@ -54,6 +54,7 @@ from .config import _MCP_DISPATCH_TOOL_NAMES as _KNOWN_TOOLS
 from .config import ASK_APPLY_TARGETS, ASK_TOOL_SCOPES
 from .config import _MCP_TOOL_NAMES as _SCOPING_ELIGIBLE_TOOLS
 from .contention import detect_contention, groups_to_json
+from .types import ON_LOST_EXECUTOR_CHOICES  # easybutt0n-493 (slice B2)
 from .workspace_identity import resolve_many
 
 # LHH-QUEUE-HOTRELOAD R5: the queue admin tools.  They are known to THIS
@@ -610,6 +611,24 @@ def tools_manifest(*, caller_scoped: bool = True) -> list[dict[str, Any]]:
                         "and waits for a person; 'end' closes the run itself without an approval. "
                         "'end' requires a verified signature from a caller listed in "
                         "[on_finish].end_allowed."
+                    ),
+                },
+                # easybutt0n-493 (slice B2): what happens when the run's
+                # executor is LOST.  "continue" (the default, and the value
+                # an omitted field takes) keeps today's behavior byte for
+                # byte; "ask" asks the human before a lost executor is
+                # started again.  The enum is ON_LOST_EXECUTOR_CHOICES
+                # itself -- the ONE source, no second list.  Unlike
+                # on_finish "end" this needs NO caller permission: asking is
+                # the stricter way.
+                "on_lost_executor": {
+                    "type": "string",
+                    "enum": list(ON_LOST_EXECUTOR_CHOICES),
+                    "description": (
+                        "What happens when the run's executor is lost: 'continue' (the default, "
+                        "and the value an omitted field takes) keeps today's behavior; 'ask' asks "
+                        "the human before a lost executor is started again. No caller permission "
+                        "is needed -- asking is the stricter way."
                     ),
                 },
                 # easybutt0n-440: the files a run with on_finish='end' must
@@ -1682,6 +1701,16 @@ def _enqueue(
     raw_result_files = arguments.get("result_files")
     if raw_result_files is not None:
         body["result_files"] = raw_result_files
+    # easybutt0n-493 (slice B2): the lost-executor option.  Forwarded ONLY
+    # when actually supplied, so an enqueue without it produces the same
+    # body as before (the store's default is "continue", today's behavior).
+    # The store validates the value (a third value -> the enqueue path's
+    # 422 naming both allowed values); there is NO authorization here --
+    # unlike on_finish "end", asking is the stricter way, so nobody may
+    # gate it away.
+    raw_on_lost_executor = arguments.get("on_lost_executor")
+    if raw_on_lost_executor is not None:
+        body["on_lost_executor"] = raw_on_lost_executor
     from fastapi import HTTPException  # lazy: R6 503 carrier from the store
     try:
         entry = queue_store.create(

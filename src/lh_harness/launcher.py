@@ -2886,6 +2886,7 @@ class Launcher:
                 # with, and the run record shows WHY the run did not ask when
                 # it finished.
                 on_finish=getattr(entry, "on_finish", None),
+                on_lost_executor=getattr(entry, "on_lost_executor", None),
                 result_files=list(getattr(entry, "result_files", []) or []),
             )
             run_id = str(created.get("id") or "")
