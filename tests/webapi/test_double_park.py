@@ -629,3 +629,54 @@ def test_message_only_unpark_distinguishes_failed_list_from_gone(
         unpark_workspace(RUN, repo, backup_ref=parked["backup_ref"], stash_commit=None,
                          stash_message=parked["stash"], from_branch="main", epoch=None)
     assert _head(repo) == head
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["epoch-record", "old-build-record"])
+def test_unparks_own_ref_read_failure_is_a_refusal_with_the_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool
+) -> None:
+    """The evidence read succeeds, unpark's OWN ref read fails: still a refusal.
+
+    Review 8140107173 at 81adf53e: the read error escaped the resume as
+    ``WorkspaceParkError``, which neither the service nor the web route knows.
+    """
+    repo = _make_repo(tmp_path)
+    (repo / "notes.txt").write_text("round 1\n", encoding="utf-8")
+    runs_root = tmp_path / "runs"
+    run_id = f"{RUN}-second-read-{'old' if legacy else 'epoch'}"
+    supervisor = _seed_run(runs_root, run_id, repo)
+    if legacy:
+        park_workspace(
+            run_id, repo, owner=_owner("main"),
+            record_event=lambda kind, payload: supervisor._record_park_event(run_id, kind, payload),
+        )
+        ref = f"refs/lh-harness/parked/{run_id}"
+    else:
+        supervisor._maybe_park_terminal_workspace(run_id, {"status": "failed"})
+        ref = f"refs/lh-harness/parked/{run_id}.e0"
+    assert not (repo / "notes.txt").exists()
+    stash_before = _stash_list(repo)
+    real_git = park_module._git
+    failing_git = _failing_read_git(real_git, ref=True, stash_list=False)
+    reads = {"parked": 0}
+
+    def second_read_fails(repo_arg: Path, *args: str, **kwargs):
+        if [str(a) for a in args] == ["rev-parse", "--verify", "--quiet", ref]:
+            reads["parked"] += 1
+            if legacy or reads["parked"] > 1:
+                return failing_git(repo_arg, *args, **kwargs)
+        return real_git(repo_arg, *args, **kwargs)
+
+    monkeypatch.setattr(park_module, "_git", second_read_fails)
+    with pytest.raises(ValueError, match="resume refused") as refused:
+        supervisor._unpark_and_advance_resume(run_id)
+    assert READ_FAIL_REF in str(refused.value)
+    assert ref in str(refused.value)
+    monkeypatch.undo()
+    assert reads["parked"] == (1 if legacy else 2)
+    assert supervisor._bus(run_id).read_status()["status"] == "failed"
+    assert _stash_list(repo) == stash_before
+    assert not (repo / "notes.txt").exists()
+    # The same run resumes once git answers again: nothing was lost or marked.
+    supervisor._unpark_and_advance_resume(run_id)
+    assert (repo / "notes.txt").read_text(encoding="utf-8") == "round 1\n"

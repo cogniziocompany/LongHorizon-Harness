@@ -12,6 +12,7 @@ backup ref and a named stash, both recorded in the run's report and events.
 from __future__ import annotations
 
 import contextvars
+import functools
 import logging
 import os
 import re
@@ -561,6 +562,24 @@ class WorkspaceUnparkError(RuntimeError):
     """Resume cannot put the parked state back cleanly; refuses with a reason."""
 
 
+def _park_read_errors_refuse(unpark: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    """``unpark_workspace`` has ONE error type for its callers.
+
+    Its own strict reads (backup ref, stash list) raise ``WorkspaceParkError``
+    when git fails; the resume and the web route only know a refused unpark.
+    Converted here once, so no later read can escape as an unhandled error.
+    """
+
+    @functools.wraps(unpark)
+    def refusing(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return unpark(*args, **kwargs)
+        except WorkspaceParkError as exc:
+            raise WorkspaceUnparkError(str(exc)) from exc
+
+    return refusing
+
+
 def unpark_marker_path(repo: Path) -> Path:
     """The marker file for ``repo``: ``<git-dir>/lh-harness/unparked``."""
     git_dir = _git_output(repo, "rev-parse", "--absolute-git-dir") or ".git"
@@ -795,6 +814,7 @@ def _unpark_done(
     return result
 
 
+@_park_read_errors_refuse
 def unpark_workspace(
     run_id: str,
     workspace: str | Path,
