@@ -115,6 +115,12 @@ _ENQUEUE_LOCK_TIMEOUT_SECONDS = 10.0
 # easybutt0n-176 (C3): the prefix of the advisory lock one run creation takes
 # per queue entry, so two callers mirroring the SAME creation write ONE row.
 _MIRROR_LOCK_PREFIX = "harness.queue.run_creation"
+# easybutt0n-176 (C3b FIX 2): the creation mirror runs on the supervisor's
+# ONE worker thread, so the store side keeps its OWN statement and lock
+# timeout -- 5 seconds, shorter than the enqueue's -- so one hanging mirror
+# call frees the worker after that instead of holding it for ever.
+_MIRROR_STATEMENT_TIMEOUT_SECONDS = 5.0
+_MIRROR_LOCK_TIMEOUT_SECONDS = 5.0
 # easybutt0n-489: taken before the first look at the schema, so two stores that
 # start on one empty database set it up one after the other.  Without it the
 # second one died on a name the first had just made.
@@ -803,8 +809,16 @@ class PgQueueStore:
         Same shape as :meth:`_lock_enqueue`: a bounded wait, then the
         ``pg_advisory_xact_lock`` on the entry's own text, so two callers that
         mirror the same creation at once write ONE row (easybutt0n-176).
+
+        easybutt0n-176 (C3b FIX 2): the mirror runs on the supervisor's ONE
+        worker thread, so the transaction bounds ITSELF -- both the statement
+        and the lock timeout are 5 seconds -- and a hanging call frees the
+        worker instead of holding it for ever.  The lock is taken BEFORE the
+        presence select: two mirrors of one receipt would otherwise both see
+        no row and both insert.
         """
-        txn.execute(f"SET LOCAL lock_timeout = '{_ENQUEUE_LOCK_TIMEOUT_SECONDS:g}s'")
+        txn.execute(f"SET LOCAL statement_timeout = '{int(_MIRROR_STATEMENT_TIMEOUT_SECONDS * 1000):d}ms'")
+        txn.execute(f"SET LOCAL lock_timeout = '{_MIRROR_LOCK_TIMEOUT_SECONDS:g}s'")
         txn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"{_MIRROR_LOCK_PREFIX}.{queue_id}",))
 
     def mirror_run_creation(self, record: dict[str, Any]) -> str:

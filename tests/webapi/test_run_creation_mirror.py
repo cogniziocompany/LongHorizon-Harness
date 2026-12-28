@@ -72,6 +72,11 @@ class _FakeDb:
             return []
         if statement.startswith("set local lock_timeout"):
             return []
+        # easybutt0n-176 (C3b FIX 2): the mirror transaction bounds its own
+        # statement time too (5 seconds), so the fake accepts that statement
+        # the way it accepts the lock timeout.
+        if statement.startswith("set local statement_timeout"):
+            return []
         if statement.startswith("select 1 from harness.queue where queue_id"):
             queue_id = params[0]
             return [(1,)] if queue_id in self.queue else []
@@ -128,6 +133,22 @@ class _FakePgConn:
 
     def close(self) -> None:
         return None
+
+
+def _wait_mirror_idle(supervisor: Any, timeout: float = 5.0) -> None:
+    """Let the creation mirror's ONE worker drain before asserting on rows.
+
+    easybutt0n-176 (C3b FIX 2) made the mirror asynchronous: the creation
+    puts the written record on the bounded queue and GOES ON, so a test that
+    asserts on the mirror rows must first let the single worker (started
+    lazily by the first receipt) finish its calls.  The worker exits on
+    idle, so this joins it; without a hook there is no worker to wait for.
+    """
+    deadline = time.monotonic() + timeout
+    while supervisor._mirror_work_queue.unfinished_tasks:  # noqa: SLF001
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"the mirror worker did not drain within {timeout:.0f}s")
+        time.sleep(0.005)
 
 
 def _store_with_fake(db: _FakeDb | None = None) -> tuple[PgQueueStore, _FakeDb]:
@@ -286,6 +307,8 @@ def test_creation_with_a_queue_id_gives_two_rows_and_the_record_names_the_entry(
 
     result = supervisor.create_run(task="a task", idempotency_key="key-a", queue_id="q-01")
     assert result["status"] == "running"
+    # FIX 2 made the mirror asynchronous: let the ONE worker drain first.
+    _wait_mirror_idle(supervisor)
 
     rows = [row for row in db.events if row[1] == "q-01"]
     assert len(rows) == 2
@@ -728,17 +751,23 @@ def test_a_real_launcher_launch_gives_one_queue_create_receipt_and_two_mirror_ca
         assert entry.status == "launched"
         assert entry.run_id
         owner = json.loads((root / entry.run_id / "control" / "owner.json").read_text(encoding="utf-8"))
-        return entry, owner, {"id": entry.run_id, "status": entry.status}, db
+        return (
+            entry,
+            owner,
+            {"id": entry.run_id, "status": entry.status},
+            db,
+            supervisor,
+        )
 
     # With the hook installed (the web API's shape), the launch leaves the
     # receipt and the mirror rows behind...
-    entry_hooked, owner_hooked, result_hooked, db = _launch("t1h", True)
+    entry_hooked, owner_hooked, result_hooked, db, hooked_supervisor = _launch("t1h", True)
 
     # ... and the EXACT same launch without any hook returns the same result
     # and writes the same owner record: the record-only receipt changes
     # nothing the launcher observes.  The run ids of the two sub-launches
     # differ (each derives its own), so they are excluded from the compare.
-    entry_plain, owner_plain, result_plain, _db_plain = _launch("t1n", None)
+    entry_plain, owner_plain, result_plain, _db_plain, _plain_supervisor = _launch("t1n", None)
     for owner in (owner_hooked, owner_plain):
         owner.pop("run_id", None)
     assert owner_hooked == owner_plain
@@ -762,9 +791,10 @@ def test_a_real_launcher_launch_gives_one_queue_create_receipt_and_two_mirror_ca
     assert record["run_id"] == entry_hooked.run_id
     assert record["fingerprint"]
     assert record["created_at"] <= record["completed_at"]
-    # The mirror saw BOTH states of the same creation: two rows for the
-    # queue entry, creating first, then completed -- and the payload's
-    # key_sha256 is null (a queue-create record has no idempotency key).
+    # FIX 2 made the mirror asynchronous: let the ONE worker drain before
+    # the row assertions (the spec of this test is about what the mirror
+    # saw, not about how fast it saw it).
+    _wait_mirror_idle(hooked_supervisor)
     rows = _queued_rows(db, entry_hooked.queue_id)
     assert [row["state"] for row in rows] == ["creating", "completed"]
     assert all(row["key_sha256"] is None for row in rows)
@@ -788,6 +818,7 @@ def test_the_second_launch_attempt_gives_a_second_receipt_and_both_rows(
     db.queue[entry.queue_id] = {"queue_id": entry.queue_id, "status": "launched"}
     supervisor._mirror_run_creation_hook = store.mirror_run_creation  # noqa: SLF001
     asyncio.run(launcher.tick())
+    _wait_mirror_idle(supervisor)  # FIX 2: the mirror is asynchronous
     # The store writes a FRESH entry object (``mark_launched`` returns a
     # re-read), so the assertion reads the entry back from the store.
     entry = qstore.get(entry.queue_id)
@@ -806,6 +837,7 @@ def test_the_second_launch_attempt_gives_a_second_receipt_and_both_rows(
     entry.launched_at = None
     qstore.update(entry)
     asyncio.run(launcher.tick())
+    _wait_mirror_idle(supervisor)  # FIX 2: the mirror is asynchronous
     entry = qstore.get(entry.queue_id)
     assert entry.status == "launched"
     assert entry.attempt == 2
@@ -855,3 +887,120 @@ def test_a_failed_queue_create_receipt_write_never_stops_the_launch(
     assert entry.run_id
     assert (root / entry.run_id).is_dir()
     assert list((root / ".idempotency").glob("queue-create-*.json")) == []
+
+
+# ---------------------------------------------------------------------------
+# C3b FIX 2: the mirror never delays, fails or piles up
+# ---------------------------------------------------------------------------
+
+
+def _mirror_threads() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name == "lh-harness-mirror-run-creation"]
+
+
+def test_a_hanging_hook_delays_no_creation_and_piles_up_no_thread(tmp_path: Any) -> None:
+    supervisor, root = _supervisor(tmp_path)
+    before = len(_mirror_threads())
+    release = threading.Event()
+    supervisor._mirror_run_creation_hook = lambda record: release.wait(30)  # noqa: SLF001
+    try:
+        started = time.monotonic()
+        for number in range(50):
+            supervisor.create_run(task="a task", idempotency_key=f"key-{number}", queue_id="q-01")
+        assert time.monotonic() - started < 5.0
+        assert len(_mirror_threads()) - before <= 1
+        assert len(list((root / ".idempotency").glob("create-*.json"))) == 50
+    finally:
+        release.set()
+    _wait_mirror_idle(supervisor)
+
+
+def test_a_worker_that_can_not_start_fails_no_creation(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    supervisor, _root = _supervisor(tmp_path)
+    seen: list[str] = []
+    supervisor._mirror_run_creation_hook = lambda record: seen.append(record["state"])  # noqa: SLF001
+    real_start = threading.Thread.start
+
+    def _no_start(self: threading.Thread) -> None:
+        if self.name == "lh-harness-mirror-run-creation":
+            raise RuntimeError("can't start new thread")
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", _no_start)
+    assert supervisor.create_run(task="t", idempotency_key="a", queue_id="q-01")["status"] == "running"
+    assert seen == []
+    # The next receipt retries the start, and the waiting ones are mirrored too.
+    monkeypatch.setattr(threading.Thread, "start", real_start)
+    supervisor.create_run(task="t", idempotency_key="b", queue_id="q-01")
+    _wait_mirror_idle(supervisor)
+    assert seen == ["creating", "completed", "creating", "completed"]
+
+
+def test_a_full_queue_drops_counts_and_lets_the_creation_go_on(tmp_path: Any) -> None:
+    import queue
+
+    supervisor, _root = _supervisor(tmp_path)
+    release = threading.Event()
+    supervisor._mirror_work_queue = queue.Queue(1)  # noqa: SLF001
+    supervisor._mirror_run_creation_hook = lambda record: release.wait(30)  # noqa: SLF001
+    try:
+        for number in range(5):
+            result = supervisor.create_run(task="t", idempotency_key=f"k{number}", queue_id="q-01")
+            assert result["status"] == "running"
+        # Ten receipts; at most one in the hook and one waiting.
+        assert supervisor._mirror_drop_count >= 8  # noqa: SLF001
+    finally:
+        release.set()
+    _wait_mirror_idle(supervisor)
+
+
+def test_a_receipt_put_while_the_worker_goes_idle_is_not_stranded(tmp_path: Any) -> None:
+    """The exit is decided under the lock that decides the start."""
+    supervisor, _root = _supervisor(tmp_path)
+    seen: list[int] = []
+    supervisor._mirror_run_creation_hook = lambda record: seen.append(record["n"])  # noqa: SLF001
+    supervisor._MIRROR_IDLE_EXIT_SECONDS = 0.001  # noqa: SLF001
+    for number in range(400):
+        supervisor._mirror_run_creation_receipt({"n": number, "run_id": "r"})  # noqa: SLF001
+        time.sleep(0.001)
+    _wait_mirror_idle(supervisor)
+    assert seen == list(range(400))
+
+
+# ---------------------------------------------------------------------------
+# C3b FIX 3 and 4: one representation, both kinds of receipt, the lock first
+# ---------------------------------------------------------------------------
+
+
+def test_online_and_repaired_payloads_are_equal_with_a_token_shaped_key(tmp_path: Any) -> None:
+    supervisor, root = _supervisor(tmp_path)
+    online, online_db = _repair_store()
+    supervisor._mirror_run_creation_hook = online.mirror_run_creation  # noqa: SLF001
+    token = "ghp_" + "A1b2C3d4" * 5  # a shape the mask knows
+    supervisor.create_run(task="t", idempotency_key=token, queue_id="q-01")
+    supervisor.create_run(task="t", queue_id="q-01", attempt=2)
+    _wait_mirror_idle(supervisor)
+    assert token not in "".join(p.read_text(encoding="utf-8") for p in (root / ".idempotency").iterdir() if p.is_file())
+
+    from lh_harness.supervisor.service import repair_run_creation_mirror
+
+    repaired, repaired_db = _repair_store()
+    assert repair_run_creation_mirror(root, repaired)["written"] == 2, "a keyed and a queue-create receipt"
+
+    def completed(db: _FakeDb) -> list[str]:
+        return sorted(row[6] for row in db.events if json.loads(row[6])["state"] == "completed")
+
+    assert completed(online_db) == completed(repaired_db)
+    assert len(completed(online_db)) == 2
+
+
+def test_the_creation_lock_is_taken_before_the_presence_select() -> None:
+    store, db = _repair_store()
+    assert store.mirror_run_creation(_record()) == "written"
+    order = [statement.lower() for statement, _params in db.statements]
+    lock = next(i for i, sql in enumerate(order) if "pg_advisory_xact_lock" in sql)
+    first_select = next(i for i, sql in enumerate(order) if sql.startswith("select 1 from harness."))
+    assert lock < first_select
+    assert any(sql.startswith("set local statement_timeout") for sql in order[:lock])

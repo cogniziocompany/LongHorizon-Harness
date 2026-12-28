@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import queue as _queue_module
 import shlex
 import signal
 import stat
@@ -1352,7 +1353,9 @@ def repair_run_creation_mirror(runs_root: str | Path, store: Any) -> dict[str, i
     counts = {"written": 0, "present": 0, "no_queue_entry": 0, "unreadable": 0, "failed": 0}
     directory = Path(runs_root) / ".idempotency"
     try:
-        paths = sorted(directory.glob("create-*.json"))
+        # Both kinds of receipt: a keyed creation, and a queue launch, which
+        # carries no key (C3b FIX 1).
+        paths = sorted([*directory.glob("create-*.json"), *directory.glob("queue-create-*.json")])
     except OSError:
         paths = []
     for path in paths:
@@ -1428,6 +1431,13 @@ def run_mirror_repair_in_background(runs_root: str | Path, store: Any) -> None:
     thread.start()
 
 
+# easybutt0n-176 (C3b FIX 2): the sentinel a caller may put on the creation
+# mirror's queue to ask the one worker to drain out and exit.  It is a module
+# object (identity-checked with ``is``), so a queued record can never be
+# mistaken for it.
+_mirror_worker_stop = object()
+
+
 class RunSupervisor:
     """Own worker processes and persist their lifecycle metadata."""
 
@@ -1462,6 +1472,19 @@ class RunSupervisor:
         # store), so nothing happens then; the web API installs
         # ``PgQueueStore.mirror_run_creation``.
         self._mirror_run_creation_hook: Callable[[dict[str, Any]], str] | None = None
+        # easybutt0n-176 (C3b FIX 2): the creation mirror drains through ONE
+        # daemon worker per supervisor off a bounded queue (size 1000) -- no
+        # thread per call.  The queue is created here; the worker itself
+        # starts LAZILY (``_ensure_mirror_worker``) the first time a receipt
+        # is handed over.  A full queue drops the event, counts it and logs
+        # once a minute; the repair writes the row at the next start.
+        self._mirror_work_queue: "_queue_module.Queue" = _queue_module.Queue(
+            self._MIRROR_QUEUE_SIZE
+        )
+        self._mirror_worker_thread: threading.Thread | None = None
+        self._mirror_worker_lock = threading.Lock()
+        self._mirror_drop_count = 0
+        self._mirror_drop_log_at = -1.0
         # TASK 202 + 208: per-worker memory isolation.  The effective limit is
         # the explicit constructor value (already validated by the caller),
         # the LH_HARNESS_WORKER_MEMORY_MAX env override, the project config
@@ -1591,60 +1614,170 @@ class RunSupervisor:
     def _read_idempotency(path: Path) -> dict[str, Any]:
         return _read_json(path)
 
-    # easybutt0n-176 (C3 letter a): the mirror call may take as long as the
-    # store's lock wait, so the creation never waits on it longer than this.
-    _MIRROR_CALL_TIMEOUT_SECONDS = 5.0
+    # easybutt0n-176 (C3b FIX 2): ONE daemon worker per supervisor drains the
+    # creation mirror -- no thread per call, so a slow or hanging store can
+    # pile events up behind the bounded queue instead of holding the creation
+    # hostage (the old per-call thread waited on the hook for up to five
+    # seconds INSIDE the creation).  The queue holds 1000 records; beyond
+    # that an event is DROPPED, counted and logged once a minute, and the
+    # repair at the next start writes the row from the file (the file stays
+    # the source, so a dropped mirror costs nothing).  The store side keeps
+    # its own statement and lock timeout of 5 seconds
+    # (``_MIRROR_STATEMENT_TIMEOUT_SECONDS``), so one hanging call cannot hold
+    # the single worker for ever.
+    _MIRROR_QUEUE_SIZE = 1000
+    _MIRROR_STATEMENT_TIMEOUT_SECONDS = 5.0
+    _MIRROR_DROP_LOG_INTERVAL_SECONDS = 60.0
+    # A mirror burst is short (one or a few creations); the worker exits
+    # after this long without a queued receipt and the NEXT receipt starts
+    # a fresh one lazily -- so an idle supervisor holds no worker thread.
+    _MIRROR_IDLE_EXIT_SECONDS = 0.1
+
+    def _mirror_worker_queue(self) -> "_queue_module.Queue":
+        """The creation mirror's bounded queue (created with the supervisor)."""
+        return self._mirror_work_queue
+
+    def _ensure_mirror_worker(self) -> None:
+        """Start the supervisor's ONE mirror worker; a failure is logged.
+
+        The worker starts LAZILY, under its own small lock, which guards
+        only the thread creation -- the creation path holds no lock for the
+        put itself.  A failure to start (an OS thread-creation error) is
+        caught and logged; the next put retries, and the repair at the next
+        start still writes the row.
+        """
+        # Always decided under the small lock: an idle worker leaves under the
+        # same lock (``_mirror_worker_loop``), so a receipt put just before
+        # this call either finds the worker still draining or starts a new one.
+        with self._mirror_worker_lock:
+            thread = self._mirror_worker_thread
+            if thread is not None and thread.is_alive():
+                return
+            worker = threading.Thread(
+                target=self._mirror_worker_loop,
+                name="lh-harness-mirror-run-creation",
+                daemon=True,
+            )
+            try:
+                worker.start()
+            except (RuntimeError, OSError) as exc:
+                # The worker could not start: log and carry on -- the creation
+                # is unaffected, and the repair writes the row at the next
+                # start.  The next put retries the start.
+                logger.warning(
+                    "easybutt0n-176: could not start the run-creation mirror worker "
+                    "(%s); the creation is unaffected, the repair writes the row "
+                    "at the next start",
+                    type(exc).__name__,
+                )
+                return
+            self._mirror_worker_thread = worker
+
+    def _mirror_worker_loop(self) -> None:
+        """Drain the mirror queue: one hook call per written record.
+
+        Each hook call is bounded by the store's own 5 second statement and
+        lock timeout, so one hanging call frees the worker after that.  A
+        hook failure is logged with the run id and the error class only and
+        swallowed -- the worker keeps draining, and the repair writes the row
+        at the next start.  ``_mirror_worker_stop`` marks the loop's exit;
+        the queue is left with whatever it still holds (the process is going
+        down anyway, and the repair covers the rest).
+
+        An idle worker exits after ``_MIRROR_IDLE_EXIT_SECONDS`` without a
+        queued receipt; the NEXT receipt starts a fresh one lazily
+        (``_ensure_mirror_worker``), so an idle supervisor holds no mirror
+        thread at all.
+        """
+        work_queue = self._mirror_work_queue
+        while True:
+            try:
+                item = work_queue.get(timeout=self._MIRROR_IDLE_EXIT_SECONDS)
+            except _queue_module.Empty:
+                # Nothing to mirror for a while: exit, but only if that is
+                # still true under the lock.  Without the second look a receipt
+                # put between the timeout and the exit would see a live thread,
+                # start none, and wait in the queue for the next creation.
+                with self._mirror_worker_lock:
+                    if not work_queue.empty():
+                        continue
+                    if self._mirror_worker_thread is threading.current_thread():
+                        self._mirror_worker_thread = None
+                    return
+            try:
+                if item is _mirror_worker_stop:
+                    return
+                record = item
+                hook = self._mirror_run_creation_hook
+                if hook is None:
+                    continue
+                run_id = str(record.get("run_id") or "")
+                try:
+                    hook(record)
+                except BaseException as exc:  # noqa: BLE001 - the worker must keep draining
+                    logger.warning(
+                        "easybutt0n-176: mirror of run creation %s failed (%s); the "
+                        "file stays the source and the repair writes the row at the "
+                        "next start",
+                        run_id,
+                        type(exc).__name__,
+                    )
+            finally:
+                work_queue.task_done()
 
     def _mirror_run_creation_receipt(self, record: dict[str, Any]) -> None:
-        """Mirror one just-written creation receipt; never affect the creation.
+        """Hand one just-written creation receipt to the mirror worker.
 
         ``create_run`` calls this AFTER each of its file writes.  The file is
         the source of truth; the row in ``harness.queue_events`` is a mirror
-        that a restart can repair.  Rule 4, letter of the law:
+        that a restart can repair.  Rule 4 as FIXED (C3b FIX 2), letter of
+        the law:
 
         * no hook installed (a file-store supervisor) -> nothing happens;
+        * the creation does ``put_nowait`` and GOES ON: no wait, no thread
+          per call, and no lock is held for the put (only the worker's own
+          small lock, and only around the thread start);
+        * the record handed over is the one as it was WRITTEN, after
+          masking -- never the original in-memory dict (C3b FIX 3):
+          ``_write_idempotency`` masked a COPY for the file, so the original
+          could still carry a token-shaped string the file does not;
+        * a queue-full drop is counted and logged once a minute; the repair
+          at the next start writes the row;
         * a hook failure is logged with the run id and the error CLASS only
-          and swallowed -- the creation neither fails nor is delayed;
-        * the database call is bounded by ``_MIRROR_CALL_TIMEOUT_SECONDS``:
-          a hung or slow mirror gives up the wait instead of holding the
-          creation hostage, and the log says so.
+          and swallowed -- the creation neither fails nor is delayed.
         """
         hook = self._mirror_run_creation_hook
         if hook is None:
             return
-        run_id = str(record.get("run_id") or "")
-        box: dict[str, BaseException | None] = {"error": None}
-        done = threading.Event()
-
-        def _call() -> None:
-            try:
-                hook(record)
-            except BaseException as exc:  # noqa: BLE001 - the creation must survive
-                box["error"] = exc
-            finally:
-                done.set()
-
-        worker = threading.Thread(
-            target=_call, name="lh-harness-mirror-run-creation", daemon=True
-        )
-        worker.start()
-        if not done.wait(self._MIRROR_CALL_TIMEOUT_SECONDS):
-            logger.warning(
-                "easybutt0n-176: mirror of run creation %s did not finish within "
-                "%.0f seconds; the creation is NOT failed or delayed, the repair "
-                "will write the row at the next start: %s",
-                run_id,
-                self._MIRROR_CALL_TIMEOUT_SECONDS,
-                TimeoutError.__name__,
-            )
-            return
-        if box["error"] is not None:
-            logger.warning(
-                "easybutt0n-176: mirror of run creation %s failed (%s); the file "
-                "stays the source and the repair writes the row at the next start",
-                run_id,
-                type(box["error"]).__name__,
-            )
+        # FIX 3: the hook sees the record as it was WRITTEN, after masking --
+        # ``_masked_record`` builds a NEW dict, so this never mutates the
+        # record the caller (or the fingerprint) still reads.  For a
+        # queue-create record there is no key, so the store's payload carries
+        # ``key_sha256: null``; for a keyed receipt the masked key is what
+        # was written.  Online and repair read the same bytes back, so they
+        # give byte-equal payloads for the same file.
+        written_record = _masked_record(record)
+        # A put cannot raise here except when the queue is full; it takes no
+        # wait and holds no lock of the creation's own.
+        try:
+            self._mirror_worker_queue().put_nowait(written_record)
+        except _queue_module.Full:
+            # FIX 2: the queue is full -- DROP the event, count it, and log
+            # once a minute.  The file stays the source, so the repair at
+            # the next start writes the row; the creation goes on.
+            dropped = self._mirror_drop_count + 1
+            self._mirror_drop_count = dropped
+            now = time.monotonic()
+            if now - self._mirror_drop_log_at >= self._MIRROR_DROP_LOG_INTERVAL_SECONDS:
+                self._mirror_drop_log_at = now
+                logger.warning(
+                    "easybutt0n-176: the run-creation mirror queue is full; %d mirror "
+                    "event(s) dropped so far (log repeats once a minute). The "
+                    "creation is unaffected; the repair writes the row at the next "
+                    "start.",
+                    dropped,
+                )
+        self._ensure_mirror_worker()
 
     @staticmethod
     def _write_task_file(path: Path, task: str) -> None:
