@@ -406,7 +406,7 @@ def test_resume_after_deadline_at_each_park_git_call_restores_or_refuses(
 
 def _parked_run_with_read_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ref: bool, stash_list: bool
-) -> tuple[RunSupervisor, Path, Path, str, bytes, dict]:
+) -> tuple[RunSupervisor, Path, Path, str, bytes, dict, dict]:
     """A REAL dirty e0 park, THEN a git whose ref / stash-list reads fail."""
     repo = _make_repo(tmp_path)
     expected = b"parked round bytes: \x00\x02\xfe\n"
