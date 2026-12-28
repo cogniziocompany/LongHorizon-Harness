@@ -14,6 +14,7 @@ progress. Approval records are kept in memory and guarded by a lock.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -101,6 +102,42 @@ def _normalise_extra_rounds(value: Any) -> int:
     return min(value, MAX_ROUNDS)
 
 
+def compute_answer_digest(
+    run_id: str,
+    approval_id: str,
+    action: str,
+    reason: str,
+    user_input: str,
+    extra_rounds: int | None = None,
+) -> str:
+    """The 64-hex-character digest of the answer to an approval gate.
+
+    easybutt0n-176 (decision C4, letter a): the digest binds the answer to
+    the run and the gate.  The server computes it over exactly what was
+    answered -- the six values below, already normalised the way
+    ``resolve_approval`` normalises them -- and checks it again from the
+    stored values before it applies the answer in ``_apply_pending_resolutions``.
+    A caller can never supply or forge it: there is no request field.
+
+    The form is the ONE ``queue.py::compute_arg_digest`` uses for its
+    idempotency fingerprint: a sha256 over
+    ``json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)``, so
+    key order never matters.  A missing ``extra_rounds`` and ``None`` give the
+    same digest: an operator who chose no value answers the same as one whose
+    command predates the key.
+    """
+    covered = {
+        "run_id": run_id,
+        "approval_id": approval_id,
+        "action": action,
+        "reason": reason,
+        "user_input": user_input,
+        "extra_rounds": extra_rounds if extra_rounds is not None else None,
+    }
+    payload = json.dumps(covered, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 @dataclass
 class ApprovalOption:
     """One selectable answer shown as a button in the approval dialog."""
@@ -172,6 +209,10 @@ class Approval:
     reason: str = ""
     user_input: str = ""
     extra_rounds: int = 0  # 0 -> use the manager's configured budget
+    # easybutt0n-176: the server-computed digest of this answer (six values
+    # post-normalisation).  Set only when the apply path verified it; a legacy
+    # resolution carries none and reads back as ``None``.
+    answer_digest: str | None = None
     created_at: float = field(default_factory=time.time)
     resolved_at: float | None = None
     # LHH-GATE-OWNER-NOTE: who decides this gate and why.  ``owner`` defaults
@@ -206,6 +247,7 @@ class Approval:
             "reason": self.reason,
             "user_input": self.user_input,
             "extra_rounds": self.extra_rounds,
+            "answer_digest": self.answer_digest,
             "created_at": self.created_at,
             "resolved_at": self.resolved_at,
             "owner": self.owner,
@@ -1094,9 +1136,26 @@ class DashboardState:
             if requested_key and existing_key and requested_key != existing_key:
                 return False
             return all(str(existing_payload.get(key, "")) == str(value) for key, value in payload.items())
+        # easybutt0n-176 (decision C4, letter a): stamp the digest of exactly
+        # what was answered -- the six values after the normalisation above,
+        # with the run the command lands on.  ``normalized_extra`` is 0 when
+        # the operator chose nothing, so a missing ``extra_rounds`` and ``None``
+        # collapse to one digest.  The digest is added ONLY to the dict that is
+        # appended here, never to ``payload``: that dict doubles as the
+        # idempotency fingerprint the existing-command comparisons walk above,
+        # and a digest in there would make a retry of a pre-upgrade,
+        # digest-less command look like a different answer.
+        answer_digest = compute_answer_digest(
+            str(self.control_bus.run_dir.name),
+            approval_id,
+            normalized_action,
+            normalized_reason,
+            normalized_input,
+            normalized_extra if normalized_extra else None,
+        )
         command = self.control_bus.append(
             "resolve_approval",
-            {**payload, "idempotency_key": str(command_id or "")},
+            {**payload, "answer_digest": answer_digest, "idempotency_key": str(command_id or "")},
             created_by="operator",
             expected_revision=expected_revision,
             command_id=canonical_command_id,
@@ -1188,6 +1247,11 @@ class DashboardState:
             reason=str(record.get("reason", "")),
             user_input=str(record.get("user_input", "")),
             extra_rounds=_normalise_extra_rounds(record.get("extra_rounds")),
+            # Legacy records predate the digest and carry none; they read back
+            # as ``None`` rather than an empty string.
+            answer_digest=(
+                str(record["answer_digest"]) if isinstance(record.get("answer_digest"), str) else None
+            ),
             created_at=float(record.get("created_at", time.time())),
             resolved_at=float(record["resolved_at"]) if record.get("resolved_at") else None,
             owner=_clean_gate_owner(record.get("owner")),
@@ -1239,10 +1303,32 @@ class DashboardState:
                 ):
                     self.control_bus.receipt(command, "rejected", message="invalid approval response")
                     continue
+                # easybutt0n-176 (decision C4, letter a): recompute the digest
+                # from the values as they are STORED, after the same
+                # normalisation, and bind it before applying.  Equal (or
+                # absent on a legacy command) applies as before; present but
+                # different means the stored answer no longer matches its own
+                # digest -- refuse to apply it, keep the gate pending, and
+                # leave the command durable so the mismatch stays visible.
+                expected_digest = compute_answer_digest(
+                    str(self.control_bus.run_dir.name),
+                    approval_id,
+                    action,
+                    str(payload.get("reason", "")).strip(),
+                    user_input,
+                    extra_rounds if extra_rounds else None,
+                )
+                stored_digest = payload.get("answer_digest")
+                if stored_digest is not None and str(stored_digest) != expected_digest:
+                    self.control_bus.receipt(
+                        command, "rejected", message="answer digest mismatch"
+                    )
+                    continue
                 approval.action = action
                 approval.reason = str(payload.get("reason", "")).strip()
                 approval.user_input = user_input
                 approval.extra_rounds = extra_rounds
+                approval.answer_digest = expected_digest if stored_digest is not None else None
                 approval.status = "resolved"
                 approval.resolved_at = time.time()
                 snapshot = approval.to_dict()
@@ -1260,6 +1346,10 @@ class DashboardState:
                             "trigger": approval.context.get("trigger", ""),
                             "status": "resolved",
                             "action": action,
+                            # easybutt0n-176: the digest the server bound to
+                            # this answer; ``None`` for a legacy resolution.
+                            # Deliberately no ``reason`` / ``user_input`` here.
+                            "answer_digest": approval.answer_digest,
                         },
                     )
                 except (ImportError, OSError):
