@@ -10,12 +10,45 @@ import pytest
 import lh_harness.supervisor.service as service_module
 import lh_harness.workspace_park as park_module
 from lh_harness.supervisor.service import RunSupervisor
-from lh_harness.workspace_park import WorkspaceParkDeadline, WorkspaceParkError, park_workspace, unpark_marker_path
+from lh_harness.workspace_park import (
+    WorkspaceParkDeadline,
+    WorkspaceParkError,
+    WorkspaceUnparkError,
+    park_workspace,
+    unpark_marker_path,
+    unpark_workspace,
+)
 
 from .test_launcher_workspace_guard import _git, _make_repo
-from .test_workspace_park import _owner, _snapshot
+from .test_workspace_park import _branch, _head, _owner, _snapshot, _stash_list
 
 RUN = "20261228T030002Z_1df81e1d"
+READ_FAIL_REF = "injected: rev-parse unavailable"
+READ_FAIL_LIST = "injected: stash list unavailable"
+
+
+def _failing_read_git(real_git, *, ref: bool, stash_list: bool):
+    """A git whose ``rev-parse --verify --quiet <ref>`` and/or ``stash list`` FAIL.
+
+    Every other call runs for real.  The failures model an unreadable ref or
+    stash list (exit 128 with stderr), NOT Git's quiet "no such ref" (exit 1,
+    silent), which must keep meaning "absent".
+    """
+    def failing(repo_arg: Path, *args: str, **kwargs):
+        argv = [str(a) for a in args]
+        # Only the PARKED-ref read of the resume is made to fail; every other
+        # rev-parse (repo setup, HEAD, branches) still runs for real.
+        is_ref_read = ref and argv[:3] == ["rev-parse", "--verify", "--quiet"] and "lh-harness/parked/" in argv[3]
+        is_list_read = stash_list and argv[:2] == ["stash", "list"]
+        if is_ref_read or is_list_read:
+            import subprocess as _subprocess
+            reason = READ_FAIL_REF if is_ref_read else READ_FAIL_LIST
+            return _subprocess.CompletedProcess(
+                args=["git", *argv], returncode=128, stdout="", stderr=f"fatal: {reason}\n",
+            )
+        return real_git(repo_arg, *args, **kwargs)
+
+    return failing
 
 
 def _seed_run(runs_root: Path, run_id: str, repo: Path) -> RunSupervisor:
@@ -369,3 +402,230 @@ def test_resume_after_deadline_at_each_park_git_call_restores_or_refuses(
     else:
         assert (repo / "notes.txt").read_bytes() == expected, stop_index
         assert supervisor._bus(run_id).read_status()["status"] == "creating"
+
+
+def _parked_run_with_read_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ref: bool, stash_list: bool
+) -> tuple[RunSupervisor, Path, Path, str, bytes, dict]:
+    """A REAL dirty e0 park, THEN a git whose ref / stash-list reads fail."""
+    repo = _make_repo(tmp_path)
+    expected = b"parked round bytes: \x00\x02\xfe\n"
+    (repo / "notes.txt").write_bytes(expected)
+    runs_root = tmp_path / "runs"
+    run_id = f"{RUN}-readfail-{int(ref)}{int(stash_list)}"
+    supervisor = _seed_run(runs_root, run_id, repo)
+    supervisor._maybe_park_terminal_workspace(run_id, {"status": "failed"})
+    owner = supervisor._bus(run_id).read_owner()
+    assert owner["parked_epoch"] == "0"
+    assert _git(repo, "rev-parse", "--verify", "--quiet", f"refs/lh-harness/parked/{run_id}.e0")
+    assert _git(repo, "stash", "list", "--format=%H").strip()
+    assert not (repo / "notes.txt").exists()
+    # The shared snapshot helper reads the LEGACY ref name (absent for an epoch
+    # park) and asserts on it; take the parts that apply to an epoch park.
+    before = {
+        "head": _head(repo), "branch": _branch(repo),
+        "status": _git(repo, "status", "--porcelain"),
+        "stash": _stash_list(repo),
+        "stash_ids": _git(repo, "stash", "list", "--format=%H").split(),
+        "epoch_ref": _git(repo, "rev-parse", "--verify", "--quiet", f"refs/lh-harness/parked/{run_id}.e0"),
+    }
+    # From here on, only the evidence reads fail: the resume must refuse with
+    # the reason BEFORE touching the record, the tree, the epoch or the status.
+    monkeypatch.setattr(
+        park_module, "_git", _failing_read_git(park_module._git, ref=ref, stash_list=stash_list)
+    )
+    return supervisor, repo, runs_root, run_id, expected, owner, before
+
+
+@pytest.mark.parametrize(
+    ("ref", "stash_list"),
+    [(True, False), (False, True), (True, True)],
+    ids=["rev-parse-fails", "stash-list-fails", "both-fail"],
+)
+def test_failed_evidence_read_refuses_resume_with_the_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ref: bool, stash_list: bool
+) -> None:
+    """A FAILED ref or stash-list read refuses; only a successful empty read goes on."""
+    supervisor, repo, runs_root, run_id, expected, owner, before = _parked_run_with_read_failure(
+        tmp_path, monkeypatch, ref=ref, stash_list=stash_list
+    )
+    with pytest.raises(ValueError) as refused:
+        supervisor._unpark_and_advance_resume(run_id)
+    message = str(refused.value)
+    assert "resume refused" in message
+    if ref:
+        assert READ_FAIL_REF in message, message
+    if stash_list:
+        assert READ_FAIL_LIST in message, message
+    # Nothing moved: still terminal at epoch 0, tree untouched, work still parked.
+    assert supervisor._bus(run_id).read_status()["status"] == "failed"
+    assert supervisor._bus(run_id).read_owner()["parked_epoch"] == "0"
+    assert supervisor._bus(run_id).read_owner().get("resume_epoch") == owner.get("resume_epoch")
+    # The resume must not have restored the tree: the file stays in the stash.
+    # (Read with the REAL git again; the injected one is still in place.)
+    monkeypatch.undo()
+    after = {
+        "head": _head(repo), "branch": _branch(repo),
+        "status": _git(repo, "status", "--porcelain"),
+        "stash": _stash_list(repo),
+        "stash_ids": _git(repo, "stash", "list", "--format=%H").split(),
+        "epoch_ref": _git(repo, "rev-parse", "--verify", "--quiet", f"refs/lh-harness/parked/{run_id}.e0"),
+    }
+    assert after == before
+    assert not (repo / "notes.txt").exists()
+
+
+def test_successful_empty_evidence_read_still_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control: Git's quiet not-found + an EMPTY stash list is not a failure."""
+    repo = _make_repo(tmp_path)
+    runs_root = tmp_path / "runs"
+    run_id = f"{RUN}-readok"
+    supervisor = _seed_run(runs_root, run_id, repo)
+    real_git = park_module._git
+    seen = {"list": 0}
+
+    def counting(repo_arg: Path, *args: str, **kwargs):
+        argv = [str(a) for a in args]
+        if argv[:2] == ["stash", "list"]:
+            seen["list"] += 1
+        return real_git(repo_arg, *args, **kwargs)
+
+    monkeypatch.setattr(park_module, "_git", counting)
+    supervisor._unpark_and_advance_resume(run_id)
+    assert seen["list"] >= 1
+    assert supervisor._bus(run_id).read_status()["status"] == "creating"
+    assert supervisor._bus(run_id).read_owner()["resume_epoch"] == 1
+
+
+@pytest.mark.parametrize(
+    ("ref", "stash_list"),
+    [(True, False), (False, True), (True, True)],
+    ids=["rev-parse-fails", "stash-list-fails", "both-fail"],
+)
+def test_post_limit_evidence_read_failure_keeps_reason_and_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ref: bool, stash_list: bool
+) -> None:
+    """Limit after the push, THEN the evidence read fails: the record keeps the
+    ids it could read AND the read reason, and the resume refuses."""
+    repo = _make_repo(tmp_path)
+    (repo / "notes.txt").write_bytes(b"limit then unreadable\n")
+    runs_root = tmp_path / "runs"
+    run_id = f"{RUN}-limit-readfail-{int(ref)}{int(stash_list)}"
+    supervisor = _seed_run(runs_root, run_id, repo)
+    real_git = park_module._git
+    calls = {"n": 0}
+
+    def expire_after_push(repo_arg: Path, *args: str, **kwargs):
+        proc = real_git(repo_arg, *args, **kwargs)
+        calls["n"] += 1
+        if [str(a) for a in args][:2] == ["stash", "push"]:
+            # The whole-park limit is now spent: the post-limit evidence read
+            # runs with the SAME failing git the resume will see.
+            monkeypatch.setattr(
+                park_module, "_git", _failing_read_git(real_git, ref=ref, stash_list=stash_list)
+            )
+            park_module._GIT_DEADLINE.set(park_module.time.monotonic())
+            raise WorkspaceParkDeadline("forced overall limit after stash push")
+        return proc
+
+    monkeypatch.setattr(park_module, "_git", expire_after_push)
+    supervisor._maybe_park_terminal_workspace(run_id, {"status": "failed"})
+    events = [e for e in _events(runs_root, run_id) if e["type"] == "workspace.parked"]
+    assert len(events) == 1
+    payload = events[0]["payload"]
+    assert payload["parked"] is False
+    # Every id that the failing git still allowed is kept in the record:
+    # the ref whenever rev-parse works, the stash whenever the list works.
+    if not ref:
+        assert payload["backup_ref"] == f"refs/lh-harness/parked/{run_id}.e0"
+    if not stash_list:
+        assert payload["stash"] == f"lh-harness park {run_id} e0"
+        assert payload["stash_commit"]
+    # The read failure is reported, never folded into an all-null "nothing there".
+    if ref:
+        assert READ_FAIL_REF in payload["error"], payload
+    if stash_list:
+        assert READ_FAIL_LIST in payload["error"], payload
+    with pytest.raises(ValueError) as refused:
+        supervisor._unpark_and_advance_resume(run_id)
+    assert "resume refused" in str(refused.value)
+    assert supervisor._bus(run_id).read_status()["status"] == "failed"
+    assert supervisor._bus(run_id).read_owner()["parked_epoch"] == "0"
+
+
+@pytest.mark.parametrize("which", ["before", "after"])
+def test_park_stash_list_read_failure_never_claims_no_new_stash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, which: str
+) -> None:
+    """The park's own before/after lists: a FAILED read is never 'no new stash'."""
+    repo = _make_repo(tmp_path)
+    (repo / "notes.txt").write_bytes(b"list read fails\n")
+    runs_root = tmp_path / "runs"
+    run_id = f"{RUN}-listfail-{which}"
+    supervisor = _seed_run(runs_root, run_id, repo)
+    real_git = park_module._git
+    lists = {"n": 0}
+
+    def fail_nth_list(repo_arg: Path, *args: str, **kwargs):
+        argv = [str(a) for a in args]
+        if argv[:2] == ["stash", "list"]:
+            lists["n"] += 1
+            # "after": the list stays unreadable from the park's after-read ON,
+            # so the resume's own evidence read meets the same failed list.
+            hit = lists["n"] >= 1 if which == "before" else lists["n"] >= 2
+            if hit:
+                import subprocess as _subprocess
+                return _subprocess.CompletedProcess(
+                    args=["git", *argv], returncode=128, stdout="", stderr=f"fatal: {READ_FAIL_LIST}\n",
+                )
+        return real_git(repo_arg, *args, **kwargs)
+
+    monkeypatch.setattr(park_module, "_git", fail_nth_list)
+    supervisor._maybe_park_terminal_workspace(run_id, {"status": "failed"})
+    events = [e for e in _events(runs_root, run_id) if e["type"] == "workspace.parked"]
+    assert len(events) == 1
+    payload = events[0]["payload"]
+    assert payload["parked"] is False
+    assert READ_FAIL_LIST in payload["error"], payload
+    assert "no new stash" not in payload["error"], payload
+    assert payload["backup_ref"] == f"refs/lh-harness/parked/{run_id}.e0"
+    if which == "before":
+        # Refused BEFORE the push: nothing was stashed, the tree still has the work.
+        assert _git(repo, "stash", "list", "--format=%H").strip() == ""
+        assert (repo / "notes.txt").read_bytes() == b"list read fails\n"
+        assert "no stash was attempted" in payload["error"]
+    else:
+        # The push ran; whether it stored our work was UNREADABLE, so the record
+        # must not say "nothing new" and the resume must refuse (list still fails).
+        assert payload["stash"] == f"lh-harness park {run_id} e0"
+        assert "could not be read after the push" in payload["error"]
+    with pytest.raises(ValueError):
+        supervisor._unpark_and_advance_resume(run_id)
+    assert supervisor._bus(run_id).read_status()["status"] == "failed"
+
+
+def test_message_only_unpark_distinguishes_failed_list_from_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Direct legacy restore by message: a FAILED list read refuses with the read
+    reason; a successful EMPTY list keeps saying the stash is gone."""
+    repo = _make_repo(tmp_path)
+    (repo / "notes.txt").write_bytes(b"legacy\n")
+    parked = park_workspace(RUN, repo, epoch=None)
+    assert parked["parked"] and parked["stash"]
+    head = _head(repo)
+
+    monkeypatch.setattr(park_module, "_git", _failing_read_git(park_module._git, ref=False, stash_list=True))
+    with pytest.raises(WorkspaceUnparkError, match=READ_FAIL_LIST):
+        unpark_workspace(RUN, repo, backup_ref=parked["backup_ref"], stash_commit=None,
+                         stash_message=parked["stash"], from_branch="main", epoch=None)
+    assert _head(repo) == head
+    monkeypatch.undo()
+
+    _git(repo, "stash", "drop", "stash@{0}")
+    with pytest.raises(WorkspaceUnparkError, match="is gone"):
+        unpark_workspace(RUN, repo, backup_ref=parked["backup_ref"], stash_commit=None,
+                         stash_message=parked["stash"], from_branch="main", epoch=None)
+    assert _head(repo) == head

@@ -2117,6 +2117,11 @@ class RunSupervisor:
             evidence = park_epoch_evidence(run_id, workspace, current_epoch)
         except WorkspaceUnparkError as exc:
             raise ValueError(f"resume refused: {exc}") from exc
+        if evidence.get("read_error"):
+            # Only a SUCCESSFUL empty read may go on.  A failed ref or stash
+            # list read proves nothing about parked work: refuse with the
+            # reason, before the record is consulted or anything is changed.
+            raise ValueError(f"resume refused: {evidence['read_error']}")
         # Real ref/stash evidence comes FIRST; the record is only a later hint.
         record = self._last_park_record(run_id)
         if evidence["exists"]:
