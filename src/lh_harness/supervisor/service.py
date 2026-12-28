@@ -2007,7 +2007,10 @@ class RunSupervisor:
             with bus._locked():
                 owner = bus.read_owner()
                 status = bus.read_status()
-                if not owner:
+                # The caller's snapshot may be stale: a resumed run is ACTIVE.
+                # Terminal lifecycle and epoch are authoritative only HERE,
+                # under the same per-run lock used by resume's epoch advance.
+                if not owner or not is_terminal_status(status.get("status")):
                     return None
                 # Idempotency: a previous epoch's park must not be reused after
                 # a resume reopens the run.  Re-checked only after the lock.
@@ -2023,6 +2026,7 @@ class RunSupervisor:
                         run_id,
                         workspace,
                         owner=owner,
+                        epoch=epoch,
                         record_event=lambda event_type, payload: (
                             self._record_park_event(run_id, event_type, payload),
                             self._record_park_service_event(event_type, payload),
@@ -2060,6 +2064,36 @@ class RunSupervisor:
             )
         return result
 
+    def _unpark_and_advance_resume(self, run_id: str) -> tuple[dict[str, Any], int]:
+        """Atomically restore the terminal epoch and make the next epoch active.
+
+        The caller reaches the ordinary launcher only AFTER this transition.
+        A stale terminal observer therefore takes this same lock and sees
+        ``creating``; it cannot park the newly restored active workspace.
+        Inner writes use the held transaction directly: ``update_owner``,
+        ``write_status`` and ``append`` would try to flock a second time.
+        """
+        bus = self._bus(run_id)
+        with bus._locked():
+            owner = bus.read_owner()
+            status = bus.read_status()
+            if bool(status.get("alive")) or not is_terminal_status(status.get("status")):
+                raise ValueError("cannot resume an active or non-terminal run")
+            old_epoch = resume_epoch(owner) or resume_epoch(status)
+            if old_epoch >= MAX_RESUME_EPOCH:
+                raise ValueError("run has been resumed too many times")
+            epoch = old_epoch + 1
+            self._unpark_before_continue(run_id, owner)
+            prepared = {**owner, "state": "creating", RESUME_EPOCH_KEY: epoch}
+            creating = {
+                **status, "run_id": run_id, "status": "creating",
+                "alive": False, RESUME_EPOCH_KEY: epoch,
+            }
+            creating.pop("finished_at", None)
+            bus._atomic_json_write(bus.owner_path, bus._mask_owner(prepared))
+            bus._atomic_json_write(bus.status_path, creating)
+            return prepared, epoch
+
     def _unpark_before_continue(self, run_id: str, owner: dict[str, Any]) -> None:
         """Put back the parked workspace of ``run_id`` before an in-place continue.
 
@@ -2076,6 +2110,11 @@ class RunSupervisor:
         record = self._last_park_record(run_id)
         if record is None or not record.get("parked"):
             return
+        record_epoch = record.get("epoch")
+        if record_epoch is not None and int(record_epoch) != resume_epoch(owner):
+            # An earlier epoch's retained record is history, not a park of the
+            # current attempt.  Only a CURRENT empty record can be suspicious.
+            return
         try:
             # The library distinguishes a genuinely clean park from an empty
             # newest record while this run's ref or stash still exists.
@@ -2086,6 +2125,7 @@ class RunSupervisor:
                 stash_commit=record.get("stash_commit"),
                 stash_message=record.get("stash"),
                 from_branch=record.get("from_branch"),
+                epoch=record.get("epoch"),
                 record_event=(
                     lambda event_type, payload: self._record_park_event(run_id, event_type, payload)
                 ) if record.get("backup_ref") else None,
@@ -4833,16 +4873,17 @@ class RunSupervisor:
                 # place without putting that state back starts the worker on an
                 # empty base (run A, 20261227T201106Z_7880fdc9). Restore it, or
                 # refuse the resume with a reason; never a silent start.
-                self._unpark_before_continue(run_id, owner)
+                prepared_owner, prepared_epoch = self._unpark_and_advance_resume(run_id)
                 return self._continue_run_in_place(
                     run_id,
                     run_dir=run_dir,
-                    owner=owner,
+                    owner=prepared_owner,
                     status=current,
                     task=task,
                     workspace=workspace,
                     extra_rounds=extra_rounds,
                     role_profiles=entry_role_profiles,
+                    prepared_epoch=prepared_epoch,
                 )
             created = self._create_run_once(
                 task=task,
@@ -4896,6 +4937,7 @@ class RunSupervisor:
         workspace: str,
         extra_rounds: int | None,
         role_profiles: dict[str, Any] | None = None,
+        prepared_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Reopen a terminal run and continue its own round ledger.
 
@@ -4913,10 +4955,12 @@ class RunSupervisor:
 
         if self.attached_only:
             raise ValueError("this API is attached to an existing worker and cannot resume runs")
-        epoch = resume_epoch(owner) or resume_epoch(status)
-        if epoch >= MAX_RESUME_EPOCH:
-            raise ValueError("run has been resumed too many times")
-        epoch += 1
+        epoch = prepared_epoch
+        if epoch is None:
+            epoch = resume_epoch(owner) or resume_epoch(status)
+            if epoch >= MAX_RESUME_EPOCH:
+                raise ValueError("run has been resumed too many times")
+            epoch += 1
         agent = str(owner.get("agent") or "codex")
         if agent not in _AGENT_CHOICES:
             raise ValueError(f"run cannot be continued: unknown agent {agent!r}")

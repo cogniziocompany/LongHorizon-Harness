@@ -103,7 +103,9 @@ def test_stash_written_but_push_reset_fails_is_a_successful_park(
     assert len(event) == 1
     payload = event[0]["payload"]
     assert payload["parked"] is True and payload["error"] is None, payload
-    assert payload["stash"] == f"lh-harness park {RUN}"
+    assert payload["epoch"] == 0
+    assert payload["stash"] == f"lh-harness park {RUN} e0"
+    assert payload["backup_ref"] == f"refs/lh-harness/parked/{RUN}.e0"
     assert payload["stash_commit"] == _git(repo, "rev-parse", "refs/stash")
     assert supervisor._bus(RUN).read_owner()["parked_epoch"] == "0"
     supervisor._unpark_before_continue(RUN, {"workspace": str(repo)})
@@ -185,3 +187,137 @@ def test_park_and_unpark_git_calls_disable_optional_locks(
     assert out["unparked"]
     assert calls
     assert all("--no-optional-locks" in argv for argv in calls), [argv for argv in calls if "--no-optional-locks" not in argv]
+
+
+def test_stale_terminal_observer_cannot_park_active_resumed_epoch(tmp_path: Path) -> None:
+    """Reviewer R1: real ControlBus writes make epoch 1 active before the stale
+    observer arrives; round 2 must remain present with no second park event."""
+    repo = _make_repo(tmp_path)
+    (repo / "notes.txt").write_text("round 1\n", encoding="utf-8")
+    runs_root = tmp_path / "runs"
+    supervisor = _seed_run(runs_root, RUN, repo)
+    supervisor._maybe_park_terminal_workspace(RUN, {"status": "failed"})
+    bus = supervisor._bus(RUN)
+    bus.write_status({"run_id": RUN, "status": "running", "alive": True, "resume_epoch": 1})
+    bus.write_owner({**bus.read_owner(), "state": "running", "resume_epoch": 1})
+    (repo / "round2.txt").write_text("active work\n", encoding="utf-8")
+    supervisor._maybe_park_terminal_workspace(RUN, {"status": "failed"})
+    assert (repo / "round2.txt").read_text(encoding="utf-8") == "active work\n"
+    assert len([e for e in _events(runs_root, RUN) if e["type"] == "workspace.parked"]) == 1
+
+
+def test_epoch_names_and_resume_epoch_transition_keep_old_evidence_separate(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    (repo / "notes.txt").write_text("round 1\n", encoding="utf-8")
+    runs_root = tmp_path / "runs"
+    supervisor = _seed_run(runs_root, RUN, repo)
+    supervisor._maybe_park_terminal_workspace(RUN, {"status": "failed"})
+    first = [e for e in _events(runs_root, RUN) if e["type"] == "workspace.parked"][0]["payload"]
+    assert first["epoch"] == 0 and first["backup_ref"].endswith(f"/{RUN}.e0")
+    prepared, epoch = supervisor._unpark_and_advance_resume(RUN)
+    assert epoch == 1 and prepared["resume_epoch"] == 1
+    assert supervisor._bus(RUN).read_status()["status"] == "creating"
+    # A stale observer cannot re-park the just-restored workspace.
+    (repo / "round2.txt").write_text("round 2\n", encoding="utf-8")
+    supervisor._maybe_park_terminal_workspace(RUN, {"status": "failed"})
+    assert len(_events(runs_root, RUN)) == 2  # park e0 + workspace.unparked e0
+    # A genuinely terminal epoch 1 gets its own ref and stash message.
+    supervisor._bus(RUN).write_status({"run_id": RUN, "status": "failed", "alive": False, "resume_epoch": 1})
+    supervisor._maybe_park_terminal_workspace(RUN, {"status": "failed"})
+    second = [e for e in _events(runs_root, RUN) if e["type"] == "workspace.parked"][1]["payload"]
+    assert second["epoch"] == 1 and second["backup_ref"].endswith(f"/{RUN}.e1")
+    assert second["stash"] == f"lh-harness park {RUN} e1"
+    assert second["stash_commit"] != first["stash_commit"]
+    supervisor._unpark_before_continue(RUN, supervisor._bus(RUN).read_owner())
+    assert (repo / "notes.txt").read_text(encoding="utf-8") == "round 1\n"
+    assert (repo / "round2.txt").read_text(encoding="utf-8") == "round 2\n"
+
+
+def test_clean_later_legacy_park_ignores_earlier_ref_leftover(tmp_path: Path) -> None:
+    """Reviewer R2, legacy-record shape: an old ref is not evidence against a
+    later clean record. Successful unpark intentionally leaves refs behind."""
+    from lh_harness.workspace_park import unpark_workspace
+    run_id = "run-old-leftover"
+    repo = _make_repo(tmp_path)
+    (repo / "notes.txt").write_text("round 1\n", encoding="utf-8")
+    first = park_workspace(run_id, repo, owner=_owner("main"))
+    out = unpark_workspace(run_id, repo, backup_ref=first["backup_ref"],
+                           stash_commit=first["stash_commit"], stash_message=first["stash"],
+                           from_branch=first["from_branch"])
+    assert out["unparked"]
+    _git(repo, "stash", "drop", "stash@{0}")
+    _git(repo, "push", "-q", "origin", "main")
+    second = park_workspace(run_id, repo, owner=_owner("main"))
+    assert second["parked"] and second["backup_ref"] is None, second
+    clean = unpark_workspace(run_id, repo, backup_ref=None, stash_commit=None,
+                             stash_message=None, from_branch="HEAD")
+    assert clean["reason"] == "nothing_parked"
+
+
+def test_late_stash_failure_never_borrows_old_same_name_stash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reviewer R3: fail BEFORE a new stash exists, with an old same-name entry
+    available. No new entry means failure and the dirty state is explicit."""
+    repo = _make_repo(tmp_path)
+    (repo / "notes.txt").write_text("old\n", encoding="utf-8")
+    first = park_workspace(RUN, repo, owner=_owner("main"))
+    assert first["stash_commit"]
+    _git(repo, "checkout", "-q", "main")
+    (repo / "late.txt").write_text("new work\n", encoding="utf-8")
+    real_git = park_module._git
+    def fail_before_stash(repo_arg: Path, *args: str, **kwargs):
+        if args[:2] == ("stash", "push"):
+            raise WorkspaceParkError("simulated failure before stash creation")
+        return real_git(repo_arg, *args, **kwargs)
+    monkeypatch.setattr(park_module, "_git", fail_before_stash)
+    result = park_workspace(RUN, repo, owner=_owner("main"))
+    assert result["parked"] is False and result["stash_commit"] is None
+    assert result["tree_dirty"] is True and "tree still dirty: True" in result["error"]
+    assert (repo / "late.txt").read_text(encoding="utf-8") == "new work\n"
+
+
+def test_late_stash_failure_finds_our_new_entry_below_another_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reviewer N1: another run's stash above ours does not hide the new match."""
+    repo = _make_repo(tmp_path)
+    (repo / "notes.txt").write_text("round 1\n", encoding="utf-8")
+    real_git = park_module._git
+    injected = {"done": False}
+    def put_other_stash_on_top(repo_arg: Path, *args: str, **kwargs):
+        if args[:2] == ("stash", "push") and not injected["done"]:
+            ours = real_git(repo_arg, *args, **kwargs)
+            (repo / "other.txt").write_text("other run\n", encoding="utf-8")
+            real_git(repo_arg, "stash", "push", "-u", "-m", "lh-harness park other-run")
+            injected["done"] = True
+            raise WorkspaceParkError("simulated late reset failure")
+        return real_git(repo_arg, *args, **kwargs)
+    monkeypatch.setattr(park_module, "_git", put_other_stash_on_top)
+    result = park_workspace(RUN, repo, owner=_owner("main"))
+    assert injected["done"] and result["parked"] is True, result
+    assert result["stash_commit"] == _git(repo, "stash", "list", "--format=%H").splitlines()[1]
+    assert result["stash"] == f"lh-harness park {RUN}"
+    from lh_harness.workspace_park import unpark_workspace
+    out = unpark_workspace(RUN, repo, backup_ref=result["backup_ref"],
+                           stash_commit=result["stash_commit"], stash_message=result["stash"],
+                           from_branch=result["from_branch"])
+    assert out["unparked"] and (repo / "notes.txt").read_text(encoding="utf-8") == "round 1\n"
+
+
+def test_whole_park_deadline_reports_not_parked_and_marks_epoch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No unbounded sequence of individually bounded git calls. On expiry the
+    real terminal gate records parked=False and closes this park attempt."""
+    repo = _make_repo(tmp_path)
+    (repo / "notes.txt").write_text("round 1\n", encoding="utf-8")
+    runs_root = tmp_path / "runs"
+    supervisor = _seed_run(runs_root, RUN, repo)
+    monkeypatch.setattr(park_module, "_PARK_OVERALL_SECONDS", 0.0)
+    supervisor._maybe_park_terminal_workspace(RUN, {"status": "failed"})
+    events = [e for e in _events(runs_root, RUN) if e["type"] == "workspace.parked"]
+    assert len(events) == 1
+    assert events[0]["payload"]["parked"] is False
+    assert "overall" in events[0]["payload"]["error"]
+    assert supervisor._bus(RUN).read_owner()["parked_epoch"] == "0"
