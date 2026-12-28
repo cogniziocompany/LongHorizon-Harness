@@ -35,6 +35,7 @@ from .types import (
     DEFAULT_STATE_ROOT,
     DEFAULT_WORKSPACE_PATH,
     MAX_ROUNDS,
+    ON_LOST_EXECUTOR_CHOICES,
     EpisodeBudget,
     HarnessConfig,
 )
@@ -287,6 +288,15 @@ def _max_rounds(value: str) -> int:
     if parsed > MAX_ROUNDS:
         raise argparse.ArgumentTypeError(f"must be at most {MAX_ROUNDS}")
     return parsed
+
+
+def _on_lost_executor(value: str) -> str:
+    # easybutt0n-493 slice B1: the option has exactly two values.  Argparse
+    # rejects anything else at parse time -- before the run starts, before
+    # any episode -- and exits 2 with the named choices on stderr.
+    if value not in ON_LOST_EXECUTOR_CHOICES:
+        raise argparse.ArgumentTypeError("must be one of: " + ", ".join(ON_LOST_EXECUTOR_CHOICES))
+    return value
 
 
 def _attempt(value: str) -> int:
@@ -1179,6 +1189,18 @@ def main(argv: list[str] | None = None) -> int:
         choices=("en", "zh"),
         default=run_default("prompt_language", "en"),
         help="Language for manager/executor/auditor prompts.",
+    )
+    # easybutt0n-493 slice B1: what a resumed round with a lost executor
+    # attempt does about starting it again.  Exactly two values; anything else
+    # is refused at parse time, before the run starts and before any episode.
+    run_parser.add_argument(
+        "--on-lost-executor",
+        type=_on_lost_executor,
+        default=run_default("on_lost_executor", "continue"),
+        help="What a resumed round with a lost executor attempt does about "
+        "starting it again: 'continue' (default) starts it as before; "
+        "'ask' asks the human first and records the decision before the new "
+        "executor is started.",
     )
     # One entry per agent, each in that agent's own format: no translation.
     run_parser.add_argument(
@@ -2446,6 +2468,21 @@ def _run_command(args: argparse.Namespace) -> int:
         print(f"Cannot start run: max_rounds must be an integer from 1 to {MAX_ROUNDS}", file=sys.stderr)
         return 2
 
+    # easybutt0n-493 slice B1: argparse validates the typed value AND the
+    # project-config default (the type function applies to defaults too, so
+    # a bad config value already dies at parse with exit 2); this check keeps
+    # the refusal at run start, before any episode, as the backstop for any
+    # path that reaches ``_run_command`` with a hand-built namespace.  A
+    # third spelling is never accepted.
+    on_lost_executor = args.on_lost_executor
+    if on_lost_executor not in ON_LOST_EXECUTOR_CHOICES:
+        print(
+            f"Cannot start run: on_lost_executor must be one of {', '.join(ON_LOST_EXECUTOR_CHOICES)}, "
+            f"not {on_lost_executor!r}",
+            file=sys.stderr,
+        )
+        return 2
+
     # Validate the supervisor reservation before opening any task reference.
     # Otherwise a malformed ``--supervised --task=@...`` invocation could make
     # this worker read an arbitrary regular file even though adoption would
@@ -2637,6 +2674,8 @@ def _run_command(args: argparse.Namespace) -> int:
         runs_root=args.runs_root,
         attempt=getattr(args, "attempt", 1),
         workspace_base_mode=getattr(args, "workspace_base_mode", None),
+        # easybutt0n-493 slice B1: validated above at run start.
+        on_lost_executor=on_lost_executor,
         prompt_language=args.prompt_language,
         experience=bool(getattr(args, "experience", False)),
         native_checkpoint=bool(getattr(args, "native_checkpoint", False)),
