@@ -3946,17 +3946,24 @@ def _json_safe(value: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 
+# Named in the notices when a lost attempt left no stream at all: the roles must
+# still be told that it happened.
+LOST_EXECUTOR_RECORD_MISSING = "(none: the attempt left no record)"
+
+
 def lost_executor_attempts(events: list[dict[str, Any]] | None, round_index: int) -> list[dict[str, Any]]:
-    """The executor starts of ``round_index`` that no later done closed.
+    """The unreported executor starts of ``round_index`` that no later done closed.
 
     Pure function over already-parsed ledger records.  A start whose round
     has a matching ``executor_role_done`` anywhere after it is finished, never
     lost.  Records that are not well-formed dicts with an ``event`` name are
-    skipped (an unreadable line is never fatal).
+    skipped (an unreadable line is never fatal).  A start that an
+    ``executor_episode_lost`` event already names is not returned again: a
+    second loss in the same round is ONE new loss, not two.
     """
 
     lost: list[dict[str, Any]] = []
-    open_start_ids: list[str] = []
+    reported: set[str] = set()
     for record in events or []:
         if not isinstance(record, dict):
             continue
@@ -3964,14 +3971,14 @@ def lost_executor_attempts(events: list[dict[str, Any]] | None, round_index: int
         if record.get("round") != round_index:
             continue
         if name == "executor_role_start":
-            event_id = str(record.get("event_id") or "")
             lost.append(record)
-            open_start_ids.append(event_id)
         elif name == "executor_role_done" and lost:
-            # A done closes the OLDEST still-open start of this round (the
-            # loop runs one executor at a time, so order is preserved).
-            lost.pop(0)
-            open_start_ids.pop(0)
+            # One executor runs at a time, so a done belongs to the LATEST
+            # start; an older open start stays what it is, a lost attempt.
+            lost.pop()
+        elif name == "executor_episode_lost":
+            reported.add(str(record.get("lost_event_id") or ""))
+    lost = [start for start in lost if str(start.get("event_id") or "") not in reported]
     return [
         {
             "lost_event_id": str(start.get("event_id") or ""),
@@ -4121,9 +4128,7 @@ def _handle_lost_executor_attempts(
     failed_move_name: str | None = None
     records: list[dict[str, Any]] = []
     for lost in attempts:
-        attempt = int(lost["attempt"])
-        base = _first_free_lost_attempt(round_dir)
-        n = base + attempt - 1
+        n = _first_free_lost_attempt(round_dir)
         record_file, record_bytes, move_error = _keep_lost_executor_record(round_dir, n)
         if move_error:
             failed_move_name = _ephemeral_lost_trajectory_name(round_dir)
@@ -4157,15 +4162,22 @@ def _handle_lost_executor_attempts(
 
 
 def _lost_attempt_notice(records: list[dict[str, Any]] | None, round_dir: Path) -> str | None:
-    """The file name points 4 and 5 hand to the prompt builders.
+    """The record paths points 4 and 5 hand to the prompt builders.
 
-    ``round_dir`` itself lives under the harness run-record directory, so the
-    file named in the notices is RELATIVE to it (a bare file name): the notice
-    is about this round's record, not about where the harness stores rounds.
+    ABSOLUTE paths: the roles work in the workspace, not in the round folder,
+    so a bare file name would name a record nobody can open.  Every lost
+    attempt of this round is named, also one that an earlier resume moved
+    aside.  ``None`` unless this resume itself found a lost attempt.
     """
 
-    for record in records or []:
+    if not records:
+        return None
+    root = round_dir.resolve()
+    paths = sorted(root.glob("executor_lost_*_raw_trajectory.jsonl"))
+    for record in records:
         name = str(record.get("record_file") or "").strip()
-        if name:
-            return name
-    return None
+        if name and root / name not in paths:
+            paths.append(root / name)
+    if not paths:
+        return LOST_EXECUTOR_RECORD_MISSING
+    return ", ".join(str(path) for path in paths)

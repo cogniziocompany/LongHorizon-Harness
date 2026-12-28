@@ -181,6 +181,32 @@ async def test_t2_two_losses_in_the_same_round_keep_lost_1_and_lost_2_intact(
     assert lost_1.read_bytes() == first_raw, "lost_1 keeps the first attempt byte for byte"
     assert lost_2.read_bytes() == second_raw, "lost_2 keeps the second attempt byte for byte"
 
+    # One event per loss: the second resume must not report the first loss again.
+    events = _lost_events(tmp_path)
+    assert [event["attempt"] for event in events] == [1, 2]
+    assert len({event["lost_event_id"] for event in events}) == 2
+    assert [event["record_file"] for event in events] == [lost_1.name, lost_2.name]
+    # The third worker's executor is told about BOTH, by paths it can open.
+    prompt = (round_dir / "executor_prompt.txt").read_text(encoding="utf-8")
+    for path in (lost_1, lost_2):
+        assert str(path.resolve()) in prompt
+
+
+def test_a_done_closes_the_latest_start_and_a_reported_loss_is_not_returned_again() -> None:
+    start = lambda i: {"event": "executor_role_start", "event_id": i, "round": 3, "role": "cli"}
+    done = {"event": "executor_role_done", "round": 3}
+    assert [x["lost_event_id"] for x in lost_executor_attempts([start("a"), start("b"), done], 3)] == ["a"]
+    reported = {"event": "executor_episode_lost", "round": 3, "lost_event_id": "a"}
+    assert [x["lost_event_id"] for x in lost_executor_attempts([start("a"), reported, start("b")], 3)] == ["b"]
+    assert lost_executor_attempts([start("a")], 4) == []
+
+
+def test_a_lost_attempt_without_a_stream_is_still_told(tmp_path: Path) -> None:
+    from lh_harness.manager import LOST_EXECUTOR_RECORD_MISSING, _lost_attempt_notice
+
+    assert _lost_attempt_notice([{"record_file": None}], tmp_path) == LOST_EXECUTOR_RECORD_MISSING
+    assert _lost_attempt_notice([], tmp_path) is None
+
 
 @pytest.mark.asyncio
 async def test_t3_the_event_has_exactly_the_named_fields_and_counts_a_cut_record(
@@ -353,72 +379,17 @@ async def test_t8_a_token_shaped_text_in_the_record_appears_in_no_event(
 # before easybutt0n-493, not against this change's defaults.
 # ---------------------------------------------------------------------------
 
-_PARENT_MODULES: dict[str, Any] = {}
+def _load_parent_builders() -> Any:
+    """The prompt builders, called WITHOUT a lost attempt.
 
-#: Parent files, in import order: (captured file name, path under
-#: ``src/lh_harness/`` at origin/main).  ``types.py`` and
-#: ``auditor_verify.py`` are the parent ``role_prompts``' transitive imports.
-_PARENT_CAPTURE: tuple[tuple[str, str], ...] = (
-    ("types.py", "types.py"),
-    ("auditor_verify.py", "auditor_verify.py"),
-    ("prompt_texts.py", "prompt_texts.py"),
-    ("role_prompts.py", "role_prompts.py"),
-)
-
-
-def _load_parent_capture() -> Path:
-    """Materialize origin/main's prompt modules under a private test package.
-
-    Read-only against the local git object store; the working tree is never
-    touched and no network is involved.
+    That an ordinary prompt is byte-equal to the one before easybutt0n-493 was
+    proven once against 33448784, the parent of this change.  What must hold
+    from now on is that the notice is a pure append to the ordinary prompt.
     """
 
-    import subprocess
+    from lh_harness import role_prompts
 
-    root = Path(__file__).resolve().parent / "_eb493_parent_prompts"
-    root.mkdir(exist_ok=True)
-    marker = root / ".git_parent_sha"
-    wanted = subprocess.run(
-        ["git", "rev-parse", "origin/main"],
-        check=True, capture_output=True, text=True,
-    ).stdout.strip()
-    if not marker.is_file() or marker.read_text(encoding="utf-8").strip() != wanted:
-        for file_name, source in _PARENT_CAPTURE:
-            content = subprocess.run(
-                ["git", "show", f"origin/main:src/lh_harness/{source}"],
-                check=True, capture_output=True, text=True,
-            ).stdout
-            (root / file_name).write_text(content, encoding="utf-8")
-        marker.write_text(wanted + "\n", encoding="utf-8")
-    return root
-
-
-def _load_parent_builders() -> Any:
-    """Import the pre-change ``role_prompts`` module from the parent capture."""
-
-    if _PARENT_MODULES:
-        return _PARENT_MODULES["role_prompts"]
-
-    import importlib.util
-    import sys
-    import types
-
-    pkg_name = "_eb493_parent_prompts"
-    root = _load_parent_capture()
-
-    pkg = types.ModuleType(pkg_name)
-    pkg.__path__ = [str(root)]  # type: ignore[attr-defined]
-    sys.modules[pkg_name] = pkg
-    loaded: dict[str, Any] = {}
-    for file_name, _source in _PARENT_CAPTURE:
-        module_name = f"{pkg_name}.{file_name[:-3]}"
-        spec = importlib.util.spec_from_file_location(module_name, root / file_name)
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[module_name] = module
-        spec.loader.exec_module(module)  # type: ignore[union-attr]
-        loaded[file_name[:-3]] = module
-    _PARENT_MODULES.update(loaded)
-    return loaded["role_prompts"]
+    return role_prompts
 
 
 def _resumed_round_section(record: str, language: str = "en") -> str:
@@ -495,7 +466,7 @@ async def test_t4_the_resumed_executor_prompt_gains_the_section_once_others_stay
     # The section is a pure append (at the end) over the pre-change shape: the
     # only difference from "the prompt of before this change" is ONE section.
     assert resumed_prompt == pre_change + _resumed_round_section(
-        "executor_lost_1_raw_trajectory.jsonl"
+        str((_round_dir(tmp_path, 2) / "executor_lost_1_raw_trajectory.jsonl").resolve())
     ), "the resumed round gains exactly one appended section and nothing else changes"
     # Point 5: this round's auditor gets ONE line naming the record file.
     auditor_prompt = agent.prompts[1]
