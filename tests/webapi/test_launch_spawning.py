@@ -43,6 +43,7 @@ import subprocess
 import sys
 import time
 import uuid
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +65,12 @@ SRC_ROOT = str(Path(__file__).resolve().parents[2] / "src")
 # The worker command seam.  It chooses WHAT is spawned, never WHETHER a
 # process is spawned: the spawned thing is a real OS process.
 _ORIGINAL_WORKER_COMMAND = svc.RunSupervisor._worker_command
+
+# The scratch-folder seam.  Like the worker-command seam it changes WHAT the
+# launch transaction does ONCE, never WHETHER it launches: the failure it
+# injects is a REAL failure of the REAL method, so the launch transaction
+# takes its real pre-Popen failure path.
+_ORIGINAL_SCRATCH_DIR = svc.RunSupervisor._create_run_scratch_dir
 
 
 def _sleep_worker_command(marker: str) -> Any:
@@ -1107,8 +1114,15 @@ def test_a_live_launcher_still_refuses_the_key(
     """The launcher is alive: the launch is in flight, so refuse as today.
 
     The durable owner record names a launcher that is genuinely alive --
-    same pid, same start identity -- so the rule must answer BUSY and refuse
-    with today's sentence, not the operator sentence.
+    same pid, same start identity -- so the rule must answer BUSY and refuse,
+    not with the operator sentence.
+
+    easybutt0n-176, review comment 8134414381 (point R1, FIX 1): the BUSY
+    refusal now carries the sentence that says the run is being launched
+    again UNDER THIS KEY.  The old wording ("request is already being
+    created") said nothing about the key, and the refusal used to be able
+    to fall through to the replay of the failed result -- which spent the
+    key for ever while the launch was still in flight.
     """
 
     marker = "lh-test-worker-%s" % uuid.uuid4().hex
@@ -1138,7 +1152,8 @@ def test_a_live_launcher_still_refuses_the_key(
     finally:
         _restore_worker_command()
     message = str(refusal.value)
-    assert message == "request is already being created", message
+    assert "is being launched again under this key" in message, message
+    assert run_id in message, message
     assert "operator must decide" not in message, message
     assert not _workers(marker), "a refused launch starts no worker"
     registry.end_all()
@@ -1576,6 +1591,25 @@ def _create_run_scratch_dir(self, run_id):
 svc.RunSupervisor._create_run_scratch_dir = _create_run_scratch_dir
 
 supervisor = svc.RunSupervisor(runs_root, workspace_root=workspace)
+
+# Hook "hold": the relaunch is REALLY in flight.  The child takes the
+# launcher-died CLAIM itself -- the real method, the real atomic
+# read-modify-write of the owner record -- and then stays ALIVE, holding
+# the claim, WITHOUT being inside a create_run transaction.
+#
+# The distinction matters and it is the whole point of the test: a claim
+# held by a process that is inside ``create_run`` also holds the
+# cross-process supervisor lock, so a retry would WAIT for the lock instead
+# of getting an answer.  A claim held by a live process that is NOT inside
+# the transaction is the case the launch rule actually has to decide: the
+# retry gets an answer, and the answer must be BUSY.
+if hook == "hold":
+    if not supervisor._claim_launcher_died_run(run_id):
+        _record("the claim was refused")
+        raise SystemExit(1)
+    _pause("hold")
+    raise SystemExit(0)
+
 try:
     result = supervisor.create_run(
         task="sleep a while",
@@ -1921,5 +1955,791 @@ def test_an_owner_in_the_spawning_state_with_the_died_reason_is_never_relaunched
     assert "operator must decide" in message, message
     assert run_id in message, message
     assert not _workers(marker), "an unknown launch is never relaunched"
+    registry.end_all()
+    assert not _workers(marker), "the test ended every worker it started"
+
+
+# ---------------------------------------------------------------------------
+# easybutt0n-176, review comment 8134414381 (point R1).
+#
+# The three tests below close the last hole of the launch rule: a retry that
+# arrives WHILE the previous attempt is still the claimer of the key.
+#
+# The defect: the launcher-died CLAIM is honoured while its claimer is alive.
+# The claimer is often the long-lived service -- the very process that has
+# to serve the next retry.  So a relaunch that failed BEFORE any Popen left
+# its claim behind, the next retry answered BUSY, and the key was spent for
+# ever: the retry replayed the failed result and wrote it as "completed",
+# with no worker ever started.
+#
+# The rule now:
+#   * a BUSY answer refuses with a sentence that names the run and says it
+#     is being launched again UNDER THIS KEY; it never replays the failed
+#     result and never writes "completed";
+#   * a relaunch that fails BEFORE any Popen RELEASES the claim in the very
+#     owner write that records the failure;
+#   * the failing call writes no completed idempotency result for the key.
+
+
+def _fail_the_scratch_folder_once(supervisor: Any) -> Any:
+    """Make the run scratch folder fail ONCE, for real.
+
+    The failure is a REAL failure of the REAL method -- the directory is
+    simply not creatable this once -- so the launch transaction takes its
+    real pre-Popen failure path.  Nothing is mocked away, and no worker
+    exists when it fires.
+
+    The patch lives on the supervisor's own class, so the same supervisor
+    (the same live process) sees the failure exactly once.
+    """
+
+    original = svc.RunSupervisor._create_run_scratch_dir
+    state = {"failed": False}
+
+    def _create_run_scratch_dir(self: Any, run_id: str) -> Any:
+        if not state["failed"]:
+            state["failed"] = True
+            raise OSError("the scratch folder could not be created")
+        return original(self, run_id)
+
+    svc.RunSupervisor._create_run_scratch_dir = _create_run_scratch_dir  # type: ignore[method-assign]
+    return state
+
+
+def _restore_scratch_folder(supervisor: Any) -> None:
+    """Undo the scratch-folder seam."""
+
+    svc.RunSupervisor._create_run_scratch_dir = _ORIGINAL_SCRATCH_DIR  # type: ignore[method-assign]
+
+
+def _idempotency_record(runs_root: Path, key: str) -> dict[str, Any]:
+    """The durable idempotency record of a key, as the product wrote it."""
+
+    digest = hashlib.sha256(f"create\0{key}".encode("utf-8")).hexdigest()
+    return _read_json_file(runs_root / ".idempotency" / f"create-{digest}.json")
+
+
+def test_a_relaunch_that_fails_before_the_spawn_releases_the_key_for_the_same_process(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    decoy: Any,
+    registry: Any,
+    handle: Any,
+) -> None:
+    """T1: the SAME live process retries after a one-shot scratch failure.
+
+    easybutt0n-176, review comment 8134414381 (point R1).  The relaunch of a
+    launcher-died run fails BEFORE any Popen -- the run's scratch folder
+    cannot be created, once.  Nothing was started.
+
+    The claim that the failing attempt won must be RELEASED by that failure,
+    because the claimer is this very process: the claim is honoured while
+    its claimer is alive, and the claimer is the long-lived service that has
+    to serve the next retry.  Without the release the next retry answered
+    BUSY, replayed the failed result and wrote it as "completed" -- the key
+    was spent for ever and no worker ever ran.
+
+    The retry is made by the SAME live process, and it must start exactly
+    ONE worker under the SAME run id.
+    """
+
+    marker = "lh-test-worker-%s" % uuid.uuid4().hex
+    registry.marker = marker
+    run_id = "176c11p"
+    key = "176-c11-p"
+
+    supervisor = _second_supervisor(handle, runs_root, workspace, marker)
+    _kill_in_creating_and_poll_status(
+        tmp_path, runs_root, workspace, run_id, key, marker, registry, supervisor
+    )
+    assert not _workers(marker), "the poll must not start a worker"
+    _release_orphaned_workspace_marker(runs_root, decoy.pid)
+
+    # The relaunch fails BEFORE any Popen: the scratch folder cannot be
+    # created ONCE.
+    state = _fail_the_scratch_folder_once(supervisor)
+    try:
+        with pytest.raises(Exception) as failure:
+            supervisor.create_run(
+                task="sleep a while",
+                agent="codex",
+                workspace=str(workspace),
+                run_id=run_id,
+                idempotency_key=key,
+                max_rounds=1,
+            )
+    finally:
+        _restore_scratch_folder(supervisor)
+    assert state["failed"], "the scratch folder really failed once"
+    assert not _workers(marker), "a failed relaunch starts no worker"
+
+    status = _read_json_file(runs_root / run_id / "control" / "status.json")
+    assert status.get("failure_reason") == svc.LAUNCHER_DIED_FAILURE_REASON, (
+        "a failure before any Popen records the launcher-died reason, got %r"
+        % (status.get("failure_reason"),)
+    )
+
+    # The claim was released by the failure: the three claim fields are gone
+    # and the release marker is there.
+    owner = _read_owner(runs_root, run_id)
+    assert "launch_claimed_by_pid" not in owner, (
+        "the pre-Popen failure releases the claim, got %r"
+        % (owner.get("launch_claimed_by_pid"),)
+    )
+    assert "launch_claimed_by_start_identity" not in owner, owner
+    assert "launch_claimed_at" not in owner, owner
+    assert owner.get("launch_released_at"), "the failure records the release"
+
+    # The failing call wrote NO completed idempotency result for the key.
+    record = _idempotency_record(runs_root, key)
+    assert record.get("state") != "completed", (
+        "a launch that spawned nothing must not be recorded as completed, got %r"
+        % (record.get("state"),)
+    )
+
+    # The SAME live process retries: it must start exactly ONE worker under
+    # the SAME run id.
+    created = supervisor.create_run(
+        task="sleep a while",
+        agent="codex",
+        workspace=str(workspace),
+        run_id=run_id,
+        idempotency_key=key,
+        max_rounds=1,
+    )
+    worker_pid = _track_supervisor_worker(supervisor, run_id, registry)
+    handle.track_worker(worker_pid)
+    assert created["id"] == run_id, (
+        f"the retry uses the SAME run id, got {created.get('id')!r}"
+    )
+
+    workers = _workers(marker)
+    assert len(workers) == 1, f"exactly one worker, got {workers}"
+    registry.end(workers)
+    assert not _workers(marker), "the test ended every worker it started"
+
+
+def test_a_relaunch_that_fails_before_the_spawn_releases_the_key_for_a_second_process(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    decoy: Any,
+    registry: Any,
+    handle: Any,
+) -> None:
+    """T2: a SECOND process retries while the first one still lives.
+
+    easybutt0n-176, review comment 8134414381 (point R1).  The same hole as
+    T1, seen from the other side: the retry does not come from the process
+    that failed, it comes from ANOTHER process while the first one is still
+    alive.
+
+    That is the case the claim's liveness check used to make fatal.  The
+    first process won the claim and then failed before any Popen; it is
+    still alive (it is the service), so the claim is "held by a live
+    claimer" -- and the second process's retry answered BUSY, replayed the
+    failed result and wrote it as "completed".  The key was spent for ever
+    and no worker ever ran.
+
+    The failure releases the claim, so the second process's retry starts
+    exactly ONE worker under the SAME run id.
+    """
+
+    marker = "lh-test-worker-%s" % uuid.uuid4().hex
+    registry.marker = marker
+    run_id = "176c11q"
+    key = "176-c11-q"
+
+    supervisor = _second_supervisor(handle, runs_root, workspace, marker)
+    _kill_in_creating_and_poll_status(
+        tmp_path, runs_root, workspace, run_id, key, marker, registry, supervisor
+    )
+    assert not _workers(marker), "the poll must not start a worker"
+    _release_orphaned_workspace_marker(runs_root, decoy.pid)
+
+    # The relaunch fails BEFORE any Popen: the scratch folder cannot be
+    # created ONCE.  The process that fails is STILL ALIVE afterwards: it
+    # is the supervisor that is still running this test.
+    state = _fail_the_scratch_folder_once(supervisor)
+    try:
+        with pytest.raises(Exception):
+            supervisor.create_run(
+                task="sleep a while",
+                agent="codex",
+                workspace=str(workspace),
+                run_id=run_id,
+                idempotency_key=key,
+                max_rounds=1,
+            )
+    finally:
+        _restore_scratch_folder(supervisor)
+    assert state["failed"], "the scratch folder really failed once"
+    assert not _workers(marker), "a failed relaunch starts no worker"
+    assert _alive(os.getpid()), "the failing process is still alive"
+
+    # The claim was released by the failure.
+    owner = _read_owner(runs_root, run_id)
+    assert "launch_claimed_by_pid" not in owner, (
+        "the pre-Popen failure releases the claim, got %r"
+        % (owner.get("launch_claimed_by_pid"),)
+    )
+    assert owner.get("launch_released_at"), "the failure records the release"
+
+    # The failing call wrote NO completed idempotency result for the key.
+    record = _idempotency_record(runs_root, key)
+    assert record.get("state") != "completed", (
+        "a launch that spawned nothing must not be recorded as completed, got %r"
+        % (record.get("state"),)
+    )
+
+    # A SECOND process retries the same key, while the first one still lives.
+    racer = _start_retry_racer(
+        tmp_path, runs_root, workspace, run_id, key, marker, registry
+    )
+    report = racer.wait(timeout=TEST_TIMEOUT)
+    assert racer.succeeded, f"the second process's retry failed: {report}"
+    assert racer.run_id == run_id, (
+        f"the retry uses the SAME run id, got {racer.run_id!r}"
+    )
+
+    workers = _workers(marker)
+    assert len(workers) == 1, f"exactly one worker, got {workers}"
+    registry.end(workers)
+    assert not _workers(marker), "the test ended every worker it started"
+
+
+def test_a_retry_while_a_relaunch_is_in_flight_is_refused_and_the_key_still_works(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    decoy: Any,
+    registry: Any,
+    handle: Any,
+) -> None:
+    """T3: a retry DURING an in-flight relaunch is refused, key still works.
+
+    easybutt0n-176, review comment 8134414381 (point R1).  The last case:
+    the relaunch of a launcher-died run wins the claim and is REALLY in
+    flight -- it is a live process that has the claim and is about to spawn
+    a worker.
+
+    A retry that arrives in that window must be REFUSED.  It must not
+    replay the failed result and it must not write "completed" for the key:
+    the in-flight launch may still fail before it spawns anything, and then
+    the key would be needed again -- a spent key would be lost for ever.
+
+    After the in-flight relaunch ends, the key must STILL work: the same key
+    starts exactly ONE worker under the SAME run id.
+    """
+
+    marker = "lh-test-worker-%s" % uuid.uuid4().hex
+    registry.marker = marker
+    run_id = "176c11r"
+    key = "176-c11-r"
+
+    supervisor = _second_supervisor(handle, runs_root, workspace, marker)
+    _kill_in_creating_and_poll_status(
+        tmp_path, runs_root, workspace, run_id, key, marker, registry, supervisor
+    )
+    assert not _workers(marker), "the poll must not start a worker"
+    _release_orphaned_workspace_marker(runs_root, decoy.pid)
+
+    # The relaunch WINS the claim and is then held there: it is a live
+    # process with the claim, about to start the launch transaction.
+    #
+    # The "hold" hook is used rather than the "claim" hook on purpose.  A
+    # claim taken INSIDE create_run also holds the cross-process
+    # supervisor lock, so a retry would wait for the lock instead of
+    # getting an answer -- the retry would then be answered by whatever
+    # the relaunch left behind, not by the launch rule.  The "hold" hook
+    # takes the claim with the real method and then stays alive OUTSIDE
+    # any transaction, so the retry really does get the rule's answer.
+    relauncher, _reached, _report = _start_relauncher(
+        tmp_path, runs_root, workspace, run_id, key, "hold", marker, registry
+    )
+    owner = _read_owner(runs_root, run_id)
+    assert str(owner.get("launch_claimed_by_pid") or ""), "the relauncher holds the claim"
+    assert _alive(relauncher.pid), "the relauncher is really in flight"
+
+    # A retry arrives WHILE the relaunch is in flight.  It is refused.
+    racer = _start_retry_racer(
+        tmp_path, runs_root, workspace, run_id, key, marker, registry
+    )
+    report = racer.wait(timeout=TEST_TIMEOUT)
+    assert not racer.succeeded, (
+        "a retry during an in-flight relaunch must be refused, got %r" % (report,)
+    )
+    assert "is being launched again under this key" in racer.message, racer.message
+    assert run_id in racer.message, racer.message
+    assert not _workers(marker), "a refused retry starts no worker"
+
+    # The refusal wrote NOTHING as "completed" for the key: the in-flight
+    # launch may still fail, and then the key is needed again.
+    record = _idempotency_record(runs_root, key)
+    assert record.get("state") != "completed", (
+        "a refused retry must not record a completed result for the key, got %r"
+        % (record.get("state"),)
+    )
+
+    # The in-flight relaunch ends.  The key STILL works: it starts exactly
+    # ONE worker under the SAME run id.
+    relauncher.kill()
+    registry.forget(relauncher.pid)
+    try:
+        relauncher.proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+        raise AssertionError("the relauncher was not reaped") from None
+
+    created = supervisor.create_run(
+        task="sleep a while",
+        agent="codex",
+        workspace=str(workspace),
+        run_id=run_id,
+        idempotency_key=key,
+        max_rounds=1,
+    )
+    worker_pid = _track_supervisor_worker(supervisor, run_id, registry)
+    handle.track_worker(worker_pid)
+    assert created["id"] == run_id, (
+        f"the retry uses the SAME run id, got {created.get('id')!r}"
+    )
+
+    workers = _workers(marker)
+    assert len(workers) == 1, f"exactly one worker, got {workers}"
+    registry.end(workers)
+    assert not _workers(marker), "the test ended every worker it started"
+
+
+def test_a_refused_launch_that_spawned_nothing_does_not_complete_the_key(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    registry: Any,
+    handle: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T4 (FIX 3): a launch that spawned NOTHING must not complete the key.
+
+    easybutt0n-176, review comment 8134414381 (point R1, FIX 3).  The third
+    fix, on its own: a launch that started NO worker must not be recorded as
+    a COMPLETED idempotency result for its key.
+
+    A completed result is replayed verbatim by every later retry of that
+    key.  So a completed record for a launch that never started anything
+    spends the key for ever: the retry hands back the failed record
+    instead of trying again, and no worker ever runs.
+
+    The refusal used here is the PRODUCT's own: the launch is refused
+    because the agent has no worker on this node, so ``create_run``
+    refuses it, writes the refusal into the run record and RETURNS -- it
+    does not raise, and it starts nothing.  The refusal itself is the real
+    one, end to end.
+
+    The one thing stubbed is the PATH resolution -- "is the agent's CLI
+    installed on this node?" -- which is a HOST question.  The repository's
+    own suite-wide fixture stubs exactly this (``tests/conftest.py`` makes
+    every agent look installed, so a developer box without the CLIs does
+    not refuse every run); this test asks the other question back.  The
+    refusal LOGIC is never stubbed.
+    """
+
+    from lh_harness import agent_registry
+
+    marker = "lh-test-worker-%s" % uuid.uuid4().hex
+    registry.marker = marker
+    run_id = "176c11s"
+    key = "176-c11-s"
+
+    supervisor = _second_supervisor(handle, runs_root, workspace, marker)
+
+    # The agent has no worker on this node, so the launch is refused by
+    # the product itself and NOTHING is spawned.
+    monkeypatch.setattr(agent_registry, "resolve_agent_binary", lambda binary: None)
+    result = supervisor.create_run(
+        task="sleep a while",
+        agent="codex",
+        role_configs={"manager": {"agent": "codex"}},
+        workspace=str(workspace),
+        run_id=run_id,
+        idempotency_key=key,
+        max_rounds=1,
+    )
+    assert result.get("launch_refused"), f"the launch was expected to be refused: {result!r}"
+    assert result.get("status") == "failed", result
+    assert not _workers(marker), "a refused launch starts no worker"
+
+    # The refused launch spawned nothing, so it must NOT be recorded as a
+    # completed idempotency result for the key.
+    record = _idempotency_record(runs_root, key)
+    assert record.get("state") != "completed", (
+        "a launch that spawned nothing must not be recorded as completed, got %r"
+        % (record.get("state"),)
+    )
+    assert not isinstance(record.get("result"), dict), (
+        "a launch that spawned nothing must not record a result, got %r"
+        % (record.get("result"),)
+    )
+    registry.end_all()
+    assert not _workers(marker), "the test ended every worker it started"
+
+
+def test_a_reserved_run_with_a_live_launcher_refuses_with_the_under_this_key_sentence(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    decoy: Any,
+    registry: Any,
+    handle: Any,
+) -> None:
+    """T5 (FIX 1): the reserved-run path refuses with the key's sentence.
+
+    easybutt0n-176, review comment 8134414381 (point R1, FIX 1), second
+    site.  R1 asks for the BUSY refusal in BOTH ``_create_run_once`` and
+    ``_create_run_once_reserved``.  This test drives the second one.
+
+    The case: the run is RESERVED (the idempotency record says "creating"
+    and the run directory exists), its status is still ACTIVE, and the
+    reservation names a launcher that is genuinely ALIVE.  The launch is
+    therefore in flight, and the retry must refuse.
+
+    It must refuse with the sentence that names the run and says it is being
+    launched again UNDER THIS KEY -- not with the generic "run already
+    exists", which told the caller nothing about the key and let the key be
+    given up on.
+    """
+
+    marker = "lh-test-worker-%s" % uuid.uuid4().hex
+    registry.marker = marker
+    run_id = "176c11t"
+    key = "176-c11-t"
+
+    supervisor = _second_supervisor(handle, runs_root, workspace, marker)
+
+    # The run is reserved: the idempotency record is in the "creating"
+    # state and names the run id, and the run directory exists with an
+    # ACTIVE status.
+    # The fingerprint is the product's own: the request payload hashed the
+    # way ``create_run`` hashes it.  The record must carry the SAME
+    # fingerprint, or the retry is refused as a different request.
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            {
+                "task": "sleep a while",
+                "agent": "codex",
+                "model": None,
+                "role_configs": None,
+                "workspace": str(workspace),
+                "max_rounds": 1,
+                "prompt_language": "en",
+                "run_id": run_id,
+                "reasoning_effort": None,
+                "mcp_profile": None,
+                "allow_auditor_write_mcp": False,
+                "youtrack_issue_id": None,
+                "base_check": None,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()
+    digest = hashlib.sha256(f"create\0{key}".encode("utf-8")).hexdigest()
+    record_path = runs_root / ".idempotency" / f"create-{digest}.json"
+    record_path.parent.mkdir(parents=True, exist_ok=True)
+    record_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "operation": "create",
+                "key": key,
+                "fingerprint": fingerprint,
+                "run_id": run_id,
+                "state": "creating",
+                "created_at": time.time(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    run_dir = runs_root / run_id
+    (run_dir / "control").mkdir(parents=True, exist_ok=True)
+    (run_dir / "tmp").mkdir(parents=True, exist_ok=True)
+    # The reservation names a launcher that is REALLY alive, and the status
+    # is still ACTIVE: the launch is in flight.
+    owner = {
+        "run_id": run_id,
+        "state": svc.LAUNCH_STATE_CREATING,
+        "launcher_pid": decoy.pid,
+        "launcher_start_identity": svc._pid_start_identity(decoy.pid),
+        "idempotency_fingerprint": fingerprint,
+        "started_at": time.time(),
+        "task": "sleep a while",
+        "agent": "codex",
+        "workspace": str(workspace),
+    }
+    _write_owner(runs_root, run_id, owner)
+    (run_dir / "control" / "status.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "status": "creating",
+                "alive": False,
+                "started_at": time.time(),
+                "workspace": str(workspace),
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _alive(decoy.pid), "the named launcher is really alive"
+
+    # The retry of the reserved key is REFUSED, with the sentence that names
+    # the run and says it is being launched again under this key.
+    with pytest.raises(svc.IdempotencyConflict) as refusal:
+        supervisor.create_run(
+            task="sleep a while",
+            agent="codex",
+            workspace=str(workspace),
+            run_id=run_id,
+            idempotency_key=key,
+            max_rounds=1,
+        )
+    message = str(refusal.value)
+    assert "is being launched again under this key" in message, message
+    assert run_id in message, message
+    assert not _workers(marker), "a refused retry starts no worker"
+
+    # Nothing was written as "completed" for the key: the in-flight launch
+    # may still fail, and then the key is needed again.
+    record = _idempotency_record(runs_root, key)
+    assert record.get("state") != "completed", (
+        "a refused retry must not record a completed result for the key, got %r"
+        % (record.get("state"),)
+    )
+    registry.end_all()
+    assert not _workers(marker), "the test ended every worker it started"
+
+
+def test_the_reserved_run_path_itself_refuses_with_the_under_this_key_sentence(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    decoy: Any,
+    registry: Any,
+    handle: Any,
+) -> None:
+    """T6 (FIX 1): the RESERVED-run path refuses with the key's sentence.
+
+    easybutt0n-176, review comment 8134414381 (point R1, FIX 1), third
+    site.  R1 asks for the BUSY refusal in both ``_create_run_once`` and
+    ``_create_run_once_reserved``.  This test drives the SECOND one
+    directly.
+
+    The case: the run directory already exists and is being RECOVERED (the
+    reservation was persisted before the caller crashed), its status is
+    still ACTIVE, and the reservation names a launcher that is genuinely
+    ALIVE.  The launch is in flight, so the recovery must refuse -- with the
+    sentence that names the run and says it is being launched again UNDER
+    THIS KEY, not with the generic "run already exists".
+
+    The generic error told the caller nothing about the key, and the caller
+    could treat it as a plain "already exists" and give up on the key for
+    good.
+    """
+
+    marker = "lh-test-worker-%s" % uuid.uuid4().hex
+    registry.marker = marker
+    run_id = "176c11u"
+    key = "176-c11-u"
+
+    supervisor = _second_supervisor(handle, runs_root, workspace, marker)
+
+    # The idempotency record of the key is the RESERVATION: it is in the
+    # "creating" state, it names the run id and it carries the product's own
+    # fingerprint for this request.
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            {
+                "task": "sleep a while",
+                "agent": "codex",
+                "model": None,
+                "role_configs": None,
+                "workspace": str(workspace),
+                "max_rounds": 1,
+                "prompt_language": "en",
+                "run_id": run_id,
+                "reasoning_effort": None,
+                "mcp_profile": None,
+                "allow_auditor_write_mcp": False,
+                "youtrack_issue_id": None,
+                "base_check": None,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()
+    digest = hashlib.sha256(f"create\0{key}".encode("utf-8")).hexdigest()
+    record_path = runs_root / ".idempotency" / f"create-{digest}.json"
+    record_path.parent.mkdir(parents=True, exist_ok=True)
+    record_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "operation": "create",
+                "key": key,
+                "fingerprint": fingerprint,
+                "run_id": run_id,
+                "state": "creating",
+                "created_at": time.time(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # The run directory exists, with an ACTIVE status and a reservation that
+    # names a launcher that is REALLY alive.
+    run_dir = runs_root / run_id
+    (run_dir / "control").mkdir(parents=True, exist_ok=True)
+    (run_dir / "tmp").mkdir(parents=True, exist_ok=True)
+    _write_owner(
+        runs_root,
+        run_id,
+        {
+            "run_id": run_id,
+            "state": svc.LAUNCH_STATE_CREATING,
+            "launcher_pid": decoy.pid,
+            "launcher_start_identity": svc._pid_start_identity(decoy.pid),
+            "idempotency_fingerprint": fingerprint,
+            "started_at": time.time(),
+            "task": "sleep a while",
+            "agent": "codex",
+            "workspace": str(workspace),
+        },
+    )
+    (run_dir / "control" / "status.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "status": "creating",
+                "alive": False,
+                "started_at": time.time(),
+                "workspace": str(workspace),
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _alive(decoy.pid), "the named launcher is really alive"
+
+    with pytest.raises(svc.IdempotencyConflict) as refusal:
+        supervisor.create_run(
+            task="sleep a while",
+            agent="codex",
+            workspace=str(workspace),
+            run_id=run_id,
+            idempotency_key=key,
+            max_rounds=1,
+            _recover_reservation=True,
+        )
+    message = str(refusal.value)
+    assert "is being launched again under this key" in message, message
+    assert run_id in message, message
+    assert not _workers(marker), "a refused retry starts no worker"
+    registry.end_all()
+    assert not _workers(marker), "the test ended every worker it started"
+
+
+def test_the_reserved_run_transaction_itself_refuses_a_live_launcher(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    decoy: Any,
+    registry: Any,
+    handle: Any,
+) -> None:
+    """T7 (FIX 1): the RESERVED-RUN TRANSACTION refuses a live launcher.
+
+    easybutt0n-176, review comment 8134414381 (point R1, FIX 1), the second
+    named site, at its own level.
+
+    R1 asks for the BUSY refusal in both ``_create_run_once`` and
+    ``_create_run_once_reserved``.  The public entry point reaches the
+    ``_create_run_once`` site first, so the ``_create_run_once_reserved``
+    site is a DEFENCE-IN-DEPTH one: it is the last gate of the launch
+    transaction, and it is the gate that decides when the transaction
+    recovers an existing reservation.
+
+    This test drives that gate directly, with the arguments the product
+    itself passes, so the site R1 names is really exercised: the run
+    directory exists, its status is ACTIVE, and the reservation names a
+    launcher that is genuinely ALIVE.  The launch is in flight, so the
+    transaction must refuse with the sentence that names the run and says it
+    is being launched again UNDER THIS KEY -- not with the generic "run
+    already exists", which told the caller nothing about the key.
+    """
+
+    marker = "lh-test-worker-%s" % uuid.uuid4().hex
+    registry.marker = marker
+    run_id = "176c11v"
+
+    supervisor = _second_supervisor(handle, runs_root, workspace, marker)
+
+    # The run directory exists, with an ACTIVE status and a reservation that
+    # names a launcher that is REALLY alive.
+    run_dir = runs_root / run_id
+    (run_dir / "control").mkdir(parents=True, exist_ok=True)
+    (run_dir / "tmp").mkdir(parents=True, exist_ok=True)
+    _write_owner(
+        runs_root,
+        run_id,
+        {
+            "run_id": run_id,
+            "state": svc.LAUNCH_STATE_CREATING,
+            "launcher_pid": decoy.pid,
+            "launcher_start_identity": svc._pid_start_identity(decoy.pid),
+            "started_at": time.time(),
+            "task": "sleep a while",
+            "agent": "codex",
+            "workspace": str(workspace),
+        },
+    )
+    (run_dir / "control" / "status.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "status": "creating",
+                "alive": False,
+                "started_at": time.time(),
+                "workspace": str(workspace),
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _alive(decoy.pid), "the named launcher is really alive"
+
+    with pytest.raises(svc.IdempotencyConflict) as refusal:
+        supervisor._create_run_once_reserved(
+            task="sleep a while",
+            agent="codex",
+            model=None,
+            role_configs=None,
+            resolved_role_configs={},
+            workspace_path=workspace,
+            max_rounds=1,
+            prompt_language="en",
+            run_id=run_id,
+            run_dir=run_dir,
+            reasoning_effort=None,
+            mcp_profile=None,
+            base_check=None,
+            workspace_base_mode=None,
+            workspace_base_summary=None,
+            youtrack_issue_id=None,
+            _recover_reservation=True,
+            _idempotency_fingerprint=None,
+        )
+    message = str(refusal.value)
+    assert "is being launched again under this key" in message, message
+    assert run_id in message, message
+    assert not _workers(marker), "a refused retry starts no worker"
     registry.end_all()
     assert not _workers(marker), "the test ended every worker it started"

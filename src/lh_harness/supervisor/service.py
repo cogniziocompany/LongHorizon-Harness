@@ -943,6 +943,15 @@ def decide_launch_state_for_terminal_run(
       decided from the OWNER STATE, read here, not from anything the caller
       remembered to pass in.
 
+    easybutt0n-176, review comment 8134414381 (point R1, FIX 2) adds ONE
+    more case, checked BEFORE the launcher liveness: a claim that was
+    RELEASED (``launch_released_at``).  The claimer released it in the
+    owner write that recorded a failure BEFORE any Popen, so nothing was
+    started -- and the claimer may well still be alive, because the
+    claimer is often the long-lived service itself.  A live launcher whose
+    claim was released is therefore NOT BUSY: it is a launcher that already
+    failed before it spawned anything, and the key must stay usable.
+
     In that case the answer is NOTHING_SPAWNED and the SAME run id may be
     launched again, exactly once.  Every other terminal result keeps today's
     behaviour: the retry replays it.
@@ -974,6 +983,33 @@ def decide_launch_state_for_terminal_run(
         # A worker DID exist.  Never relaunch: replay the result.
         return LAUNCH_LEGACY_REFUSE, "request is already being created"
 
+    # easybutt0n-176, review comment 8134414381 (point R1, FIX 2): a claim
+    # that was RELEASED is not a claim any more.  The claimer released it in
+    # the very owner write that recorded a failure BEFORE any Popen -- so
+    # the claimer itself may still be alive (it is the long-lived service),
+    # and the launcher-died reason says plainly that NOTHING was started.
+    #
+    # The release is therefore checked BEFORE the launcher liveness: a live
+    # launcher whose claim was released is NOT a BUSY launch, it is a
+    # launcher that already failed before it spawned anything.  Without this
+    # the key would be blocked for ever by the very process that has to
+    # serve the next retry.
+    #
+    # The release is only honoured together with the launcher-died reason
+    # (checked above), the state "creating" and the absence of a durable
+    # worker pid (checked above) -- so a released claim never turns a run
+    # that may have a worker into a relaunch.
+    if owner.get("launch_released_at"):
+        if str(owner.get("state") or "") != LAUNCH_STATE_CREATING:
+            # A released claim in any other state: the files do not say
+            # what happened.  Refuse rather than guess.
+            return LAUNCH_LEGACY_REFUSE, "request is already being created"
+        return (
+            LAUNCH_NOTHING_SPAWNED,
+            "the launcher released the claim before it spawned a worker, "
+            "so nothing was started",
+        )
+
     # The owner still has to name a launcher, and that launcher must be gone.
     # A live launcher is BUSY; a reservation without the launcher fields is
     # an old record and is refused without a guess.
@@ -1000,6 +1036,43 @@ def decide_launch_state_for_terminal_run(
         LAUNCH_NOTHING_SPAWNED,
         "the launcher died before it spawned a worker, so nothing was started",
     )
+
+
+def _launch_result_started_a_worker(result: Any) -> bool:
+    """Did this launch result start a worker process?
+
+    easybutt0n-176, review comment 8134414381 (point R1, FIX 3).  A launch
+    that started nothing -- a refused launch, a launch refused because the
+    agent has no worker on this node -- must NOT be recorded as a COMPLETED
+    idempotency result for its key.  A completed result is replayed
+    verbatim by every later retry of that key, so recording one for a launch
+    that never started a worker spends the key for ever.
+
+    The answer comes from the result itself: a launch that started a
+    worker carries that worker's pid, both at the top level and in the
+    owner record it promoted.  A launch that started nothing carries
+    neither, and its own ``launch_refused`` marker says so outright.
+    """
+
+    if not isinstance(result, dict):
+        return False
+    if result.get("launch_refused"):
+        # The product said so outright: nothing was launched.
+        return False
+    owner = result.get("owner")
+    owner_pid = 0
+    if isinstance(owner, dict):
+        try:
+            owner_pid = int(owner.get("pid", 0) or 0)
+        except (TypeError, ValueError):
+            owner_pid = 0
+    if owner_pid > 0:
+        return True
+    try:
+        result_pid = int(result.get("pid", 0) or 0)
+    except (TypeError, ValueError):
+        result_pid = 0
+    return result_pid > 0
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -1671,6 +1744,13 @@ class RunSupervisor:
                     "launch_claimed_by_pid": claimer_pid,
                     "launch_claimed_by_start_identity": claimer_identity,
                     "launch_claimed_at": time.time(),
+                    # easybutt0n-176, review comment 8134414381 (point R1,
+                    # FIX 2): a PREVIOUS release marker is dropped by the
+                    # claim that takes over.  The release belonged to the
+                    # claim that failed before it spawned; this claim is a
+                    # NEW attempt, and it must not look like a released
+                    # one.
+                    "launch_released_at": None,
                 }
             return {
                 **current,
@@ -1680,6 +1760,11 @@ class RunSupervisor:
                 "launch_claimed_by_pid": claimer_pid,
                 "launch_claimed_by_start_identity": claimer_identity,
                 "launch_claimed_at": time.time(),
+                # easybutt0n-176, review comment 8134414381 (point R1,
+                # FIX 2): the same here -- a claim that takes over a
+                # released record drops the release marker, so the release
+                # is read as the history it is and not as a permanent flag.
+                "launch_released_at": None,
             }
 
         updated = bus.update_owner(_update)
@@ -3034,6 +3119,23 @@ class RunSupervisor:
                             # replayed either -- replaying it would hand back
                             # a run that may still be alive.
                             raise IdempotencyConflict(terminal_reason)
+                        elif terminal_decision == LAUNCH_BUSY:
+                            # easybutt0n-176, review comment 8134414381
+                            # (point R1, FIX 1): the launch is STILL IN
+                            # FLIGHT -- a live launcher holds the claim and
+                            # is about to spawn a worker.  The retry refuses.
+                            #
+                            # It must NOT fall through to the replay below:
+                            # replaying the failed result would hand back a
+                            # run that is being launched RIGHT NOW, and
+                            # writing the replay as "completed" would spend
+                            # the key for ever -- the key would be spent even
+                            # though the in-flight launch may still fail and
+                            # the key would then be needed again.
+                            raise IdempotencyConflict(
+                                "request is already being created: run "
+                                f"{reserved_run_id} is being launched again under this key"
+                            )
                         else:
                             recovered = self._existing_run_result(
                                 reserved_run_id,
@@ -3076,6 +3178,21 @@ class RunSupervisor:
                                     )
                                 elif decision == LAUNCH_UNKNOWN:
                                     raise IdempotencyConflict(reason)
+                                elif decision == LAUNCH_BUSY:
+                                    # easybutt0n-176, review comment 8134414381
+                                    # (point R1, FIX 1): the launch is STILL IN
+                                    # FLIGHT, so the retry refuses -- and it
+                                    # refuses with the sentence that says the
+                                    # run is being launched again under this
+                                    # key, not with the generic "already being
+                                    # created".  The failed result is NOT
+                                    # replayed and nothing is written as
+                                    # "completed": the key must stay usable
+                                    # when the in-flight launch fails.
+                                    raise IdempotencyConflict(
+                                        "request is already being created: run "
+                                        f"{reserved_run_id} is being launched again under this key"
+                                    )
                                 else:
                                     raise IdempotencyConflict(reason)
                 else:
@@ -3124,20 +3241,47 @@ class RunSupervisor:
                 on_finish=on_finish,
                 result_files=result_files,
             )
-            self._write_idempotency(
-                path,
-                {
-                    "schema_version": 1,
-                    "operation": "create",
-                    "key": key,
-                    "fingerprint": fingerprint,
-                    "run_id": reserved_run_id,
-                    "state": "completed",
-                    "result": created,
-                    "created_at": time.time(),
-                    "completed_at": time.time(),
-                },
-            )
+            # easybutt0n-176, review comment 8134414381 (point R1, FIX 3):
+            # a launch that spawned NOTHING must not be recorded as a
+            # COMPLETED idempotency result for this key.  A completed
+            # result is replayed verbatim by every later retry of the key,
+            # so recording one for a launch that never started a worker
+            # spends the key for ever: the retry would hand back the failed
+            # record instead of trying again.
+            #
+            # The launch transaction says whether anything was spawned: a
+            # result that carries no worker pid and no run id of a started
+            # worker is a refusal, not a launch.  Such a result is recorded
+            # as a FAILED reservation, which keeps the key retryable for
+            # the same run id.
+            if _launch_result_started_a_worker(created):
+                self._write_idempotency(
+                    path,
+                    {
+                        "schema_version": 1,
+                        "operation": "create",
+                        "key": key,
+                        "fingerprint": fingerprint,
+                        "run_id": reserved_run_id,
+                        "state": "completed",
+                        "result": created,
+                        "created_at": time.time(),
+                        "completed_at": time.time(),
+                    },
+                )
+            else:
+                self._write_idempotency(
+                    path,
+                    {
+                        "schema_version": 1,
+                        "operation": "create",
+                        "key": key,
+                        "fingerprint": fingerprint,
+                        "run_id": reserved_run_id,
+                        "state": "creating",
+                        "created_at": time.time(),
+                    },
+                )
             return created
 
     def _create_run_once(
@@ -3276,6 +3420,13 @@ class RunSupervisor:
         workspace_path = self._resolve_workspace(str(workspace_path))
         # Atomic directory creation prevents two API processes from accepting
         # the same explicit run id and overwriting each other's owner/worker.
+        #
+        # easybutt0n-176, review comment 8134414381 (point R1, FIX 2): the
+        # owner of an EXISTING run dir is read here, before the mkdir, so
+        # the reservation can carry the CLAIM it is answering.  For a FRESH
+        # run dir there is no claim and these stay empty.
+        existing_owner: dict[str, Any] = {}
+        existing_status: dict[str, Any] = {}
         try:
             run_dir.mkdir(parents=True, exist_ok=False)
         except FileExistsError:
@@ -3326,6 +3477,23 @@ class RunSupervisor:
                     )
                 elif decision == LAUNCH_UNKNOWN:
                     raise ValueError(reason) from None
+                elif decision == LAUNCH_BUSY:
+                    # easybutt0n-176, review comment 8134414381 (point R1,
+                    # FIX 1): the launch is STILL IN FLIGHT -- a live
+                    # launcher holds the claim and is about to spawn a
+                    # worker.  The caller must be told the run is being
+                    # LAUNCHED AGAIN UNDER THIS KEY, so it refuses as a
+                    # conflict rather than as "the run already exists".
+                    #
+                    # The generic ValueError used to be raised here told
+                    # the caller nothing about WHY the run was not
+                    # started, and it did not name the key.  Worse, the
+                    # caller could treat it as a plain "already exists"
+                    # and give up on the key for good.
+                    raise IdempotencyConflict(
+                        "request is already being created: run "
+                        f"{run_id} is being launched again under this key"
+                    ) from None
                 else:
                     raise ValueError(f"run already exists: {run_id}") from None
         # A recovered reservation is still untrusted filesystem state.  Do not
@@ -3438,6 +3606,19 @@ class RunSupervisor:
             reservation["on_finish"] = on_finish.strip()
         if isinstance(result_files, (list, tuple)) and result_files:
             reservation["result_files"] = [str(item) for item in result_files]
+        # easybutt0n-176, review comment 8134414381 (point R1, FIX 2): the
+        # CLAIM this launch is answering travels with the reservation, so
+        # the owner write that records a failure BEFORE any Popen can
+        # RELEASE it in the SAME atomic write: the three claim fields go
+        # and ``launch_released_at`` comes.  The fields are carried only
+        # when the run really had a claim, so a fresh launch's owner record
+        # is unchanged.
+        if existing_owner.get("launch_claimed_by_pid"):
+            reservation["launch_claimed_by_pid"] = existing_owner.get("launch_claimed_by_pid")
+            reservation["launch_claimed_by_start_identity"] = existing_owner.get(
+                "launch_claimed_by_start_identity"
+            )
+            reservation["launch_claimed_at"] = existing_owner.get("launch_claimed_at")
         # Pre-spawn agent check (easybutt0n-238 B): a role whose agent has no
         # worker installed on THIS node cannot be driven here at all.  The
         # worker used to start anyway, fail to spawn the agent, and die with a
@@ -3603,6 +3784,34 @@ class RunSupervisor:
                 if bool(reservation.get("launcher_died_relaunch"))
                 else f"worker could not be launched: no run scratch directory ({exc})"
             )
+            # easybutt0n-176, review comment 8134414381 (point R1, FIX 2):
+            # this failure is BEFORE any Popen, so NOTHING was started, and
+            # the CLAIM this launch was answering must be RELEASED here.  A
+            # claim that is not released keeps the key for ever: the
+            # claimer is often the long-lived service, so the claim stays
+            # "held by a live process" and every later retry is refused as
+            # BUSY -- the key is spent even though nothing ever ran.
+            #
+            # The release is ONE atomic owner write: the three claim fields
+            # go, ``launch_released_at`` comes.  The claim fields are
+            # removed (not blanked) so a reader cannot mistake a released
+            # claim for a live one.
+            released_owner = {
+                **bus.read_owner(),
+                **reservation,
+                "state": LAUNCH_STATE_CREATING,
+            }
+            released_owner.pop("launch_claimed_by_pid", None)
+            released_owner.pop("launch_claimed_by_start_identity", None)
+            released_owner.pop("launch_claimed_at", None)
+            released_owner["launch_released_at"] = time.time()
+            try:
+                bus.write_owner(released_owner)
+            except Exception:  # noqa: BLE001 - the failure must still be reported
+                logger.exception(
+                    "could not release the launch claim of run %s after a pre-spawn failure",
+                    run_id,
+                )
             bus.write_status({
                 **bus.read_status(),
                 "run_id": run_id,
