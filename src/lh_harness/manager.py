@@ -50,6 +50,10 @@ from .role_prompts import (
     format_management_history,
     parse_role_manager_next_step,
 )
+from .prompt_texts import (
+    LOST_EXECUTOR_RESTART_ANSWERS,
+    LOST_EXECUTOR_RESTART_QUESTION,
+)
 from .run_event_types import (
     CHECK_RESULT_EVENT,
     NOT_VERIFIED_STATE,
@@ -460,6 +464,10 @@ async def _run_impl(
         # its episode writes the canonical raw-trajectory file.
         _lost_retry_raw_name: str | None = None
         _lost_attempt_records: list[dict[str, Any]] = []
+        # easybutt0n-493 slice B1: the person's free text from this round's
+        # "ask" gate (a "start again" decision), added to the resumed executor's
+        # one lost-attempt section and nowhere else; empty everywhere else.
+        _ask_decision_text = ""
         if "manager_done" in restored_phases and "executor_done" not in restored_phases:
             # easybutt0n-493: DETECT/KEEP/RECORD any lost executor attempt of
             # THIS round BEFORE its ledger gains the new executor_role_start
@@ -879,6 +887,95 @@ async def _run_impl(
             language=config.prompt_language,
         )
 
+        # easybutt0n-493 slice B1, build points 3, 4 and 6: with the option
+        # "ask" a resumed round whose executor re-runs must not silently start
+        # it again.  A loss WITHOUT a recorded decision opens the human gate
+        # HERE -- BEFORE ``executor_role_start`` below is written -- and the
+        # person's decision is appended as a ``lost_executor_decision`` event.
+        # The trigger is "a loss without a decision", NOT "a loss found just
+        # now": a crash while the gate was open leaves the
+        # ``executor_episode_lost`` event standing with no decision, so the
+        # next resume asks again; a loss already decided is never asked twice;
+        # and a NEW loss in the same round is asked about, once, for itself.
+        if _lost_attempt_records and getattr(config, "on_lost_executor", "continue") == "ask":
+            pending = []
+            for record in _lost_attempt_records:
+                # A loss is pending when NO ``lost_executor_decision`` event
+                # names it.  The decision stores ``lost_event_ids`` (a list; the
+                # gate asks about every pending loss of the round in one gate),
+                # so the check reads that list -- a decided loss is never
+                # asked twice.
+                record_id = str(record.get("lost_event_id") or "")
+                decided = any(
+                    item.get("event") == "lost_executor_decision"
+                    and record_id in [str(value) for value in (item.get("lost_event_ids") or [])]
+                    for item in _read_events_for_loss_detection(events_path)
+                )
+                if not decided:
+                    pending.append(record)
+            if len(pending) > 1:
+                logger.error(
+                    "more than one lost executor attempt of round %s has no recorded decision; "
+                    "asking about them together rather than opening a second gate",
+                    round_index,
+                )
+            if pending:
+                loss_record_path = _lost_attempt_notice(_lost_attempt_records, round_dir)
+                question = LOST_EXECUTOR_RESTART_QUESTION[config.prompt_language].format(
+                    round=round_index,
+                    record=loss_record_path or LOST_EXECUTOR_RECORD_MISSING,
+                    tool_calls=sum(int(item.get("tool_calls") or 0) for item in pending),
+                )
+                answers = list(LOST_EXECUTOR_RESTART_ANSWERS[config.prompt_language])
+                # The person's free text arrives as the gate's ``instructions``;
+                # ``_human_gate`` also folds it into the carryover for a later
+                # manager round.  Build point 4 keeps it in the executor's one
+                # section and NOWHERE else, so the carryover side effect is
+                # undone below for this gate only.
+                _prev_carryover = gate.carryover_instructions
+                _prev_instruction_count = len(gate.operator_instructions)
+                stopped = await _human_gate(
+                    gate, "ask", round_index, current_task_state,
+                    question=question, answers=answers, stop_answer=answers[1],
+                )
+                # The decision event is appended BEFORE a stop break: a stopped
+                # run must still carry ``action: "stop"`` naming the loss it
+                # decided (build point 4).  Without a hook nothing answered the
+                # gate (``last_gate_decision`` stayed None) and NO decision is
+                # recorded -- that is what makes the next resume ask again
+                # (point 5); a ``needs_human_input`` ending must not look
+                # decided.
+                decision = gate.last_gate_decision
+                if decision is not None:
+                    continue_decision = decision.get("action") == "continue"
+                    _append_event(
+                        events_path,
+                        "lost_executor_decision",
+                        {
+                            "round": round_index,
+                            "lost_event_ids": [str(item.get("lost_event_id") or "") for item in pending],
+                            "action": "continue" if continue_decision else "stop",
+                        },
+                    )
+                    if continue_decision:
+                        _ask_decision_text = str(decision.get("instructions") or "").strip()
+                        if _picked_answer(decision) == answers[0]:
+                            # The offered answer itself is no note to pass on.
+                            _ask_decision_text = "\n".join(_ask_decision_text.splitlines()[:-1]).strip()
+                        if str(decision.get("instructions") or "").strip():
+                            # Keep the text out of the next manager prompt: it
+                            # belongs to this executor's one section, not to the
+                            # carryover a later manager round is built around.
+                            gate.carryover_instructions = _prev_carryover
+                            del gate.operator_instructions[_prev_instruction_count:]
+                if stopped:
+                    break
+                # A "start again" decision runs the executor exactly as slice A
+                # did: the kept record, the per-attempt names, the TELL notice --
+                # with the person's text added to its one section.  A stop ends
+                # the run the way every other stopped ask gate does: no executor
+                # starts, no effect is issued.
+
         # Task prompts receive the manager-maintained state plus only the
         # auditor reports explicitly referenced by the current subtask contract.
         # easybutt0n-493 point 4 (TELL): a resumed executor whose earlier
@@ -897,6 +994,7 @@ async def _run_impl(
             language=config.prompt_language,
             tool_hint=gateway_tool_hint,
             lost_attempt_record=_lost_attempt_notice(_lost_attempt_records, round_dir),
+            human_decision_text=_ask_decision_text or None,
         )
         _write_local(round_dir / "executor_prompt.txt", executor_prompt)
         await _write_remote_round_text(env, config, round_index, "executor_prompt.txt", executor_prompt)
@@ -1475,6 +1573,11 @@ class _GateContext:
     # ``basis`` the completion authority's ``verification`` record cites.
     check_result_ids: list[str] = field(default_factory=list)
     run_id: str = ""
+    # easybutt0n-493 slice B1: the decision dict the human hook returned to
+    # the LAST gate call (or None until one ran with a hook).  The "ask"
+    # lost-executor gate reads the person's free text back from it after a
+    # "continue"; every other gate caller ignores the field.
+    last_gate_decision: dict[str, Any] | None = None
 
     def check_context(self, round_index: int, role: str) -> _EpisodeCheckContext:
         """Name the role episode about to run, with the harness's own label.
@@ -1516,7 +1619,14 @@ def _attempt_of(config: HarnessConfig) -> int:
     return raw
 
 
-async def _human_gate(ctx: _GateContext, outcome: str, round_index: int, task_state: str, question: str = "", answers: list[str] | None = None) -> bool:
+def _picked_answer(decision: dict[str, Any]) -> str:
+    """The last line of the operator's text: queued notes come before the answer."""
+
+    lines = str(decision.get("instructions") or "").strip().splitlines()
+    return lines[-1].strip() if lines else ""
+
+
+async def _human_gate(ctx: _GateContext, outcome: str, round_index: int, task_state: str, question: str = "", answers: list[str] | None = None, stop_answer: str = "") -> bool:
     """End-of-round human-in-the-loop gate; mutates ``ctx``, returns True to stop.
 
     ``outcome`` is this round's result (``completed`` / ``blocked`` / ``ask`` /
@@ -1526,6 +1636,10 @@ async def _human_gate(ctx: _GateContext, outcome: str, round_index: int, task_st
     without a hook the run stops (no channel to answer). On "continue" the gate
     reopens / extends the budget and stores any injected instructions (including
     the human's answer to an ``ask``) on ``ctx``.
+
+    ``stop_answer`` names the one offered answer that means stop.  The dashboard
+    sends a clicked answer as "continue" with the answer as its text, so without
+    this a click on "Stop the run" would go on (easybutt0n-493).
     """
     reached_max = (not ctx.completion_satisfied) and round_index >= ctx.round_budget
     # `ctx.abort_reason` is only assigned below, so the reason is derived here to
@@ -1581,6 +1695,9 @@ async def _human_gate(ctx: _GateContext, outcome: str, round_index: int, task_st
         }
     )
     decision = decision if isinstance(decision, dict) else {}
+    if stop_answer and _picked_answer(decision) == stop_answer:
+        decision = {**decision, "action": "stop"}
+    ctx.last_gate_decision = decision
     instructions = str(decision.get("instructions") or "").strip()
     if instructions:
         # Join, the way the round-start claim does, instead of assigning over
@@ -4137,10 +4254,7 @@ def _handle_lost_executor_attempts(
     if not restored or "executor_done" in restored_phases:
         return None, []
     attempts = lost_executor_attempts(_read_events_for_loss_detection(events_path), round_index)
-    if not attempts:
-        return None, []
     failed_move_name: str | None = None
-    records: list[dict[str, Any]] = []
     for lost in attempts:
         n = _first_free_lost_attempt(round_dir)
         record_file, record_bytes, move_error = _keep_lost_executor_record(round_dir, n)
@@ -4167,12 +4281,35 @@ def _handle_lost_executor_attempts(
         if move_error:
             payload["move_error"] = move_error
         _append_event(events_path, "executor_episode_lost", payload)
-        # The name the attempt's record survives under for the TELL/auditor
-        # notices: the moved file, and when the move failed the surviving
-        # original -- never record content, never a command text.
-        named = record_file or ("executor_raw_trajectory.jsonl" if (round_dir / "executor_raw_trajectory.jsonl").exists() else None)
-        records.append({"record_file": named, "move_error": move_error})
-    return failed_move_name, records
+    return failed_move_name, _reported_losses(events_path, round_dir, round_index)
+
+
+def _reported_losses(events_path: Path, round_dir: Path, round_index: int) -> list[dict[str, Any]]:
+    """Every loss of this round the ledger names, also one an earlier resume wrote.
+
+    A worker can die between ``executor_episode_lost`` and the next
+    ``executor_role_start``: at the open "ask" gate, or just before the start.
+    The next resume finds no NEW loss then, yet the executor must still be told
+    and an undecided loss must still be asked about.  No record content here.
+    """
+
+    losses: list[dict[str, Any]] = []
+    for event in _read_events_for_loss_detection(events_path):
+        if event.get("event") != "executor_episode_lost" or event.get("round") != round_index:
+            continue
+        name = event.get("record_file")
+        if not name and event.get("move_error") and (round_dir / "executor_raw_trajectory.jsonl").exists():
+            # The move failed: the record still has its original name.
+            name = "executor_raw_trajectory.jsonl"
+        losses.append(
+            {
+                "record_file": name,
+                "move_error": str(event.get("move_error") or ""),
+                "lost_event_id": str(event.get("lost_event_id") or ""),
+                "tool_calls": event.get("tool_calls"),
+            }
+        )
+    return losses
 
 
 def _lost_attempt_notice(records: list[dict[str, Any]] | None, round_dir: Path) -> str | None:
@@ -4181,7 +4318,7 @@ def _lost_attempt_notice(records: list[dict[str, Any]] | None, round_dir: Path) 
     ABSOLUTE paths: the roles work in the workspace, not in the round folder,
     so a bare file name would name a record nobody can open.  Every lost
     attempt of this round is named, also one that an earlier resume moved
-    aside.  ``None`` unless this resume itself found a lost attempt.
+    aside.  ``None`` when the round has no lost attempt.
     """
 
     if not records:

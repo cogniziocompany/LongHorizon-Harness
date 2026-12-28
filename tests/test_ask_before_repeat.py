@@ -12,10 +12,29 @@
 #   * point 2  with ``"continue"`` (the default) everything is byte-equal to
 #              slice A: the lost attempt is still detected, kept and told,
 #              and nothing new happens -- no gate, no second executor.
+#   * point 3  with ``"ask"`` a resumed round whose executor re-runs because
+#              an earlier attempt of it was LOST opens the human gate BEFORE
+#              ``executor_role_start`` is written -- never more than one such
+#              gate per loss -- offering exactly "Start again, check first"
+#              and "Stop the run";
+#   * point 4  the person's answer is appended as a ``lost_executor_decision``
+#              event (round / lost_event_ids / action); "continue" starts the
+#              executor as slice A did, adding the person's given text to its
+#              one section and nowhere else; "stop" ends the run like any
+#              other stopped ask gate -- no executor, no effect;
+#   * point 6  without a human hook the run ends ``needs_human_input``, like
+#              every other ask; it never starts the executor.
 #
-# t5 and t8 below are red without those points (the option does not exist
-# yet) and green with them.  The later rounds add the ``"ask"`` behavior
-# tests (t1-t4, t6, t7) to this file.
+# The gate's trigger is "a loss WITHOUT a recorded decision", not "a loss
+# found just now", so a crash while the gate is open (point 5, t3/t4, a later
+# round) is asked again on the next resume, and a loss that was already
+# decided is never asked twice.
+#
+# t5 and t8 cover points 1 and 2 and are red without those points (the option
+# does not exist yet) and green with them.  t1, t2, t6 and t7 (below) cover
+# the "ask" behavior of points 3, 4 and 6: they are red without those points
+# and green with them.  The crash/resume pair t3 and t4 land with point 5 in
+# a later round.
 
 from __future__ import annotations
 
@@ -62,7 +81,14 @@ def _config_for(root: Path, on_lost_executor: str | None = None) -> HarnessConfi
     return HarnessConfig(**kwargs)
 
 
-async def _run_worker(root: Path, *, resume: bool, replies: list[Any], on_lost_executor: str | None = None):
+async def _run_worker(
+    root: Path,
+    *,
+    resume: bool,
+    replies: list[Any],
+    on_lost_executor: str | None = None,
+    human_hook=None,
+):
     """One worker of the loss scenario on ``root``; returns (report, agent)."""
 
     agent = _ScriptedAgent(replies)
@@ -72,6 +98,7 @@ async def _run_worker(root: Path, *, resume: bool, replies: list[Any], on_lost_e
         config=_config_for(root, on_lost_executor),
         agent=agent,
         resume=resume,
+        human_hook=human_hook,
     )
     return report, agent
 
@@ -151,6 +178,71 @@ def _normalized_prompts(root: Path) -> str:
 
 def _lost_events(root: Path) -> list[dict[str, Any]]:
     return [item for item in _events(root / "logs" / "role_orchestration") if item["event"] == "executor_episode_lost"]
+
+
+def _executor_start_events(root: Path) -> list[dict[str, Any]]:
+    return [item for item in _events(root / "logs" / "role_orchestration") if item["event"] == "executor_role_start"]
+
+
+def _decision_events(root: Path) -> list[dict[str, Any]]:
+    return [item for item in _events(root / "logs" / "role_orchestration") if item["event"] == "lost_executor_decision"]
+
+
+def _recording_hook():
+    """A human hook that records every gate it is offered and never answers.
+
+    Returns ``(hook, calls)``: the hook to pass to ``_run_worker`` and the list
+    of gate contexts it saw, so a test can count the gates and inspect what each
+    one asked and offered.  An unanswered (``{}``) decision defaults to
+    ``continue`` inside the gate -- a "start again" with no note.
+    """
+
+    calls: list[dict[str, Any]] = []
+
+    async def _hook(context: dict[str, Any]) -> dict[str, Any]:
+        calls.append(context)
+        return {}
+
+    return _hook, calls
+
+
+def _deciding_hook(answers: dict[str, dict[str, Any]]):
+    """A human hook whose reply per gate depends on the gate's outcome.
+
+    ``answers`` maps an outcome string (e.g. ``"ask"``) to the decision dict the
+    hook returns when THAT outcome is offered.  Every OTHER outcome is answered
+    the way a real dashboard ends a satisfied run: ``completed`` with an
+    explicit stop.  That matters -- a plain ``continue`` on a ``completed`` gate
+    reopens the finished run (clears completion, grants another round), so such
+    a hook would loop forever and the run never reports complete.  Returns
+    ``(hook, calls)`` like ``_recording_hook``.
+    """
+
+    calls: list[dict[str, Any]] = []
+
+    async def _hook(context: dict[str, Any]) -> dict[str, Any]:
+        calls.append(context)
+        outcome = str(context.get("outcome") or "")
+        if outcome in answers:
+            return dict(answers[outcome])
+        if outcome == "completed":
+            return {"action": "stop"}
+        return {"action": "continue"}
+
+    return _hook, calls
+
+
+def _ask_gates(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Only the gates of this change: outcome ``"ask"``.
+
+    A hook sees EVERY human gate the run opens -- the ordinary
+    end-of-round ``progress`` gate after each audited round and the
+    ``completed`` gate at the end -- and the tests' hooks answer those the way
+    a dashboard does.  The lost-executor behavior lives in exactly the gates
+    offered with outcome ``"ask"``, so the counts below are over that subset.
+    """
+
+    return [item for item in calls if item.get("outcome") == "ask"]
 
 
 @pytest.mark.asyncio
@@ -249,3 +341,379 @@ def test_t8_a_wrong_value_of_the_option_is_refused_before_any_episode(
     captured.clear()
     assert cli.main(["run", "--task=demo"]) == 0
     assert [args.on_lost_executor for args in captured] == ["continue"], "absent flag defaults to continue"
+
+
+# ---------------------------------------------------------------------------
+# Round 2: the "ask" behavior of build points 3, 4 and 6 (t1, t2, t6, t7).
+# Each is red without those points (the gate never opens, no decision event)
+# and green with them.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_t1_ask_a_loss_continue_opens_one_gate_then_one_executor(
+    tmp_path: Path,
+) -> None:
+    """t1: "ask" + a loss + a "continue" decision.
+
+    Exactly ONE human gate opens -- BEFORE ``executor_role_start`` is written,
+    with outcome ``"ask"`` and the cut-off question offering exactly the two
+    answers -- and THEN one executor runs.  That executor's prompt holds the
+    lost-attempt section AND the person's given text.  The decision is appended
+    as a ``lost_executor_decision`` event (round / lost_event_ids / action).
+    """
+
+    root = tmp_path / "ask"
+    root.mkdir(parents=True)
+
+    # First worker: round 1 completes, round 2's executor is killed mid-work
+    # (leaving its ``executor_role_start`` open) -- the lost attempt.
+    await _run_worker(
+        root,
+        resume=False,
+        replies=[_PLAN, _EXECUTED, _CLEAN_AUDIT, _PLAN, _Killed("killed mid-executor")],
+        on_lost_executor="ask",
+    )
+    _seed_lost_raw_stream(root, 2, (_claude_tool_use_line("tu_t1") + "\n").encode("utf-8"))
+
+    # The person says "start again" and gives a note.
+    person_text = "check the partial migration before you re-run it"
+    hook, calls = _deciding_hook({"ask": {"action": "continue", "instructions": person_text}})
+    _report2, agent2 = await _run_worker(
+        root,
+        resume=True,
+        replies=[_EXECUTED, _CLEAN_AUDIT, _DONE],
+        on_lost_executor="ask",
+        human_hook=hook,
+    )
+    assert _report2["status"] == "complete"
+
+    # Exactly ONE human gate of OUTCOME "ask" opened -- the lost-executor gate.
+    # (The hook also sees the ordinary end-of-round progress/completed gates;
+    # those are every run's business, not this change's.)
+    ask_gates = _ask_gates(calls)
+    assert len(ask_gates) == 1, "exactly one such gate per loss"
+    gate_ctx = ask_gates[0]
+    assert gate_ctx["outcome"] == "ask"
+    assert "The executor of round 2 was cut off" in gate_ctx["question"]
+    assert "its actions may already have happened" in gate_ctx["question"]
+    assert "start it again?" in gate_ctx["question"]
+    assert "executor_lost_1_raw_trajectory.jsonl" in gate_ctx["question"], "the question names the record"
+    assert gate_ctx["answers"] == ["Start again, check first", "Stop the run"]
+
+    # The decision was recorded as an event with the named fields.
+    decisions = _decision_events(root)
+    assert len(decisions) == 1, "one lost_executor_decision event"
+    dec = decisions[0]
+    assert dec["round"] == 2
+    assert dec["action"] == "continue"
+    assert isinstance(dec["lost_event_ids"], list) and len(dec["lost_event_ids"]) == 1
+    lost = _lost_events(root)
+    assert dec["lost_event_ids"] == [lost[0]["lost_event_id"]], (
+        "the decision names the exact lost start it decided"
+    )
+
+    # Exactly ONE new ``executor_role_start`` for the resumed round: the gate
+    # opens BEFORE it is written, so the loss event (recorded before the gate)
+    # precedes the decision, which precedes the single new executor start.
+    starts = [start for start in _executor_start_events(root) if start["round"] == 2]
+    assert len(starts) == 2, "the lost start stands, and the resumed round starts exactly one more"
+
+    # The resumed executor's prompt holds the section AND the person's text.
+    resumed_prompt = (root / "logs" / "role_orchestration" / "rounds" / "round_002" / "executor_prompt.txt").read_text(encoding="utf-8")
+    assert resumed_prompt.count("Earlier attempt of this very round was cut off:") == 1
+    assert "executor_lost_1_raw_trajectory.jsonl" in resumed_prompt
+    assert person_text in resumed_prompt, "the person's text rides in the section"
+    # And nowhere else: it is NOT injected as a separate human-instruction block.
+    assert "Operator instructions injected through the dashboard" not in resumed_prompt
+
+
+@pytest.mark.asyncio
+async def test_t2_ask_a_loss_stop_ends_the_run_without_a_second_executor(
+    tmp_path: Path,
+) -> None:
+    """t2: "ask" + a loss + a "stop" decision.
+
+    The gate opens; the person stops the run.  No SECOND ``executor_role_start``
+    is written, the run ends stopped (like any other stopped ask gate), no
+    effect is issued, and the decision event records ``action: "stop"``.
+    """
+
+    root = tmp_path / "ask"
+    root.mkdir(parents=True)
+
+    await _run_worker(
+        root,
+        resume=False,
+        replies=[_PLAN, _EXECUTED, _CLEAN_AUDIT, _PLAN, _Killed("killed mid-executor")],
+        on_lost_executor="ask",
+    )
+    _seed_lost_raw_stream(root, 2, (_claude_tool_use_line("tu_t2") + "\n").encode("utf-8"))
+
+    hook, calls = _deciding_hook({"ask": {"action": "stop"}})
+    report2, agent2 = await _run_worker(
+        root,
+        resume=True,
+        replies=[_EXECUTED, _CLEAN_AUDIT, _DONE],
+        on_lost_executor="ask",
+        human_hook=hook,
+    )
+
+    # Exactly one human gate of outcome "ask" opened (the lost-executor gate),
+    # and it was answered stop.
+    ask_gates = _ask_gates(calls)
+    assert len(ask_gates) == 1
+    assert ask_gates[0]["outcome"] == "ask"
+    assert ask_gates[0]["answers"] == ["Start again, check first", "Stop the run"]
+
+    # The run ended stopped -- not complete, and not the needs_human_input of a
+    # hook-less ask (there WAS a hook here; the person chose to stop).
+    assert report2["status"] == "incomplete"
+    assert report2["abort_reason"] == "human_abort"
+
+    # No second executor started: round 1's start stands, round 2 got none new.
+    starts = _executor_start_events(root)
+    assert [start["round"] for start in starts] == [1, 2], (
+        "round 2 has only the start that was lost: a stop never writes a second one"
+    )
+    # The effect was not issued: no round-2 executor episode ran this worker.
+    # ``rounds_run`` counts every ManagedRound in the ledger -- round 1 plus,
+    # at most, a failed round-2 record if the loop got as far as one before the
+    # gate stopped it; either way the round never COMPLETED (slice A's own
+    # mid-round-abort shape: the interrupted round leaves a failed record).
+    assert report2["rounds_run"] <= 2, "round 2 never completed: the stop ends the run"
+    # (``agent2.executor_calls`` is no witness here: the closing reply of a
+    # stopped run takes the next scripted text, whatever it says.)
+    # The decision was recorded as stop, naming the loss it decided.
+    decisions = _decision_events(root)
+    assert len(decisions) == 1
+    assert decisions[0]["round"] == 2
+    assert decisions[0]["action"] == "stop"
+    lost = _lost_events(root)
+    assert decisions[0]["lost_event_ids"] == [lost[0]["lost_event_id"]]
+    # The prompt of round 2 is still the lost attempt's own: none was built anew.
+    assert "Earlier attempt of this very round was cut off:" not in _prompt_of_round_two(root)
+
+
+@pytest.mark.asyncio
+async def test_t6_ask_without_a_hook_ends_needs_human_input_and_never_starts_the_executor(
+    tmp_path: Path,
+) -> None:
+    """t6: "ask" with NO human hook.
+
+    Like every other ask, the run ends ``needs_human_input`` and the executor is
+    never started: no second ``executor_role_start``, no effect, but the loss is
+    still detected/kept/recorded and (critically) NO ``lost_executor_decision``
+    is appended because nobody answered.
+    """
+
+    root = tmp_path / "ask"
+    root.mkdir(parents=True)
+
+    await _run_worker(
+        root,
+        resume=False,
+        replies=[_PLAN, _EXECUTED, _CLEAN_AUDIT, _PLAN, _Killed("killed mid-executor")],
+        on_lost_executor="ask",
+    )
+    _seed_lost_raw_stream(root, 2, (_claude_tool_use_line("tu_t6") + "\n").encode("utf-8"))
+
+    report2, _agent2 = await _run_worker(
+        root,
+        resume=True,
+        replies=[_EXECUTED, _CLEAN_AUDIT, _DONE],
+        on_lost_executor="ask",
+        human_hook=None,
+    )
+
+    assert report2["abort_reason"] == "needs_human_input", "ends like every other hook-less ask"
+    # No executor started for the resumed round and no effect issued: the
+    # ledger holds the lost start of round 2 and no second one.
+    starts = [start for start in _executor_start_events(root) if start["round"] == 2]
+    assert len(starts) == 1, "the executor is never started again without a human to answer"
+    assert "Earlier attempt of this very round was cut off:" not in _prompt_of_round_two(root)
+    # The loss still stands (detected, kept, recorded) ...
+    lost = _lost_events(root)
+    assert len(lost) == 1
+    assert (root / "logs" / "role_orchestration" / "rounds" / "round_002" / "executor_lost_1_raw_trajectory.jsonl").is_file()
+    # ... but there is NO decision, because no one answered the gate.  This is
+    # what makes the NEXT resume ask again (point 5, t3/t4).
+    assert _decision_events(root) == [], "no decision is recorded when no human answers"
+
+
+@pytest.mark.asyncio
+async def test_t7_ask_at_an_executor_done_resume_or_an_ordinary_round_opens_no_gate(
+    tmp_path: Path,
+) -> None:
+    """t7: "ask" opens NO gate when there is no loss without a decision.
+
+    Two shapes: (a) a resume at ``executor_done`` (the executor already finished,
+    so nothing was lost), and (b) an ordinary round.  In neither does the
+    lost-executor gate open and no ``lost_executor_decision`` is appended.
+    """
+
+    # (a) Resume at executor_done: round 2's executor FINISHED, so there is no
+    #     loss and no gate -- even though the option is "ask".
+    root = tmp_path / "ask"
+    root.mkdir(parents=True)
+
+    async def _done_hook(context: dict[str, Any]) -> dict[str, Any]:
+        # Record every gate so we can prove the lost-executor ask never fired.
+        # A plain ``continue`` on a ``completed`` gate would reopen the finished
+        # run and loop forever; a real dashboard ends a satisfied run.
+        _done_hook.calls.append(context)
+        if context.get("outcome") == "completed":
+            return {"action": "stop"}
+        return {"action": "continue"}
+
+    _done_hook.calls = []
+    await _run_worker(
+        root,
+        resume=False,
+        replies=[_PLAN, _EXECUTED, _CLEAN_AUDIT, _PLAN, _EXECUTED, _Killed("killed mid-auditor")],
+        on_lost_executor="ask",
+        human_hook=_done_hook,
+    )
+    report2, _agent2 = await _run_worker(
+        root,
+        resume=True,
+        replies=[_CLEAN_AUDIT, _DONE],
+        on_lost_executor="ask",
+        human_hook=_done_hook,
+    )
+    assert report2["status"] == "complete"
+    # No lost attempt exists (executor finished), so no ask gate and no decision.
+    assert _lost_events(root) == [], "a finished attempt is never lost"
+    assert _decision_events(root) == [], "no decision without a loss"
+    assert _ask_gates(_done_hook.calls) == [], "a resume at executor_done opens no lost-executor gate"
+
+    # (b) An ordinary round in a fresh "ask" run: no loss, so no gate either.
+    root_b = tmp_path / "ask-ordinary"
+    root_b.mkdir(parents=True)
+
+    async def _ordinary_hook(context: dict[str, Any]) -> dict[str, Any]:
+        _ordinary_hook.calls.append(context)
+        return {"action": "stop" if context.get("outcome") == "completed" else "continue"}
+
+    _ordinary_hook.calls = []
+    report, _agent = await _run_worker(
+        root_b,
+        resume=False,
+        replies=[_PLAN, _EXECUTED, _CLEAN_AUDIT, _DONE],
+        on_lost_executor="ask",
+        human_hook=_ordinary_hook,
+    )
+    assert report["status"] == "complete"
+    assert _lost_events(root_b) == []
+    assert _decision_events(root_b) == []
+    assert _ask_gates(_ordinary_hook.calls) == [], "an ordinary round under 'ask' opens no lost-executor gate"
+
+
+async def _lose_round_two(root: Path, tool_id: str = "tu_x", **kwargs: Any) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    await _run_worker(
+        root, resume=False, replies=[_PLAN, _EXECUTED, _CLEAN_AUDIT, _PLAN, _Killed("killed mid-executor")], **kwargs
+    )
+    _seed_lost_raw_stream(root, 2, (_claude_tool_use_line(tool_id) + "\n").encode("utf-8"))
+
+
+def _prompt_of_round_two(root: Path) -> str:
+    return (root / "logs" / "role_orchestration" / "rounds" / "round_002" / "executor_prompt.txt").read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_a_click_on_stop_the_run_stops_and_never_starts_the_executor(tmp_path: Path) -> None:
+    """The dashboard sends a clicked answer as "continue" with the answer's text."""
+
+    root = tmp_path / "ask"
+    await _lose_round_two(root, on_lost_executor="ask")
+    hook, _calls = _deciding_hook({"ask": {"action": "continue", "instructions": "an older note\nStop the run"}})
+    report, _agent = await _run_worker(
+        root, resume=True, replies=[_EXECUTED, _CLEAN_AUDIT, _DONE], on_lost_executor="ask", human_hook=hook
+    )
+    assert report["abort_reason"] == "human_abort"
+    assert len([start for start in _executor_start_events(root) if start["round"] == 2]) == 1, "only the lost start"
+    assert [event["action"] for event in _decision_events(root)] == ["stop"]
+
+
+@pytest.mark.asyncio
+async def test_a_click_on_start_again_is_no_note_to_the_executor(tmp_path: Path) -> None:
+    root = tmp_path / "ask"
+    await _lose_round_two(root, on_lost_executor="ask")
+    hook, _calls = _deciding_hook({"ask": {"action": "continue", "instructions": "Start again, check first"}})
+    report, _agent = await _run_worker(
+        root, resume=True, replies=[_EXECUTED, _CLEAN_AUDIT, _DONE], on_lost_executor="ask", human_hook=hook
+    )
+    assert report["status"] == "complete"
+    assert "their note to you is" not in _prompt_of_round_two(root)
+    assert "Earlier attempt of this very round was cut off:" in _prompt_of_round_two(root)
+
+
+@pytest.mark.asyncio
+async def test_t3_a_crash_while_the_gate_is_open_asks_again(tmp_path: Path) -> None:
+    root = tmp_path / "ask"
+    await _lose_round_two(root, on_lost_executor="ask")
+
+    async def _dies(context: dict[str, Any]) -> dict[str, Any]:
+        if context["outcome"] == "ask":
+            raise _Killed("killed while the gate was open")
+        return {"action": "continue"}
+
+    await _run_worker(
+        root, resume=True, replies=[_EXECUTED, _CLEAN_AUDIT, _DONE], on_lost_executor="ask", human_hook=_dies
+    )
+    assert len([start for start in _executor_start_events(root) if start["round"] == 2]) == 1, "no start before the answer"
+    assert _decision_events(root) == []
+
+    hook, calls = _deciding_hook({"ask": {"action": "continue", "instructions": "go"}})
+    report, _agent = await _run_worker(
+        root, resume=True, replies=[_EXECUTED, _CLEAN_AUDIT, _DONE], on_lost_executor="ask", human_hook=hook
+    )
+    assert report["status"] == "complete"
+    assert len(_ask_gates(calls)) == 1, "asked again after the crash"
+    assert len(_lost_events(root)) == 1, "still one loss"
+    assert [event["action"] for event in _decision_events(root)] == ["continue"]
+    assert "executor_lost_1_raw_trajectory.jsonl" in _prompt_of_round_two(root)
+
+
+@pytest.mark.asyncio
+async def test_t4_a_second_loss_after_a_decision_is_asked_for_alone(tmp_path: Path) -> None:
+    root = tmp_path / "ask"
+    await _lose_round_two(root, "tu_one", on_lost_executor="ask")
+    hook, calls = _deciding_hook({"ask": {"action": "continue", "instructions": "go"}})
+    await _run_worker(
+        root, resume=True, replies=[_Killed("killed again")], on_lost_executor="ask", human_hook=hook
+    )
+    _seed_lost_raw_stream(root, 2, (_claude_tool_use_line("tu_two") + "\n").encode("utf-8"))
+    hook2, calls2 = _deciding_hook({"ask": {"action": "continue", "instructions": "go"}})
+    report, _agent = await _run_worker(
+        root, resume=True, replies=[_EXECUTED, _CLEAN_AUDIT, _DONE], on_lost_executor="ask", human_hook=hook2
+    )
+    assert report["status"] == "complete"
+    assert len(_ask_gates(calls)) == 1 and len(_ask_gates(calls2)) == 1
+    lost = [event["lost_event_id"] for event in _lost_events(root)]
+    assert len(set(lost)) == 2
+    assert [event["lost_event_ids"] for event in _decision_events(root)] == [[lost[0]], [lost[1]]]
+
+
+@pytest.mark.asyncio
+async def test_a_loss_reported_by_a_dead_resume_is_still_told_without_the_option(tmp_path: Path) -> None:
+    """A worker dies after the loss was recorded and before its executor started."""
+
+    from lh_harness import manager as manager_module
+
+    root = tmp_path / "continue"
+    await _lose_round_two(root)
+    real = manager_module.build_role_executor_prompt
+
+    def _dies(**_kwargs: Any) -> str:
+        raise _Killed("killed before the start")
+
+    manager_module.build_role_executor_prompt = _dies
+    try:
+        await _run_worker(root, resume=True, replies=[_EXECUTED, _CLEAN_AUDIT, _DONE])
+    finally:
+        manager_module.build_role_executor_prompt = real
+    assert len(_lost_events(root)) == 1
+    report, _agent = await _run_worker(root, resume=True, replies=[_EXECUTED, _CLEAN_AUDIT, _DONE])
+    assert report["status"] == "complete"
+    assert "executor_lost_1_raw_trajectory.jsonl" in _prompt_of_round_two(root)
