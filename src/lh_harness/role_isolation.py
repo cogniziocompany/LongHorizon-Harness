@@ -76,6 +76,9 @@ READ_ONLY_ROLES = frozenset(
     }
 )
 
+AUDITOR_ROLES = frozenset({"gui_auditor", "cli_auditor", "auditor_format_repair"})
+AUDITOR_ENV_PREFIX = "LH_HARNESS_AUDITOR_"
+
 #: Harness control-plane credentials the executor user's child never sees.
 #: (Model and GitHub credentials the executor legitimately uses stay.)
 HARNESS_ONLY_ENV_NAMES: tuple[str, ...] = (
@@ -89,7 +92,7 @@ HARNESS_ONLY_ENV_PREFIXES: tuple[str, ...] = (
     "LH_HARNESS_ASK_",
     "LH_HARNESS_SETTINGS_",
     # The auditor's own GitHub token and its scope declaration.
-    "LH_HARNESS_AUDITOR_",
+    AUDITOR_ENV_PREFIX,
 )
 
 _EXECUTOR_DIR_NAME = ".lh-harness-executor"
@@ -141,6 +144,23 @@ def is_workspace_writer_role(role: str | None) -> bool:
     return role not in READ_ONLY_ROLES
 
 
+def without_harness_credentials(source: Mapping[str, str], role: str | None = None) -> dict[str, str]:
+    """Copy of ``source`` without the harness's own control-plane credentials.
+
+    Holds for every agent child, also when no executor user is configured: a
+    model that prints its environment must not find a key it never needs.  An
+    auditor role keeps its OWN read-only GitHub token, which its PR verifier
+    reads; no other role gets it.
+    """
+    own = AUDITOR_ENV_PREFIX if role in AUDITOR_ROLES else None
+    return {
+        key: value
+        for key, value in source.items()
+        if (own is not None and key.startswith(own))
+        or (key not in HARNESS_ONLY_ENV_NAMES and not key.startswith(HARNESS_ONLY_ENV_PREFIXES))
+    }
+
+
 def executor_child_env(
     role: str | None,
     source: Mapping[str, str],
@@ -156,12 +176,7 @@ def executor_child_env(
     ``USER``/``LOGNAME`` and the temp-dir variables at the executor user's own
     directories.
     """
-    env = {
-        key: value
-        for key, value in source.items()
-        if key not in HARNESS_ONLY_ENV_NAMES and not key.startswith(HARNESS_ONLY_ENV_PREFIXES)
-    }
-    env = scrub_foreign_gateway_keys(env, role)
+    env = scrub_foreign_gateway_keys(without_harness_credentials(source), role)
     env["HOME"] = home
     env["USER"] = user
     env["LOGNAME"] = user
@@ -854,6 +869,7 @@ __all__ = [
     "current",
     "deactivate",
     "executor_child_env",
+    "without_harness_credentials",
     "git_safe_directory_overrides",
     "is_workspace_writer_role",
     "kill_user_processes",

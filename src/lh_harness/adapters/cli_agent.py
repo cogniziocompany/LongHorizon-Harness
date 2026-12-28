@@ -234,14 +234,18 @@ class CommandAgentAdapter:
         if run_as is not None:
             exec_kwargs["run_as"] = run_as
             exec_kwargs["child_env"] = isolation.child_env(role)
-        elif gateway_key_scrub_needed(os.environ) and _env_exec_accepts(env, "child_env"):
+        elif (
+            gateway_key_scrub_needed(os.environ) or role in role_isolation.AUDITOR_ROLES
+        ) and _env_exec_accepts(env, "child_env"):
             # Another role's LH_HARNESS_MCP_GATEWAY_KEY_<ROLE> never reaches
             # this role's child, and neither does the shared key once this
             # role's own override is selected (the shared key may be another
             # role's credential).  (An environment wrapper that builds its own
             # child env -- the auditor's -- does not accept child_env here and
             # starts from scratch anyway.)
-            exec_kwargs["child_env"] = scrub_foreign_gateway_keys(os.environ, role)
+            exec_kwargs["child_env"] = scrub_foreign_gateway_keys(
+                role_isolation.without_harness_credentials(os.environ, role), role
+            )
         result = await env.exec(command, **exec_kwargs)  # type: ignore[arg-type]
         # easybutt0n-415: mask the child's output at the source, before any
         # field of the EpisodeResult is derived from it.  Two layers, in this
