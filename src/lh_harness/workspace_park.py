@@ -219,6 +219,14 @@ def park_epoch_evidence(
     epoch_suffix = f" e{epoch}" if epoch is not None else ""
     expected_ref = f"{_BACKUP_REF_NS}/{run_id}{suffix}"
     expected_message = f"{_PARK_MESSAGE_PREFIX}{run_id}{epoch_suffix}"
+    if not (repo / ".git").exists():
+        # Not a Git worktree: NO evidence, hence the pre-existing no-park path.
+        # Besides avoiding an unnecessary child, this preserves the spawn
+        # boundary for non-workspace runs and isolated resume fixtures.
+        return {
+            "exists": False, "backup_ref": None, "backup_commit": None,
+            "stash": None, "stash_commit": None, "epoch": epoch,
+        }
     ref_commit = _git_output(repo, "rev-parse", "--verify", "--quiet", expected_ref)
     hits = [commit for commit, subject in _stash_commits_by_subject(repo).items()
             if subject.endswith(expected_message)]
