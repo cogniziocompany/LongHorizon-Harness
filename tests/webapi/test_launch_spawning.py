@@ -2382,6 +2382,64 @@ def test_a_refused_launch_is_replayed_whole_with_its_reason(
     assert not _workers(marker), "the test ended every worker it started"
 
 
+
+def test_a_relaunch_refused_on_purpose_is_final_like_a_first_refusal(
+    tmp_path: Path,
+    runs_root: Path,
+    workspace: Path,
+    decoy: Any,
+    registry: Any,
+    handle: Any,
+) -> None:
+    """The node lost the agent between the kill and the retry: the refusal is final.
+
+    easybutt0n-176, review comment 8135531693 (point N1).  A relaunch that is
+    refused on purpose answers exactly as a refused first launch does: it
+    names the reason, starts nothing, and every later answer to the same key
+    is that same refusal, also after the agent is back.  The caller then uses
+    a new key.
+    """
+
+    from lh_harness import agent_registry
+
+    marker = "lh-test-worker-%s" % uuid.uuid4().hex
+    registry.marker = marker
+    run_id = "176c11t"
+    key = "176-c11-t"
+
+    supervisor = _second_supervisor(handle, runs_root, workspace, marker)
+    _kill_in_creating_and_poll_status(
+        tmp_path, runs_root, workspace, run_id, key, marker, registry, supervisor
+    )
+    _release_orphaned_workspace_marker(runs_root, decoy.pid)
+
+    def retry() -> dict[str, Any]:
+        return supervisor.create_run(
+            task="sleep a while",
+            agent="codex",
+            workspace=str(workspace),
+            run_id=run_id,
+            idempotency_key=key,
+            max_rounds=1,
+        )
+
+    with pytest.MonkeyPatch.context() as gone:
+        # The killed launcher ran without role configs, so the lookup is
+        # answered here: this node has no worker for the agent.
+        gone.setattr(agent_registry, "agents_without_worker", lambda ids: ["codex"])
+        refused = retry()
+    assert refused.get("launch_refused") is True, refused
+    reason = refused.get("failure_reason")
+    assert reason and "launch_refused" in reason, refused
+    assert not _workers(marker), "a refused relaunch starts no worker"
+
+    again = retry()
+    assert again.get("idempotent") is True, again
+    assert again.get("launch_refused") is True, again
+    assert again.get("failure_reason") == reason, again
+    assert not _workers(marker), "the refusal is final for this key"
+
+
 def test_a_reserved_run_with_a_live_launcher_refuses_with_the_under_this_key_sentence(
     tmp_path: Path,
     runs_root: Path,

@@ -3204,11 +3204,13 @@ class RunSupervisor:
                 on_finish=on_finish,
                 result_files=result_files,
             )
-            # A relaunch that fails before any Popen RAISES out of the launch
-            # transaction above, so it never reaches this write and its key
-            # stays retryable.  Every result that is RETURNED -- a started
-            # worker, or a launch refused on purpose -- is final for this key
-            # and is replayed whole, with its reason.
+            # What is RETURNED is final for this key and is replayed whole: a
+            # started worker, or a launch refused on purpose because an agent
+            # has no worker on this node.  The refusal is final on a relaunch
+            # exactly as on a first launch: it names its reason, nothing runs,
+            # and once the node has the agent the caller uses a new key.
+            # A relaunch that FAILS before any Popen (no scratch directory)
+            # raises instead, never reaches this write, and stays retryable.
             self._write_idempotency(
                 path,
                 {
