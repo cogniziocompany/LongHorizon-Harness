@@ -50,7 +50,12 @@ from .lifecycle import (
 )
 from ..agent_registry import normalise_reasoning_effort, supports_reasoning_effort
 from .. import worker_isolation
-from ..workspace_park import WorkspaceUnparkError, park_workspace, unpark_workspace
+from ..workspace_park import (
+    WorkspaceUnparkError,
+    park_epoch_evidence,
+    park_workspace,
+    unpark_workspace,
+)
 from ..run_outcome import OutcomeCache
 from ..types import (
     DEFAULT_CLAUDE_MODEL,
@@ -1992,52 +1997,61 @@ class RunSupervisor:
             logger.exception("park service-event recording failed for run event %s", event_type)
 
     def _park_workspace(self, run_id: str) -> dict[str, Any] | None:
-        """Park the run's workspace now that the run is terminal.
+        """Park once per run and resume epoch, across observer processes.
 
-        Fires exactly once per terminal transition: the park result is recorded
-        durably (``park.json``) and a second terminal observation of the same
-        generation is a no-op.  Failures are recorded and logged, never raised
-        into the poller.
+        The supervisor poller and a Web status request can observe the same
+        terminal state concurrently.  ``ControlBus._locked`` is the run's own
+        cross-process file lock beside owner.json: marker check, park and
+        marker write are ONE transaction.  It is not a supervisor-wide lock,
+        so unrelated runs still park in parallel.  Failures are recorded and
+        logged, never raised into the poller.
         """
 
         try:
             bus = self._bus(run_id)
-            owner = bus.read_owner()
-            status = bus.read_status()
+            with bus._locked():
+                owner = bus.read_owner()
+                status = bus.read_status()
+                # The caller's snapshot may be stale: a resumed run is ACTIVE.
+                # Terminal lifecycle and epoch are authoritative only HERE,
+                # under the same per-run lock used by resume's epoch advance.
+                if not owner or not is_terminal_status(status.get("status")):
+                    return None
+                # Idempotency: a previous epoch's park must not be reused after
+                # a resume reopens the run.  Re-checked only after the lock.
+                epoch = resume_epoch(status) or resume_epoch(owner)
+                park_marker = str(owner.get("parked_epoch") or "")
+                if park_marker and int(park_marker or 0) >= epoch:
+                    return None
+                workspace = str(owner.get("workspace") or "")
+                if not workspace:
+                    return None
+                try:
+                    result = park_workspace(
+                        run_id,
+                        workspace,
+                        owner=owner,
+                        epoch=epoch,
+                        record_event=lambda event_type, payload: (
+                            self._record_park_event(run_id, event_type, payload),
+                            self._record_park_service_event(event_type, payload),
+                        ),
+                        record_report=lambda report_payload: self._record_park_report(run_id, report_payload),
+                    )
+                except Exception:
+                    logger.exception("park failed unexpectedly for run %s", run_id)
+                    return None
+                # Write through the SAME control transaction.  Calling
+                # update_owner here would try to flock the file a second time.
+                try:
+                    current = _read_json_file(bus.owner_path)
+                    updated = {**current, "parked_epoch": str(epoch)}
+                    bus._atomic_json_write(bus.owner_path, bus._mask_owner(updated))
+                except Exception:
+                    logger.exception("park marker write failed for run %s", run_id)
         except (ValueError, OSError, RuntimeError):
-            logger.exception("park: cannot read run state for %s", run_id)
+            logger.exception("park: cannot lock or read run state for %s", run_id)
             return None
-        if not owner:
-            return None
-        # Idempotency: a previous epoch's park must not be reused after a
-        # resume reopens the run.
-        epoch = resume_epoch(status) or resume_epoch(owner)
-        park_marker = str(owner.get("parked_epoch") or "")
-        if park_marker and int(park_marker or 0) >= epoch:
-            return None
-        workspace = str(owner.get("workspace") or "")
-        if not workspace:
-            return None
-        try:
-            result = park_workspace(
-                run_id,
-                workspace,
-                owner=owner,
-                record_event=lambda event_type, payload: (
-                    self._record_park_event(run_id, event_type, payload),
-                    self._record_park_service_event(event_type, payload),
-                ),
-                record_report=lambda report_payload: self._record_park_report(run_id, report_payload),
-            )
-        except Exception:
-            logger.exception("park failed unexpectedly for run %s", run_id)
-            return None
-        # Durable one-shot marker, scoped by resume generation so a resumed
-        # run parks again when it later reaches a terminal state.
-        try:
-            self._bus(run_id).update_owner(lambda value: {**value, "parked_epoch": str(epoch)})
-        except Exception:
-            logger.exception("park marker write failed for run %s", run_id)
         if result.get("parked"):
             logger.info(
                 "workspace parked for run %s: from=%s to=origin/%s backup_ref=%s stash=%s",
@@ -2055,6 +2069,36 @@ class RunSupervisor:
             )
         return result
 
+    def _unpark_and_advance_resume(self, run_id: str) -> tuple[dict[str, Any], int]:
+        """Atomically restore the terminal epoch and make the next epoch active.
+
+        The caller reaches the ordinary launcher only AFTER this transition.
+        A stale terminal observer therefore takes this same lock and sees
+        ``creating``; it cannot park the newly restored active workspace.
+        Inner writes use the held transaction directly: ``update_owner``,
+        ``write_status`` and ``append`` would try to flock a second time.
+        """
+        bus = self._bus(run_id)
+        with bus._locked():
+            owner = bus.read_owner()
+            status = bus.read_status()
+            if bool(status.get("alive")) or not is_terminal_status(status.get("status")):
+                raise ValueError("cannot resume an active or non-terminal run")
+            old_epoch = resume_epoch(owner) or resume_epoch(status)
+            if old_epoch >= MAX_RESUME_EPOCH:
+                raise ValueError("run has been resumed too many times")
+            epoch = old_epoch + 1
+            self._unpark_before_continue(run_id, owner)
+            prepared = {**owner, "state": "creating", RESUME_EPOCH_KEY: epoch}
+            creating = {
+                **status, "run_id": run_id, "status": "creating",
+                "alive": False, RESUME_EPOCH_KEY: epoch,
+            }
+            creating.pop("finished_at", None)
+            bus._atomic_json_write(bus.owner_path, bus._mask_owner(prepared))
+            bus._atomic_json_write(bus.status_path, creating)
+            return prepared, epoch
+
     def _unpark_before_continue(self, run_id: str, owner: dict[str, Any]) -> None:
         """Put back the parked workspace of ``run_id`` before an in-place continue.
 
@@ -2068,13 +2112,42 @@ class RunSupervisor:
         workspace = str(owner.get("workspace") or "")
         if not workspace:
             return
+        current_epoch = resume_epoch(owner)
+        try:
+            evidence = park_epoch_evidence(run_id, workspace, current_epoch)
+        except WorkspaceUnparkError as exc:
+            raise ValueError(f"resume refused: {exc}") from exc
+        if evidence.get("read_error"):
+            # Only a SUCCESSFUL empty read may go on.  A failed ref or stash
+            # list read proves nothing about parked work: refuse with the
+            # reason, before the record is consulted or anything is changed.
+            raise ValueError(f"resume refused: {evidence['read_error']}")
+        # Real ref/stash evidence comes FIRST; the record is only a later hint.
         record = self._last_park_record(run_id)
+        if evidence["exists"]:
+            # Evidence is authoritative for the ids; the matching record is a
+            # hint for from_branch and (when necessary) a stash id to verify.
+            hint = record if record and record.get("epoch") == current_epoch else {}
+            record = {
+                **hint,
+                "parked": True,
+                "epoch": current_epoch,
+                "backup_ref": evidence["backup_ref"],
+                "stash": evidence["stash"] or hint.get("stash"),
+                "stash_commit": evidence["stash_commit"] or hint.get("stash_commit"),
+            }
+        elif record is not None and record.get("epoch") is not None:
+            # No REF/STASH of this epoch = no current park, regardless of the
+            # event being absent, false, an error, or a timeout fragment.
+            return
         if record is None or not record.get("parked"):
             return
-        if not record.get("backup_ref"):
-            logger.info("resume %s: park had no backup ref (clean and pushed); nothing to restore", run_id)
+        record_epoch = record.get("epoch")
+        if record_epoch is not None and int(record_epoch) != current_epoch:
             return
         try:
+            # The library distinguishes a genuinely clean park from an empty
+            # newest record while this run's ref or stash still exists.
             unpark_workspace(
                 run_id,
                 workspace,
@@ -2082,12 +2155,16 @@ class RunSupervisor:
                 stash_commit=record.get("stash_commit"),
                 stash_message=record.get("stash"),
                 from_branch=record.get("from_branch"),
-                record_event=lambda event_type, payload: self._record_park_event(
-                    run_id, event_type, payload
-                ),
+                epoch=record.get("epoch"),
+                record_event=(
+                    lambda event_type, payload: self._record_park_event(run_id, event_type, payload)
+                ) if record.get("backup_ref") else None,
             )
         except WorkspaceUnparkError as exc:
-            raise ValueError(f"resume refused: {exc}") from exc
+            ids = f"backup ref {record.get('backup_ref')}"
+            if record.get("stash"):
+                ids += f", stash {record.get('stash')}"
+            raise ValueError(f"resume refused ({ids}): {exc}") from exc
 
     def _last_park_record(self, run_id: str) -> dict[str, Any] | None:
         """The newest ``workspace.parked`` payload of the run's role events."""
@@ -4829,16 +4906,17 @@ class RunSupervisor:
                 # place without putting that state back starts the worker on an
                 # empty base (run A, 20261227T201106Z_7880fdc9). Restore it, or
                 # refuse the resume with a reason; never a silent start.
-                self._unpark_before_continue(run_id, owner)
+                prepared_owner, prepared_epoch = self._unpark_and_advance_resume(run_id)
                 return self._continue_run_in_place(
                     run_id,
                     run_dir=run_dir,
-                    owner=owner,
+                    owner=prepared_owner,
                     status=current,
                     task=task,
                     workspace=workspace,
                     extra_rounds=extra_rounds,
                     role_profiles=entry_role_profiles,
+                    prepared_epoch=prepared_epoch,
                 )
             created = self._create_run_once(
                 task=task,
@@ -4892,6 +4970,7 @@ class RunSupervisor:
         workspace: str,
         extra_rounds: int | None,
         role_profiles: dict[str, Any] | None = None,
+        prepared_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Reopen a terminal run and continue its own round ledger.
 
@@ -4909,10 +4988,12 @@ class RunSupervisor:
 
         if self.attached_only:
             raise ValueError("this API is attached to an existing worker and cannot resume runs")
-        epoch = resume_epoch(owner) or resume_epoch(status)
-        if epoch >= MAX_RESUME_EPOCH:
-            raise ValueError("run has been resumed too many times")
-        epoch += 1
+        epoch = prepared_epoch
+        if epoch is None:
+            epoch = resume_epoch(owner) or resume_epoch(status)
+            if epoch >= MAX_RESUME_EPOCH:
+                raise ValueError("run has been resumed too many times")
+            epoch += 1
         agent = str(owner.get("agent") or "codex")
         if agent not in _AGENT_CHOICES:
             raise ValueError(f"run cannot be continued: unknown agent {agent!r}")

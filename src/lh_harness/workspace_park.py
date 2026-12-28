@@ -11,6 +11,8 @@ backup ref and a named stash, both recorded in the run's report and events.
 
 from __future__ import annotations
 
+import contextvars
+import functools
 import logging
 import os
 import re
@@ -33,10 +35,18 @@ _BACKUP_REF_NS = "refs/lh-harness/parked"
 _UNPARK_MARKER = "lh-harness/unparked"
 _PARK_MESSAGE_PREFIX = "lh-harness park "
 _UNPARK_MESSAGE_PREFIX = "lh-harness unpark "
+_PARK_OVERALL_SECONDS = 120.0
+_GIT_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "lh_harness_park_git_deadline", default=None
+)
 
 
 class WorkspaceParkError(RuntimeError):
     """Parking failed in a non-recoverable way; the workspace is left as-is."""
+
+
+class WorkspaceParkDeadline(WorkspaceParkError):
+    """The whole park exceeded its overall limit, not merely one git call."""
 
 
 def _git(
@@ -57,13 +67,24 @@ def _git(
     env.setdefault("GIT_AUTHOR_EMAIL", "lh-harness@example.invalid")
     env.setdefault("GIT_COMMITTER_NAME", "lh-harness")
     env.setdefault("GIT_COMMITTER_EMAIL", "lh-harness@example.invalid")
-    proc = subprocess.run(
-        git_argv("-C", str(repo), *args),
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=timeout,
-    )
+    deadline = _GIT_DEADLINE.get()
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise WorkspaceParkDeadline("park exceeded its overall 120-second limit")
+        timeout = min(timeout, remaining)
+    try:
+        proc = subprocess.run(
+            git_argv("--no-optional-locks", "-C", str(repo), *args),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if deadline is not None:
+            raise WorkspaceParkDeadline("park exceeded its overall 120-second limit") from exc
+        raise
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
         tail = detail[-1] if detail else "no output"
@@ -78,6 +99,8 @@ def _git_output(repo: Path, *args: str, default: str | None = None, env: dict[st
 
     try:
         return _git(repo, *args, env=env).stdout.strip() or default
+    except WorkspaceParkDeadline:
+        raise
     except (WorkspaceParkError, subprocess.SubprocessError, OSError):
         return default
 
@@ -170,11 +193,129 @@ def _run_branch_from_owner(owner: dict[str, Any]) -> str | None:
     return None
 
 
-def park_workspace(
+def _read_ref_if_present(repo: Path, ref: str) -> str | None:
+    """Return a real ref commit, None only on Git's quiet not-found result."""
+    try:
+        proc = _git(repo, "rev-parse", "--verify", "--quiet", ref, check=False)
+    except WorkspaceParkDeadline:
+        raise
+    except (WorkspaceParkError, OSError, subprocess.SubprocessError) as exc:
+        raise WorkspaceParkError(f"read backup ref {ref} failed: {exc}") from exc
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    if proc.returncode == 0 and stdout:
+        return stdout
+    if proc.returncode == 1 and not stdout and not stderr:
+        return None
+    detail = stderr or stdout or "rev-parse produced no commit"
+    raise WorkspaceParkError(f"read backup ref {ref} failed: {detail[:400]}")
+
+
+def _stash_commits_by_subject(repo: Path, *, required: bool = False) -> dict[str, str]:
+    """All stash commit ids and subjects; list order is deliberately irrelevant."""
+    if required:
+        try:
+            proc = _git(repo, "stash", "list", "--format=%H%x00%gs", check=False)
+        except WorkspaceParkDeadline:
+            raise
+        except (WorkspaceParkError, OSError, subprocess.SubprocessError) as exc:
+            raise WorkspaceParkError(f"read stash list failed: {exc}") from exc
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "stash list failed").strip()
+            raise WorkspaceParkError(f"read stash list failed: {detail[:400]}")
+        listing = proc.stdout or ""
+    else:
+        listing = _git_output(repo, "stash", "list", "--format=%H%x00%gs") or ""
+    result: dict[str, str] = {}
+    for line in listing.splitlines():
+        commit, separator, subject = line.partition("\x00")
+        if separator and commit:
+            result[commit] = subject.strip()
+    return result
+
+
+def _new_stash_for_message(repo: Path, before: set[str], message: str) -> str | None:
+    after = _stash_commits_by_subject(repo, required=True)
+    hits = [commit for commit, subject in after.items()
+            if commit not in before and subject.endswith(message)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def park_epoch_evidence(
+    run_id: str, workspace: str | Path, epoch: int | None
+) -> dict[str, Any]:
+    """Real ids stored for THIS run+epoch; durable evidence, not an event hint."""
+    repo = Path(workspace)
+    suffix = f".e{epoch}" if epoch is not None else ""
+    epoch_suffix = f" e{epoch}" if epoch is not None else ""
+    expected_ref = f"{_BACKUP_REF_NS}/{run_id}{suffix}"
+    expected_message = f"{_PARK_MESSAGE_PREFIX}{run_id}{epoch_suffix}"
+    result: dict[str, Any] = {
+        "exists": False, "backup_ref": None, "backup_commit": None,
+        "stash": None, "stash_commit": None, "epoch": epoch, "read_error": None,
+    }
+    if not (repo / ".git").exists():
+        # Not a Git worktree: NO evidence, hence the pre-existing no-park path.
+        # Besides avoiding an unnecessary child, this preserves the spawn
+        # boundary for non-workspace runs and isolated resume fixtures.
+        return result
+    ref_commit = None
+    stash_commit = None
+    read_errors: list[str] = []
+    try:
+        ref_commit = _read_ref_if_present(repo, expected_ref)
+    except WorkspaceParkError as exc:
+        read_errors.append(str(exc))
+    hits: list[str] = []
+    try:
+        hits = [commit for commit, subject in _stash_commits_by_subject(repo, required=True).items()
+                if subject.endswith(expected_message)]
+        stash_commit = hits[0] if len(hits) == 1 else None
+    except WorkspaceParkError as exc:
+        read_errors.append(str(exc))
+    if read_errors:
+        result.update({
+            "exists": bool(ref_commit or stash_commit),
+            "backup_ref": expected_ref if ref_commit or stash_commit else None,
+            "backup_commit": ref_commit,
+            "stash": expected_message if stash_commit else None,
+            "stash_commit": stash_commit,
+            "read_error": "; ".join(read_errors),
+        })
+        return result
+    if len(hits) > 1:
+        raise WorkspaceUnparkError(
+            f"backup ref {expected_ref} and stash {expected_message} have "
+            f"ambiguous commits: {', '.join(commit[:12] for commit in hits)}"
+        )
+    if stash_commit and ref_commit:
+        parents = (_git_output(repo, "rev-list", "--parents", "-n", "1", stash_commit) or "").split()
+        if len(parents) < 2 or parents[1] != ref_commit:
+            raise WorkspaceUnparkError(
+                f"backup ref {expected_ref} ({ref_commit[:12]}) does not match "
+                f"stash {expected_message} ({stash_commit[:12]})"
+            )
+    if stash_commit and not ref_commit:
+        raise WorkspaceUnparkError(
+            f"backup ref {expected_ref} is gone while stash "
+            f"{expected_message} ({stash_commit[:12]}) exists"
+        )
+    result.update({
+        "exists": bool(ref_commit or stash_commit),
+        "backup_ref": expected_ref if ref_commit or stash_commit else None,
+        "backup_commit": ref_commit,
+        "stash": expected_message if stash_commit else None,
+        "stash_commit": stash_commit,
+    })
+    return result
+
+
+def _park_workspace_impl(
     run_id: str,
     workspace: str | Path,
     owner: dict[str, Any] | None = None,
     *,
+    epoch: int | None = None,
     record_event: Callable[[str, dict[str, Any]], None] | None = None,
     record_report: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
@@ -194,6 +335,8 @@ def park_workspace(
     repo = Path(workspace).expanduser().resolve()
     result: dict[str, Any] = {
         "parked": False,
+        "run_id": run_id,
+        "epoch": epoch,
         "workspace": str(repo),
         "from_branch": None,
         "default_branch": None,
@@ -235,9 +378,12 @@ def park_workspace(
     stash_message = None
 
     if needs_backup:
-        backup_ref = f"{_BACKUP_REF_NS}/{run_id}"
+        suffix = f".e{epoch}" if epoch is not None else ""
+        backup_ref = f"{_BACKUP_REF_NS}/{run_id}{suffix}"
         try:
             _git(repo, "update-ref", backup_ref, "HEAD")
+        except WorkspaceParkDeadline:
+            raise
         except WorkspaceParkError as exc:
             result["error"] = f"could not create backup ref {backup_ref}: {exc}"
             _maybe_emit(record_event, run_id, result)
@@ -248,25 +394,55 @@ def park_workspace(
         # none, and `git stash push` on it is an error, not a stash.  Either
         # way the backup ref preserves every commit, so nothing is lost.
         if dirty:
-            stash_message = f"{_PARK_MESSAGE_PREFIX}{run_id}"
+            epoch_suffix = f" e{epoch}" if epoch is not None else ""
+            stash_message = f"{_PARK_MESSAGE_PREFIX}{run_id}{epoch_suffix}"
             try:
-                _git(
-                    repo,
-                    "stash",
-                    "push",
-                    "-u",
-                    "-m",
-                    stash_message,
-                )
+                before_stashes = set(_stash_commits_by_subject(repo, required=True))
+            except WorkspaceParkDeadline:
+                raise
             except WorkspaceParkError as exc:
-                result["error"] = f"created backup ref {backup_ref} but stash failed: {exc}"
+                # The before list is the baseline for "our NEW stash": without
+                # it no after-read can prove what the push stored.  Refuse
+                # before the push, naming the backup ref that already exists.
+                result["error"] = f"created backup ref {backup_ref} but {exc}; no stash was attempted"
                 _maybe_emit(record_event, run_id, result)
                 return result
+            stash_error: WorkspaceParkError | None = None
+            try:
+                _git(repo, "stash", "push", "-u", "-m", stash_message)
+            except WorkspaceParkError as exc:
+                stash_error = exc
+            # A late reset/index.lock error does not make the newest same-name
+            # stash ours.  Compare the whole before/after sets: only one NEW
+            # entry with our exact run+epoch can answer, wherever it now sits.
+            try:
+                stored = _new_stash_for_message(repo, before_stashes, stash_message)
+            except WorkspaceParkDeadline:
+                raise
+            except WorkspaceParkError as exc:
+                # The after read FAILED: whether the push stored our work is
+                # unknown, not "nothing new".  Keep the ids; the resume's own
+                # evidence read decides, and a failed read there refuses too.
+                result["stash"] = stash_message
+                result["error"] = (
+                    f"created backup ref {backup_ref} and attempted stash "
+                    f"{stash_message!r}, but the stash list could not be read "
+                    f"after the push: {exc}; tree still dirty: {not _tree_is_clean(repo)}"
+                )
+                _maybe_emit(record_event, run_id, result)
+                return result
+            if stored is None:
+                tree_dirty = not _tree_is_clean(repo)
+                detail = f": {stash_error}" if stash_error is not None else ""
+                result["tree_dirty"] = tree_dirty
+                result["error"] = (
+                    f"created backup ref {backup_ref} but no new stash for "
+                    f"{stash_message!r} was stored{detail}; tree still dirty: {tree_dirty}"
+                )
+                _maybe_emit(record_event, run_id, result)
+                return result
+            result["stash_commit"] = stored
             result["stash"] = stash_message
-            # easybutt0n-140: the message is not an id (entries can be reordered
-            # or dropped); unpark needs the commit. rev-parse of the ref we just
-            # created; if it fails the park still stands, only the id is missing.
-            result["stash_commit"] = _git_output(repo, "rev-parse", "refs/stash")
 
     try:
         _git(repo, "checkout", "--detach", f"origin/{default_branch}")
@@ -290,6 +466,7 @@ def park_workspace(
                 "schema_version": 2,
                 "status": "parked",
                 "run_id": run_id,
+                "epoch": epoch,
                 "parked_at": time.time(),
                 "workspace": str(repo),
                 "from_branch": from_branch,
@@ -304,6 +481,55 @@ def park_workspace(
     return result
 
 
+def park_workspace(
+    run_id: str,
+    workspace: str | Path,
+    owner: dict[str, Any] | None = None,
+    *,
+    epoch: int | None = None,
+    record_event: Callable[[str, dict[str, Any]], None] | None = None,
+    record_report: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Park with a whole-operation bound; ``epoch=None`` reads/writes legacy names.
+
+    The service always supplies an epoch.  Direct library callers can construct
+    legacy records for compatibility tests.  A competing status or resume lock
+    waits for no more than this bounded park before it can no-op or proceed.
+    """
+    repo = Path(workspace).expanduser().resolve()
+    token = _GIT_DEADLINE.set(time.monotonic() + _PARK_OVERALL_SECONDS)
+    try:
+        return _park_workspace_impl(
+            run_id, workspace, owner, epoch=epoch,
+            record_event=record_event, record_report=record_report,
+        )
+    except WorkspaceParkDeadline as exc:
+        # The limit closes the ATTEMPT, not our duty to name work Git already
+        # stored.  Evidence reads after expiry MUST NOT return all-null ids.
+        _GIT_DEADLINE.reset(token)
+        token = None
+        result = {
+            "parked": False, "run_id": run_id, "epoch": epoch,
+            "workspace": str(repo), "from_branch": None, "default_branch": None,
+            "backup_ref": None, "stash": None, "stash_commit": None,
+            "error": str(exc),
+        }
+        try:
+            evidence = park_epoch_evidence(run_id, repo, epoch)
+            result.update({key: evidence[key] for key in ("backup_ref", "stash", "stash_commit")})
+            if evidence.get("read_error"):
+                # Ids that COULD be read are kept; the failed part is reported,
+                # never folded into "no evidence".  Resume re-reads and refuses.
+                result["error"] = f"{exc}; {evidence['read_error']}"
+        except WorkspaceUnparkError as evidence_error:
+            result["error"] = f"{exc}; {evidence_error}"
+        _maybe_emit(record_event, run_id, result)
+        return result
+    finally:
+        if token is not None:
+            _GIT_DEADLINE.reset(token)
+
+
 def _maybe_emit(
     record_event: Callable[[str, dict[str, Any]], None] | None,
     run_id: str,
@@ -316,6 +542,7 @@ def _maybe_emit(
             "workspace.parked",
             {
                 "run_id": run_id,
+                "epoch": result.get("epoch"),
                 "workspace": result.get("workspace"),
                 "from_branch": result.get("from_branch"),
                 "default_branch": result.get("default_branch"),
@@ -333,6 +560,24 @@ def _maybe_emit(
 
 class WorkspaceUnparkError(RuntimeError):
     """Resume cannot put the parked state back cleanly; refuses with a reason."""
+
+
+def _park_read_errors_refuse(unpark: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    """``unpark_workspace`` has ONE error type for its callers.
+
+    Its own strict reads (backup ref, stash list) raise ``WorkspaceParkError``
+    when git fails; the resume and the web route only know a refused unpark.
+    Converted here once, so no later read can escape as an unhandled error.
+    """
+
+    @functools.wraps(unpark)
+    def refusing(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return unpark(*args, **kwargs)
+        except WorkspaceParkError as exc:
+            raise WorkspaceUnparkError(str(exc)) from exc
+
+    return refusing
 
 
 def unpark_marker_path(repo: Path) -> Path:
@@ -467,7 +712,7 @@ def _stash_union_tree(repo: Path, commit: str) -> str | None:
         if _git_output(repo, "rev-parse", "--verify", "--quiet", f"{commit}^3"):
             listing = _git_output(repo, "ls-tree", "-r", f"{commit}^3") or ""
             proc = subprocess.run(
-                git_argv("-C", str(repo), "update-index", "--index-info"),
+                git_argv("--no-optional-locks", "-C", str(repo), "update-index", "--index-info"),
                 input=listing, capture_output=True, text=True,
                 env=child_env(None, **env_idx), timeout=_GIT_TIMEOUT,
             )
@@ -569,6 +814,7 @@ def _unpark_done(
     return result
 
 
+@_park_read_errors_refuse
 def unpark_workspace(
     run_id: str,
     workspace: str | Path,
@@ -577,6 +823,7 @@ def unpark_workspace(
     stash_commit: str | None,
     stash_message: str | None,
     from_branch: str | None,
+    epoch: int | None = None,
     record_event: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Put back the state ``park_workspace`` took away for ``run_id``.
@@ -616,6 +863,7 @@ def unpark_workspace(
     result: dict[str, Any] = {
         "unparked": False,
         "run_id": run_id,
+        "epoch": epoch,
         "workspace": str(repo),
         "backup_ref": backup_ref,
         "stash_commit": stash_commit,
@@ -627,13 +875,44 @@ def unpark_workspace(
     if not repo.is_dir() or not _is_git_repo(repo) or not _is_inside_worktree(repo):
         raise WorkspaceUnparkError(f"workspace {repo} is not a git worktree")
     if not backup_ref:
+        # A clean and pushed park genuinely has nothing to restore.  A newer
+        # empty record above an older dirty park is different: never discard
+        # evidence merely because the newest record lost its ids (the v6
+        # double-park fault).  These probes are read-only and change nothing.
+        legacy_incident = run_id == "20261228T030002Z_1df81e1d"
+        if epoch is not None or legacy_incident:
+            suffix = f".e{epoch}" if epoch is not None else ""
+            epoch_suffix = f" e{epoch}" if epoch is not None else ""
+            expected_ref = f"{_BACKUP_REF_NS}/{run_id}{suffix}"
+            expected_message = f"{_PARK_MESSAGE_PREFIX}{run_id}{epoch_suffix}"
+            # Only a successful read may conclude "nothing parked": a failed
+            # ref or stash-list read refuses here exactly as the resume does.
+            ref_commit = _read_ref_if_present(repo, expected_ref)
+            stashes = _stash_commits_by_subject(repo, required=True)
+            stash_commits = [commit for commit, subject in stashes.items()
+                             if subject.endswith(expected_message)]
+        else:
+            # A legacy record from an ordinary clean run must not be refused
+            # because earlier parked epochs intentionally retain ref/stash data.
+            expected_ref = f"{_BACKUP_REF_NS}/{run_id}"
+            expected_message = f"{_PARK_MESSAGE_PREFIX}{run_id}"
+            ref_commit = None
+            stash_commits = []
+        if ref_commit or stash_commits:
+            ref_detail = ref_commit[:12] if ref_commit else "absent"
+            stash_detail = ",".join(commit[:12] for commit in stash_commits) if stash_commits else "absent"
+            raise WorkspaceUnparkError(
+                f"park record has no backup ref but parked work exists: "
+                f"backup ref {expected_ref} ({ref_detail}), stash {expected_message} "
+                f"({stash_detail}); refusing to resume without the parked work"
+            )
         # easybutt0n-140 (PR 326 review, point 4): parked=True with no backup
         # ref and no stash means the tree was clean and pushed.  The resume
         # goes on as before this PR; nothing is touched and nothing refuses.
         result["reason"] = "nothing_parked"
         _emit_unpark(record_event, result)
         return result
-    ref_commit = _git_output(repo, "rev-parse", "--verify", "--quiet", backup_ref)
+    ref_commit = _read_ref_if_present(repo, backup_ref)
     if not ref_commit:
         raise WorkspaceUnparkError(f"backup ref {backup_ref} is gone")
     # The stash commit is checked against the run id: the record is trusted
@@ -643,9 +922,11 @@ def unpark_workspace(
         subject = _git_output(repo, "log", "-1", "--format=%s", commit)
         if subject is None:
             raise WorkspaceUnparkError(f"stash {commit[:12]} for run {run_id} is gone (object not found)")
-        if not subject.strip().endswith(f"{_PARK_MESSAGE_PREFIX}{run_id}"):
+        expected_subject = stash_message or f"{_PARK_MESSAGE_PREFIX}{run_id}"
+        if not subject.strip().endswith(expected_subject):
             raise WorkspaceUnparkError(
-                f"stash {commit[:12]} is not a park of run {run_id} (subject {subject[:80]!r})"
+                f"stash {commit[:12]} is not a park of run {run_id} "
+                f"epoch {epoch!r} with the recorded message (subject {subject[:80]!r})"
             )
     elif stash_message:
         # older parks kept only the message (git shows it as "On <b>: <message>")
@@ -763,7 +1044,14 @@ def _find_stash_by_message(repo: Path, message: str, parent: str) -> str | None:
 
     if not message:
         return None
-    listing = _git_output(repo, "stash", "list", "--format=%H %P %gs") or ""
+    # Distinguish a FAILED list read (refuse: reason) from a successful EMPTY
+    # list (the stash is gone: "is gone", as before).  _git_output alone
+    # cannot: it returns None for both.
+    proc = _git(repo, "stash", "list", "--format=%H %P %gs", check=False)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "stash list failed").strip()
+        raise WorkspaceUnparkError(f"read stash list failed while looking for stash {message!r}: {detail[:400]}")
+    listing = proc.stdout or ""
     hits: list[str] = []
     for line in listing.splitlines():
         parts = line.split(None, 2)
