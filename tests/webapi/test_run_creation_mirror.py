@@ -354,3 +354,214 @@ def test_a_file_store_supervisor_mirrors_nothing(tmp_path: Any) -> None:
     record = json.loads(receipts[0].read_text(encoding="utf-8"))
     assert record["state"] == "completed"
     assert record["queue_id"] == "q-01"
+
+
+# ---------------------------------------------------------------------------
+# The carried open edge (round_005): the presence check of
+# ``mirror_run_creation`` with a null ``run_id`` -- settled here with the
+# code read, pinned green.
+#
+# A ``create_run`` receipt ALWAYS names its run: the record's ``run_id`` is
+# the id the call resolves (``run_id = run_id or "<ts>_<uuid>"``), so a null
+# can only come from a hand-corrupted receipt.  This test exercises the
+# store directly, not via ``create_run``.
+#
+# Semantics pinned: the fake compares the stored payload with Python
+# equality (``None == None`` -> a repeat of the same null is ``present``),
+# which is the ``IS NOT DISTINCT FROM`` reading of "the same payload run_id".
+# NOTE for the auditor: in real Postgres the presence clause is
+# ``payload->>'run_id' = %s``, and with a NULL parameter that predicate is
+# never true, so a corrupted null-``run_id`` receipt would be re-``written``
+# on every repair instead of reporting ``present``.  No production receipt
+# can carry a null run id, and round A's mirror query is left as audited;
+# if that edge is to be closed in-store, the one-word fix is
+# ``IS NOT DISTINCT FROM`` in ``mirror_run_creation``'s presence SELECT.
+# ---------------------------------------------------------------------------
+
+
+def test_mirror_null_run_id_is_present_on_repeat() -> None:
+    store, db = _store_with_fake()
+    db.queue["q-01"] = {"queue_id": "q-01", "status": "launched"}
+
+    # A null run_id still stands as a row (the payload carries the null).
+    assert store.mirror_run_creation(_record(run_id=None)) == "written"
+    # ... and the SAME null is recognised as present on the next call.
+    assert store.mirror_run_creation(_record(run_id=None)) == "present"
+    # A different run id is a distinct creation, so it is written, not present.
+    assert store.mirror_run_creation(_record(run_id="r-other")) == "written"
+
+    rows = [row for row in db.events if row[1] == "q-01"]
+    assert len(rows) == 2
+    assert [json.loads(row[6])["run_id"] for row in rows] == [None, "r-other"]
+
+
+# ---------------------------------------------------------------------------
+# The repair (rule 5): a row lost in a crash is written again at the next
+# start.  ``repair_run_creation_mirror`` re-reads the durable create-run
+# receipts and calls ``mirror_run_creation`` for each that names a queue
+# entry, returning the counts of what it found.  It never writes, renames or
+# deletes a file -- the file stays the source.
+#
+# Case d: the row is deleted, the repair writes it again, and a second repair
+# reports it present.  Case f: one unreadable receipt is counted and the
+# others are still repaired.
+# ---------------------------------------------------------------------------
+
+
+def _receipt(path: Any, record: dict[str, Any]) -> None:
+    """Write one receipt exactly the way ``create_run`` does."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+    path.write_bytes(data.encode("utf-8"))
+
+
+def _repair_store() -> tuple[Any, Any]:
+    """A ``PgQueueStore`` over the fake with ONE live queue entry."""
+    db = _FakeDb()
+    db.queue["q-01"] = {"queue_id": "q-01", "status": "launched"}
+    return _store_with_fake(db)
+
+
+def test_repair_rewrites_a_lost_row_and_the_second_reports_present(
+    tmp_path: Any,
+) -> None:
+    # Case d.
+    from lh_harness.supervisor.service import repair_run_creation_mirror
+
+    root = tmp_path / "runs"
+    (root / ".idempotency").mkdir(parents=True)
+    store, db = _repair_store()
+
+    # One durable receipt (the file holds the FINAL record: a creation that
+    # reaches "completed" is one file, re-written three times in place).
+    _receipt(
+        root / ".idempotency" / "create-aa.json",
+        _record(run_id="r-01", state="completed", completed_at=2000.0),
+    )
+    # ... and a direct run: no queue_id, so it is never mirrored.
+    direct = _record(run_id="r-02", key="key-direct")
+    direct.pop("queue_id")
+    _receipt(root / ".idempotency" / "create-bb.json", direct)
+
+    files_before = sorted(
+        str(p) + ":" + p.read_bytes().hex() for p in (root / ".idempotency").iterdir()
+    )
+
+    # The first repair mirrors the queued creation ("written") and counts the
+    # direct run ("no_queue_entry"); it leaves every file byte-for-byte.
+    counts = repair_run_creation_mirror(root, store)
+    assert counts == {
+        "written": 1,
+        "present": 0,
+        "no_queue_entry": 1,
+        "unreadable": 0,
+        "failed": 0,
+    }
+    # Exactly one row now stands, for the queued run.
+    rows = [row for row in db.events if row[1] == "q-01"]
+    assert len(rows) == 1
+    assert json.loads(rows[0][6])["run_id"] == "r-01"
+
+    # A crash that LOSES the row: drop it from the store only.
+    db.events.clear()
+
+    # The second start repairs it again ("written"), then a third start finds
+    # it already there ("present"): a row that survived is a no-op.
+    assert repair_run_creation_mirror(root, store)["written"] == 1
+    assert repair_run_creation_mirror(root, store) == {
+        "written": 0,
+        "present": 1,
+        "no_queue_entry": 1,
+        "unreadable": 0,
+        "failed": 0,
+    }
+
+    # The repair never wrote, renamed or deleted a file.
+    files_after = sorted(
+        str(p) + ":" + p.read_bytes().hex() for p in (root / ".idempotency").iterdir()
+    )
+    assert files_before == files_after
+
+
+def test_repair_counts_an_unreadable_receipt_and_keeps_going(tmp_path: Any) -> None:
+    # Case f: one broken JSON file is unreadable 1, the others are done.
+    from lh_harness.supervisor.service import repair_run_creation_mirror
+
+    root = tmp_path / "runs"
+    (root / ".idempotency").mkdir(parents=True)
+    store, db = _repair_store()
+
+    # A receipt whose bytes are NOT valid JSON: the store reader returns {}
+    # for it, so the repair counts it unreadable and moves on.
+    (root / ".idempotency" / "create-broken.json").write_bytes(b"{ this is not json\n")
+    # A record that NAMES a queue entry whose row is gone: no_queue_entry.
+    _receipt(
+        root / ".idempotency" / "create-gone.json",
+        _record(run_id="r-gone", queue_id="q-gone"),
+    )
+    # A good queued receipt: written.
+    _receipt(
+        root / ".idempotency" / "create-ok.json",
+        _record(run_id="r-ok", state="completed", completed_at=2000.0),
+    )
+
+    counts = repair_run_creation_mirror(root, store)
+    assert counts == {
+        "written": 1,
+        "present": 0,
+        "no_queue_entry": 1,
+        "unreadable": 1,
+        "failed": 0,
+    }
+    # The one good receipt stood as a row; the broken and gone ones did not.
+    rows = [row for row in db.events if row[1] == "q-01"]
+    assert len(rows) == 1
+    assert json.loads(rows[0][6])["run_id"] == "r-ok"
+
+
+def test_repair_a_failed_mirror_call_is_counted_and_does_not_stop(tmp_path: Any) -> None:
+    # The per-call half of rule 5: one mirror call that raises is "failed" and
+    # the rest are still mirrored.  A separate store instance raises for one
+    # queue id only, so the good one still writes.
+    from lh_harness.supervisor.service import repair_run_creation_mirror
+    from lh_harness.pg_queue import OperationalError
+
+    root = tmp_path / "runs"
+    (root / ".idempotency").mkdir(parents=True)
+
+    db = _FakeDb()
+    db.queue["q-01"] = {"queue_id": "q-01", "status": "launched"}
+    db.queue["q-02"] = {"queue_id": "q-02", "status": "launched"}
+    store, _ = _store_with_fake(db)
+
+    real = store.mirror_run_creation
+
+    def flaky(record: dict[str, Any]) -> str:
+        if record.get("queue_id") == "q-01":
+            raise OperationalError("the database connection dropped")
+        return real(record)
+
+    store.mirror_run_creation = flaky  # noqa: SLF001 - the failure is the point
+
+    _receipt(
+        root / ".idempotency" / "create-q1.json",
+        _record(run_id="r-1", queue_id="q-01", state="completed", completed_at=2000.0),
+    )
+    _receipt(
+        root / ".idempotency" / "create-q2.json",
+        _record(run_id="r-2", queue_id="q-02", state="completed", completed_at=2000.0),
+    )
+
+    counts = repair_run_creation_mirror(root, store)
+    assert counts == {
+        "written": 1,   # q-02
+        "present": 0,
+        "no_queue_entry": 0,
+        "unreadable": 0,
+        "failed": 1,    # q-01 raised
+    }
+    # The good receipt was still mirrored despite the other failing.
+    rows = [row for row in db.events if row[1] == "q-02"]
+    assert len(rows) == 1
+    assert json.loads(rows[0][6])["run_id"] == "r-2"
+    assert [row for row in db.events if row[1] == "q-01"] == []

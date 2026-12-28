@@ -1327,6 +1327,107 @@ def _lifecycle_command_id(kind: str, epoch: int) -> str:
     return f"lifecycle-{kind}" if epoch <= 0 else f"lifecycle-{kind}@{epoch}"
 
 
+def repair_run_creation_mirror(runs_root: str | Path, store: Any) -> dict[str, int]:
+    """Re-mirror every durable run-creation receipt into ``harness.queue_events``.
+
+    Rule 5 (easybutt0n-176, C3 letter a): the file stays the source of truth.
+    A row lost in a crash is written again at the next start of the service, so
+    this re-reads the create-run receipts under ``<runs_root>/.idempotency`` and
+    calls ``store.mirror_run_creation`` for each that names a queue entry.  It
+    only READS the receipts -- it never writes, renames or deletes a file.
+
+    Returns the counts:
+
+    * ``written``        -- the row was (re)written by the mirror;
+    * ``present``        -- the row already stood there (a no-op);
+    * ``no_queue_entry`` -- the record names no queue entry to mirror into
+      (``queue_events.queue_id`` is NOT NULL and references ``harness.queue``,
+      so a direct run has no row);
+    * ``unreadable``     -- the receipt could not be read as a JSON object;
+    * ``failed``         -- the mirror call raised for that record.
+
+    One unreadable file, or one mirror call that raises, never stops the rest:
+    each receipt is handled on its own, and the failure is counted and logged.
+    """
+    counts = {"written": 0, "present": 0, "no_queue_entry": 0, "unreadable": 0, "failed": 0}
+    directory = Path(runs_root) / ".idempotency"
+    try:
+        paths = sorted(directory.glob("create-*.json"))
+    except OSError:
+        paths = []
+    for path in paths:
+        # The same bounded reader ``create_run`` uses for the receipt: a broken
+        # or oversized file yields {}, which the repair counts as unreadable.
+        record = _read_json(path)
+        if not record:
+            counts["unreadable"] += 1
+            logger.warning(
+                "easybutt0n-176: could not read run-creation receipt %s; "
+                "the other receipts are still mirrored",
+                path,
+            )
+            continue
+        if not record.get("queue_id"):
+            # A direct run (no queue entry) cannot stand as a row: the foreign
+            # key makes it un-mirrorable, so the repair counts it and moves on.
+            counts["no_queue_entry"] += 1
+            continue
+        try:
+            outcome = store.mirror_run_creation(record)
+        except Exception as exc:  # noqa: BLE001 - one bad receipt must not stop the rest
+            counts["failed"] += 1
+            logger.warning(
+                "easybutt0n-176: repair could not mirror run creation %s (%s); "
+                "the file stays the source and a later start retries it",
+                record.get("run_id"),
+                type(exc).__name__,
+            )
+            continue
+        if outcome == "no_queue_entry":
+            counts["no_queue_entry"] += 1
+        elif outcome == "present":
+            counts["present"] += 1
+        elif outcome == "written":
+            counts["written"] += 1
+        else:
+            # ``mirror_run_creation`` promises exactly the three values above;
+            # anything else is a contract break, so treat it as a failure.
+            counts["failed"] += 1
+            logger.warning(
+                "easybutt0n-176: repair got unexpected mirror answer %r for run %s",
+                outcome,
+                record.get("run_id"),
+            )
+    return counts
+
+
+def run_mirror_repair_in_background(runs_root: str | Path, store: Any) -> None:
+    """Run the run-creation repair once, in the background, after start.
+
+    The web service calls this after ``launcher.start()`` and only when the
+    queue store owns the ``harness.queue_events`` table (a ``PgQueueStore``).
+    The repair runs in a daemon thread so it never delays the service coming
+    up, and it logs its counts in one line.
+    """
+
+    def _work() -> None:
+        counts = repair_run_creation_mirror(runs_root, store)
+        logger.info(
+            "easybutt0n-176: repaired run-creation mirror "
+            "(written=%d present=%d no_queue_entry=%d unreadable=%d failed=%d)",
+            counts["written"],
+            counts["present"],
+            counts["no_queue_entry"],
+            counts["unreadable"],
+            counts["failed"],
+        )
+
+    thread = threading.Thread(
+        target=_work, name="lh-harness-repair-run-creation-mirror", daemon=True
+    )
+    thread.start()
+
+
 class RunSupervisor:
     """Own worker processes and persist their lifecycle metadata."""
 
