@@ -50,7 +50,12 @@ from .lifecycle import (
 )
 from ..agent_registry import normalise_reasoning_effort, supports_reasoning_effort
 from .. import worker_isolation
-from ..workspace_park import WorkspaceUnparkError, park_workspace, unpark_workspace
+from ..workspace_park import (
+    WorkspaceUnparkError,
+    park_epoch_evidence,
+    park_workspace,
+    unpark_workspace,
+)
 from ..run_outcome import OutcomeCache
 from ..types import (
     DEFAULT_CLAUDE_MODEL,
@@ -2108,12 +2113,31 @@ class RunSupervisor:
         if not workspace:
             return
         record = self._last_park_record(run_id)
+        current_epoch = resume_epoch(owner)
+        try:
+            evidence = park_epoch_evidence(run_id, workspace, current_epoch)
+        except WorkspaceUnparkError as exc:
+            raise ValueError(f"resume refused: {exc}") from exc
+        if evidence["exists"]:
+            # Evidence is authoritative for the ids; the matching record is a
+            # hint for from_branch and (when necessary) a stash id to verify.
+            hint = record if record and record.get("epoch") == current_epoch else {}
+            record = {
+                **hint,
+                "parked": True,
+                "epoch": current_epoch,
+                "backup_ref": evidence["backup_ref"],
+                "stash": evidence["stash"] or hint.get("stash"),
+                "stash_commit": evidence["stash_commit"] or hint.get("stash_commit"),
+            }
+        elif record is not None and record.get("epoch") is not None:
+            # No REF/STASH of this epoch = no current park, regardless of the
+            # event being absent, false, an error, or a timeout fragment.
+            return
         if record is None or not record.get("parked"):
             return
         record_epoch = record.get("epoch")
-        if record_epoch is not None and int(record_epoch) != resume_epoch(owner):
-            # An earlier epoch's retained record is history, not a park of the
-            # current attempt.  Only a CURRENT empty record can be suspicious.
+        if record_epoch is not None and int(record_epoch) != current_epoch:
             return
         try:
             # The library distinguishes a genuinely clean park from an empty

@@ -10,7 +10,7 @@ import pytest
 import lh_harness.supervisor.service as service_module
 import lh_harness.workspace_park as park_module
 from lh_harness.supervisor.service import RunSupervisor
-from lh_harness.workspace_park import WorkspaceParkError, park_workspace, unpark_marker_path
+from lh_harness.workspace_park import WorkspaceParkDeadline, WorkspaceParkError, park_workspace, unpark_marker_path
 
 from .test_launcher_workspace_guard import _git, _make_repo
 from .test_workspace_park import _owner, _snapshot
@@ -321,3 +321,50 @@ def test_whole_park_deadline_reports_not_parked_and_marks_epoch(
     assert events[0]["payload"]["parked"] is False
     assert "overall" in events[0]["payload"]["error"]
     assert supervisor._bus(RUN).read_owner()["parked_epoch"] == "0"
+
+
+@pytest.mark.parametrize("stop_index", range(1, 14))
+def test_resume_after_deadline_at_each_park_git_call_restores_or_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_index: int
+) -> None:
+    """Expire after every real Git call in park. The after-push IDs are kept;
+    afterwards only byte-identical work or a named refusal is acceptable."""
+    repo = _make_repo(tmp_path)
+    expected = b"round bytes: \x00\x01\xff\n"
+    (repo / "notes.txt").write_bytes(expected)
+    runs_root = tmp_path / "runs"
+    run_id = f"{RUN}-deadline-{stop_index}"
+    supervisor = _seed_run(runs_root, run_id, repo)
+    real_git = park_module._git
+    calls = {"n": 0}
+
+    def expire_after(repo_arg: Path, *args: str, **kwargs):
+        proc = real_git(repo_arg, *args, **kwargs)
+        calls["n"] += 1
+        if calls["n"] == stop_index:
+            # Model the real whole-park limit, not a one-off Git exception:
+            # later Git calls must also see the expired operation context.
+            park_module._GIT_DEADLINE.set(park_module.time.monotonic())
+            raise WorkspaceParkDeadline("forced deadline after git call")
+        return proc
+
+    monkeypatch.setattr(park_module, "_git", expire_after)
+    supervisor._maybe_park_terminal_workspace(run_id, {"status": "failed"})
+    assert calls["n"] >= stop_index, "the requested real git call did not execute"
+    events = [e for e in _events(runs_root, run_id) if e["type"] == "workspace.parked"]
+    assert len(events) == 1
+    payload = events[0]["payload"]
+    if stop_index >= 8:
+        assert payload["backup_ref"] == f"refs/lh-harness/parked/{run_id}.e0", payload
+    if stop_index >= 10:
+        assert payload["stash"] == f"lh-harness park {run_id} e0"
+        assert payload["stash_commit"], payload
+    try:
+        supervisor._unpark_and_advance_resume(run_id)
+    except ValueError as exc:
+        message = str(exc)
+        assert stop_index in (8, 9), (stop_index, message)
+        assert "uncommitted changes" in message
+    else:
+        assert (repo / "notes.txt").read_bytes() == expected, stop_index
+        assert supervisor._bus(run_id).read_status()["status"] == "creating"

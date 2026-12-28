@@ -210,6 +210,46 @@ def _new_stash_for_message(repo: Path, before: set[str], message: str) -> str | 
     return hits[0] if len(hits) == 1 else None
 
 
+def park_epoch_evidence(
+    run_id: str, workspace: str | Path, epoch: int | None
+) -> dict[str, Any]:
+    """Real ids stored for THIS run+epoch; durable evidence, not an event hint."""
+    repo = Path(workspace)
+    suffix = f".e{epoch}" if epoch is not None else ""
+    epoch_suffix = f" e{epoch}" if epoch is not None else ""
+    expected_ref = f"{_BACKUP_REF_NS}/{run_id}{suffix}"
+    expected_message = f"{_PARK_MESSAGE_PREFIX}{run_id}{epoch_suffix}"
+    ref_commit = _git_output(repo, "rev-parse", "--verify", "--quiet", expected_ref)
+    hits = [commit for commit, subject in _stash_commits_by_subject(repo).items()
+            if subject.endswith(expected_message)]
+    if len(hits) > 1:
+        raise WorkspaceUnparkError(
+            f"backup ref {expected_ref} and stash {expected_message} have "
+            f"ambiguous commits: {', '.join(commit[:12] for commit in hits)}"
+        )
+    stash_commit = hits[0] if hits else None
+    if stash_commit and ref_commit:
+        parents = (_git_output(repo, "rev-list", "--parents", "-n", "1", stash_commit) or "").split()
+        if len(parents) < 2 or parents[1] != ref_commit:
+            raise WorkspaceUnparkError(
+                f"backup ref {expected_ref} ({ref_commit[:12]}) does not match "
+                f"stash {expected_message} ({stash_commit[:12]})"
+            )
+    if stash_commit and not ref_commit:
+        raise WorkspaceUnparkError(
+            f"backup ref {expected_ref} is gone while stash "
+            f"{expected_message} ({stash_commit[:12]}) exists"
+        )
+    return {
+        "exists": bool(ref_commit or stash_commit),
+        "backup_ref": expected_ref if ref_commit or stash_commit else None,
+        "backup_commit": ref_commit,
+        "stash": expected_message if stash_commit else None,
+        "stash_commit": stash_commit,
+        "epoch": epoch,
+    }
+
+
 def _park_workspace_impl(
     run_id: str,
     workspace: str | Path,
@@ -282,6 +322,8 @@ def _park_workspace_impl(
         backup_ref = f"{_BACKUP_REF_NS}/{run_id}{suffix}"
         try:
             _git(repo, "update-ref", backup_ref, "HEAD")
+        except WorkspaceParkDeadline:
+            raise
         except WorkspaceParkError as exc:
             result["error"] = f"could not create backup ref {backup_ref}: {exc}"
             _maybe_emit(record_event, run_id, result)
@@ -377,16 +419,26 @@ def park_workspace(
             record_event=record_event, record_report=record_report,
         )
     except WorkspaceParkDeadline as exc:
+        # The limit closes the ATTEMPT, not our duty to name work Git already
+        # stored.  Evidence reads after expiry MUST NOT return all-null ids.
+        _GIT_DEADLINE.reset(token)
+        token = None
         result = {
             "parked": False, "run_id": run_id, "epoch": epoch,
             "workspace": str(repo), "from_branch": None, "default_branch": None,
             "backup_ref": None, "stash": None, "stash_commit": None,
             "error": str(exc),
         }
+        try:
+            evidence = park_epoch_evidence(run_id, repo, epoch)
+            result.update({key: evidence[key] for key in ("backup_ref", "stash", "stash_commit")})
+        except WorkspaceUnparkError as evidence_error:
+            result["error"] = f"{exc}; {evidence_error}"
         _maybe_emit(record_event, run_id, result)
         return result
     finally:
-        _GIT_DEADLINE.reset(token)
+        if token is not None:
+            _GIT_DEADLINE.reset(token)
 
 
 def _maybe_emit(
