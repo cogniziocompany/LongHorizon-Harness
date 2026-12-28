@@ -1639,9 +1639,14 @@ async def _human_gate(ctx: _GateContext, outcome: str, round_index: int, task_st
 
     ``stop_answer`` names the one offered answer that means stop.  The dashboard
     sends a clicked answer as "continue" with the answer as its text, so without
-    this a click on "Stop the run" would go on (easybutt0n-493).
+    this a click on "Stop the run" would go on (easybutt0n-493).  Only a gate
+    INSIDE a round names one: that round has not ended, so the round limit is
+    not reached yet, and the answer must neither grant rounds nor end the run
+    as out of rounds.  The limit is judged at that round's own end.
     """
-    reached_max = (not ctx.completion_satisfied) and round_index >= ctx.round_budget
+    reached_max = (
+        not stop_answer and not ctx.completion_satisfied and round_index >= ctx.round_budget
+    )
     # `ctx.abort_reason` is only assigned below, so the reason is derived here to
     # keep "ran out of rounds" distinguishable from "blocked" in the reply. `ask`
     # is excluded: the manager is asking a mid-task question, so the run is not

@@ -88,14 +88,20 @@ async def _run_worker(
     replies: list[Any],
     on_lost_executor: str | None = None,
     human_hook=None,
+    max_rounds: int | None = None,
+    language: str = "en",
 ):
     """One worker of the loss scenario on ``root``; returns (report, agent)."""
 
     agent = _ScriptedAgent(replies)
+    config = _config_for(root, on_lost_executor)
+    config.prompt_language = language
+    if max_rounds is not None:
+        config.max_total_episodes = max_rounds
     report = await run(
         task="finish the refactor",
         env=LocalEnvironment(str(root / "tmp")),
-        config=_config_for(root, on_lost_executor),
+        config=config,
         agent=agent,
         resume=resume,
         human_hook=human_hook,
@@ -717,3 +723,41 @@ async def test_a_loss_reported_by_a_dead_resume_is_still_told_without_the_option
     report, _agent = await _run_worker(root, resume=True, replies=[_EXECUTED, _CLEAN_AUDIT, _DONE])
     assert report["status"] == "complete"
     assert "executor_lost_1_raw_trajectory.jsonl" in _prompt_of_round_two(root)
+
+
+def _granted_rounds(root: Path) -> list[dict[str, Any]]:
+    return [event for event in _events(root) if event.get("event") == "human_continue_after_finish"]
+
+
+@pytest.mark.asyncio
+async def test_start_again_at_the_round_limit_grants_no_round(tmp_path: Path) -> None:
+    root = tmp_path / "ask"
+    await _lose_round_two(root, on_lost_executor="ask", max_rounds=2)
+    # On a resume the budget counts from the last completed round: 1 more is round 2.
+    hook, calls = _deciding_hook(
+        {"ask": {"action": "continue", "instructions": "Start again, check first"}, "progress": {"action": "stop"}}
+    )
+    report, _agent = await _run_worker(
+        root, resume=True, replies=[_EXECUTED, _CLEAN_AUDIT], on_lost_executor="ask", human_hook=hook, max_rounds=1
+    )
+    assert _ask_gates(calls)[0]["reached_max"] is False, "round 2 has not ended yet"
+    assert _granted_rounds(root) == [], "the answer grants no round"
+    assert [call["reached_max"] for call in calls if call["outcome"] == "progress"] == [True], "judged at its end"
+    assert report["abort_reason"] == "max_rounds_exhausted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", ["en", "zh"])
+async def test_stop_at_the_round_limit_is_the_persons_stop(tmp_path: Path, language: str) -> None:
+    from lh_harness.prompt_texts import LOST_EXECUTOR_RESTART_ANSWERS
+
+    root = tmp_path / "ask"
+    await _lose_round_two(root, on_lost_executor="ask", max_rounds=2, language=language)
+    stop = LOST_EXECUTOR_RESTART_ANSWERS[language][1]
+    hook, _calls = _deciding_hook({"ask": {"action": "continue", "instructions": stop}})
+    report, _agent = await _run_worker(
+        root, resume=True, replies=[_EXECUTED], on_lost_executor="ask", human_hook=hook, max_rounds=1, language=language
+    )
+    assert report["abort_reason"] == "human_abort"
+    assert _granted_rounds(root) == []
+    assert [event["action"] for event in _decision_events(root)] == ["stop"]
