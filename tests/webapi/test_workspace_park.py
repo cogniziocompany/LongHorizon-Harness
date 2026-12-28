@@ -824,3 +824,97 @@ def test_unpark_half_apply_with_a_foreign_file_on_top_is_refused(tmp_path: Path)
     with pytest.raises(WorkspaceUnparkError, match="uncommitted changes"):
         _unpark(RUN, repo, result)
     assert _snapshot(repo) == before
+
+
+def _commit_person_work_after_park(repo: Path, branch: str) -> str:
+    _git(repo, "checkout", "-q", branch)
+    (repo / "person.txt").write_text("human work\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "human commit after park")
+    return _git(repo, "rev-parse", branch)
+
+
+def _assert_person_commit_preserved(repo: Path, branch: str, person: str) -> None:
+    _git(repo, "merge-base", "--is-ancestor", person, branch)
+    assert _git(repo, "show", f"{branch}:person.txt") == "human work"
+
+
+def test_unpark_main_moved_after_park_refuses_without_moving_it(tmp_path: Path) -> None:
+    """PR 326 review 2, C1: a new commit on main after the park is never
+    rewound by the restore's ``checkout -B``."""
+
+    repo = _make_repo(tmp_path)
+    _dirty(repo)
+    result = _park(RUN, repo)
+    person = _commit_person_work_after_park(repo, "main")
+    before = _snapshot(repo)
+    with pytest.raises(WorkspaceUnparkError, match="branch main moved after the park"):
+        _unpark(RUN, repo, result)
+    assert _snapshot(repo) == before
+    _assert_person_commit_preserved(repo, "main", person)
+    assert (repo / "person.txt").read_text(encoding="utf-8") == "human work\n"
+
+
+def test_unpark_run_branch_moved_after_park_refuses_without_moving_it(tmp_path: Path) -> None:
+    """PR 326 review 2, C6: the same guard covers a named run branch."""
+
+    repo = _make_repo(tmp_path)
+    _feature_branch(repo, "feat/run")
+    _dirty(repo)
+    result = _park(RUN, repo, owner=_owner("feat/run"))
+    assert result["from_branch"] == "feat/run"
+    person = _commit_person_work_after_park(repo, "feat/run")
+    before = _snapshot(repo)
+    with pytest.raises(WorkspaceUnparkError, match="branch feat/run moved after the park"):
+        _unpark(RUN, repo, result)
+    assert _snapshot(repo) == before
+    _assert_person_commit_preserved(repo, "feat/run", person)
+    assert (repo / "person.txt").read_text(encoding="utf-8") == "human work\n"
+
+
+def test_unpark_moved_branch_and_half_apply_refuses_before_reset(tmp_path: Path) -> None:
+    """PR 326 review 2, C7: the moved-tip guard runs before the half-applied
+    recovery's reset/clean.  The person's commit and file stay in main's tree."""
+
+    repo = _make_repo(tmp_path)
+    _dirty(repo)
+    result = _park(RUN, repo)
+    person = _commit_person_work_after_park(repo, "main")
+    _git(repo, "checkout", "-q", "--detach", result["backup_ref"])
+    _git(repo, "stash", "apply", "--index", result["stash_commit"])
+    before = _snapshot(repo)
+    assert before["status"]
+    with pytest.raises(WorkspaceUnparkError, match="branch main moved after the park"):
+        _unpark(RUN, repo, result)
+    assert _snapshot(repo) == before
+    _assert_person_commit_preserved(repo, "main", person)
+
+
+def test_unpark_upstream_ahead_but_local_branch_unchanged_proceeds(tmp_path: Path) -> None:
+    """PR 326 review 2, C4 ruling: upstream moving ahead is not a local branch
+    move.  Resume on the park's own base; the run merges upstream later."""
+
+    repo = _make_repo(tmp_path)
+    _dirty(repo)
+    result = _park(RUN, repo)
+    base = _git(repo, "rev-parse", result["backup_ref"])
+    peer = tmp_path / "peer"
+    subprocess.run(
+        ["git", "clone", "-q", str(tmp_path / "ws.origin.git"), str(peer)],
+        check=True, capture_output=True, env=GIT_ENV,
+    )
+    (peer / "upstream.txt").write_text("upstream work\n", encoding="utf-8")
+    _git(peer, "add", "-A")
+    _git(peer, "commit", "-q", "-m", "upstream after park")
+    _git(peer, "push", "-q", "origin", "main")
+    _git(repo, "fetch", "-q", "origin")
+    assert _git(repo, "rev-parse", "main") == base
+    assert _git(repo, "rev-parse", "origin/main") != base
+
+    out = _unpark(RUN, repo, result)
+    assert out["unparked"] is True, out
+    assert _branch(repo) == "main"
+    assert (repo / "notes.txt").read_text(encoding="utf-8") == "round 1\n"
+    assert not (repo / "upstream.txt").exists()
+    assert _git(repo, "rev-list", "--left-right", "--count", "main...origin/main") == "1\t1"
+    assert _git(repo, "status", "--porcelain") == ""

@@ -401,7 +401,7 @@ def _entry_state(repo: Path, branch: str) -> dict[str, Any]:
     """HEAD, the checked-out branch, ``branch``'s tip and the untracked list.
 
     Recorded before the first write so a failed step can be undone exactly.
-    ``branch`` is the one step 3 will ``checkout -B``: its current tip (or its
+    ``branch`` is the one the restore will ``checkout -B``: its tip (or its
     absence) is kept, because ``checkout -B`` moves it.  ``untracked`` is the
     exact ``ls-files --others`` listing (ignored files are not part of it and
     are never touched).
@@ -428,13 +428,13 @@ def _entry_state(repo: Path, branch: str) -> dict[str, Any]:
 def _restore_entry_state(repo: Path, entry: dict[str, Any]) -> None:
     """Put the tree back to ``entry``: HEAD, both branches, no leftovers.
 
-    Allowed ONLY because the tree was proven clean at entry (the clean check
-    runs before ``_entry_state``), so every change and untracked file present
-    after a failed step is ours.  Order matters: HEAD is detached first so no
-    ``reset --hard`` can move a branch; ``branch`` gets its recorded tip back
-    (or is removed when it did not exist); the entry's own branch is checked
-    out again last.  Ignored files are never removed (``clean -fd``, never
-    ``-x``).
+    Allowed ONLY after the tree has been proven clean: either the park's own
+    clean tree, or the exact-match half-applied tree after its reset.  Every
+    later change and untracked file is therefore ours.  Order matters: HEAD is
+    detached first so no forced checkout can move a branch; ``branch`` gets its
+    recorded tip back (or is removed when it did not exist); the entry's own
+    branch is checked out again last.  Ignored files are never removed
+    (``clean -fd``, never ``-x``).
     """
 
     try:
@@ -581,31 +581,35 @@ def unpark_workspace(
 ) -> dict[str, Any]:
     """Put back the state ``park_workspace`` took away for ``run_id``.
 
-    Entry state (HEAD, branch, tree proven clean, untracked files included)
-    is recorded FIRST.  Then, each step checked:
+    After the park records are validated, entry state (HEAD, branch, branch
+    tip, untracked files included) is recorded before crash recovery and any
+    write.  Then, each step checked:
 
       0. ``backup_ref`` is None: the park had nothing to restore (clean and
          pushed tree).  Nothing is touched; ``reason`` is ``nothing_parked``.
       1. the marker names this park (run id AND backup ref commit AND stash
          commit, all three) -> ``{"unparked": False, "reason": "already"}``.
          A marker of an earlier park of the run is void and ignored.
-      2. crash recovery, read-only: HEAD is already the restore commit of
+      2. a branch tip that is neither the backup ref commit nor this park's
+         own restore commit -> refuse BEFORE any reset, clean or checkout.
+         Upstream moving ahead while the local branch stayed put is not a
+         refusal: the run resumes on its own base and merges upstream later.
+      3. crash recovery, read-only: HEAD is already the restore commit of
          this park and the marker is missing -> write the marker, done.
          HEAD is the backup ref and the tree is exactly our half apply ->
          put back, apply again.  Any other dirty tree -> refuse, change
          nothing.
-      3. ``checkout -B <from_branch> <backup_ref>`` (``--detach`` at the
+      4. ``checkout -B <from_branch> <backup_ref>`` (``--detach`` at the
          backup ref when the run had no branch), then ``stash apply --index``
          of the recorded commit.  The stash's parent IS the backup ref commit,
          so the apply is clean by construction; anything else refuses.
-      4. the restore commit ``lh-harness unpark <run_id>``.
-      5. the marker is written LAST, then the event ``workspace.unparked``.
+      5. the restore commit ``lh-harness unpark <run_id>``.
+      6. the marker is written LAST, then the event ``workspace.unparked``.
 
-    A failure in 3 or 4 puts the tree back to the entry state (``reset
-    --hard`` and ``clean -fd`` are used ONLY here, and only because the tree
-    was proven clean at entry; ignored files are never touched) and raises
-    :class:`WorkspaceUnparkError` with the reason.  The stash is never dropped
-    (apply, never pop).
+    Only exact-match half-applied recovery uses ``reset --hard``.  That path
+    and rollback after a failure in 4 or 5 use ``clean -fd`` (never ``-x``);
+    ignored files are never touched, and rollback restores the entry state.
+    The stash is never dropped (apply, never pop).
     """
 
     repo = Path(workspace)
@@ -667,9 +671,21 @@ def unpark_workspace(
         result["restored_head"] = marker.get("restored_head")
         _emit_unpark(record_event, result)
         return result
+    branch = _restore_branch_name(from_branch, stash_message)
+    entry = _entry_state(repo, branch)
+    branch_tip = entry["branch_tip"]
+    if (
+        branch_tip is not None
+        and branch_tip != ref_commit
+        and not _is_restore_commit(repo, run_id, branch_tip, ref_commit)
+    ):
+        raise WorkspaceUnparkError(
+            f"branch {branch} moved after the park "
+            f"(tip {branch_tip[:12]} != base {ref_commit[:12]}); refusing to move it"
+        )
     recovered = _classify_resume_tree(repo, run_id, ref_commit, commit)
     if recovered == "restore_commit":
-        # Steps 3 and 4 completed, the marker did not get written: finish.
+        # Steps 4 and 5 completed, the marker did not get written: finish.
         return _unpark_done(
             repo, result, run_id=run_id, ref_commit=ref_commit, commit=commit,
             reason="finished_after_crash", record_event=record_event,
@@ -688,8 +704,6 @@ def unpark_workspace(
         raise WorkspaceUnparkError(recovered)
     # From here on the tree is clean: every untracked file that appears later
     # is ours, which is what makes the put-back below safe.
-    branch = _restore_branch_name(from_branch, stash_message)
-    entry = _entry_state(repo, branch)
     try:
         _checkout_restore_base(repo, branch, ref_commit)
         if commit is not None:
