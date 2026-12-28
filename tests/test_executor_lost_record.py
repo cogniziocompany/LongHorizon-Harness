@@ -454,6 +454,7 @@ async def test_t4_the_resumed_executor_prompt_gains_the_section_once_others_stay
 
     parent = _load_parent_builders()
     from lh_harness.manager import GRAPHIFY_PREAMBLE
+    from lh_harness.mcp_profiles import gateway_configured
     from lh_harness.role_prompts import build_role_executor_prompt, extract_role_task_state
 
     # --- End-to-end: a real resumed manager run builds the executor prompt. --
@@ -474,10 +475,15 @@ async def test_t4_the_resumed_executor_prompt_gains_the_section_once_others_stay
     # The pre-change reference for THIS run's real parameters: the resumed
     # round's restored task state is the "Current Task State:" block the round-2
     # manager extracted from its plan; the workspace path is the config's; the
-    # tool hint is the gateway preamble this runner injects.
+    # tool hint is exactly what the runner itself injects --
+    # manager.py mirrors ``GRAPHIFY_PREAMBLE if gateway_configured() else ""``,
+    # so the reference matches this test environment with or without a gateway
+    # key (the byte-equality claim is about the LOST-ATTEMPT append, not about
+    # whether this shell happens to carry LH_HARNESS_MCP_GATEWAY_KEY).
+    tool_hint = GRAPHIFY_PREAMBLE if gateway_configured() else ""
     resumed_state = extract_role_task_state(_PLAN, fallback="")
     probe = _executor_probe(
-        str(tmp_path / "workspace"), task_state=resumed_state, tool_hint=GRAPHIFY_PREAMBLE
+        str(tmp_path / "workspace"), task_state=resumed_state, tool_hint=tool_hint
     )
     pre_change = parent.build_role_executor_prompt(**probe)
 
@@ -589,3 +595,82 @@ async def test_t6_a_failed_move_keeps_the_run_going_and_the_old_file_intact(
     assert event["record_file"] is None, "move failed, so no lost_<n> file was claimed"
     # No content of the record leaks into the event.
     assert "kept" not in json.dumps(event), "the event holds no record content"
+
+
+@pytest.mark.asyncio
+async def test_the_round_after_a_resumed_loss_in_the_same_worker_stays_byte_equal(
+    tmp_path: Path,
+) -> None:
+    """Pinning test for the cross-round leak fix: the lost-attempt notice is
+    per-round state.
+
+    One worker resumes round 2 (a lost executor attempt is detected: the
+    resumed executor's prompt gains the section, the auditor gains the line)
+    and then goes on to run round 3 -- an ORDINARY round of that same worker.
+    Round 3's executor prompt must be byte-equal to the pre-change prompt and
+    its auditor must carry no lost-attempt line: the notice belongs to the
+    resumed round only, it must never leak into the rounds after it.
+    """
+
+    parent = _load_parent_builders()
+    from lh_harness.manager import GRAPHIFY_PREAMBLE
+    from lh_harness.mcp_profiles import gateway_configured
+    from lh_harness.role_prompts import extract_role_task_state
+
+    # First worker: round 1 completes, round 2's executor is killed mid-work.
+    await _run_manager(
+        tmp_path,
+        resume=False,
+        replies=[_PLAN, _EXECUTED, _CLEAN_AUDIT, _PLAN, _Killed("killed mid-executor")],
+    )
+    _resume_with_seeded_loss(tmp_path, (_claude_tool_use_line("tu_pin") + "\n").encode("utf-8"))
+
+    # Second worker: round 2 is RESUMED WITH THE LOSS (executor reply,
+    # auditor reply), its manager routes one more CLI round, and round 3 runs
+    # ORDINARY (manager/executor/auditor, then done) -- all in ONE worker.
+    report, agent = await _run_manager(
+        tmp_path,
+        resume=True,
+        replies=[_EXECUTED, _CLEAN_AUDIT, _PLAN, _EXECUTED, _CLEAN_AUDIT, _DONE],
+    )
+    assert report["status"] == "complete"
+    # Prompt order this one worker sees (the resumed round has no manager
+    # phase -- manager_done was checkpointed): round-2 executor, round-2
+    # auditor, round-3 manager, round-3 executor, round-3 auditor, then the
+    # completion manager prompt and the final reply prompt.
+    resumed_prompt = agent.prompts[0]
+    resumed_auditor = agent.prompts[1]
+    ordinary_prompt = agent.prompts[3]
+    ordinary_auditor = agent.prompts[4]
+    assert ordinary_prompt.startswith(
+        "You are the LongHorizon-Harness CLI executor"
+    ), "index 3 must be round 3's executor prompt"
+
+    # The round that was resumed WITH the loss really was told (guard rails of
+    # this pinning test, not its subject): exactly one section, record named.
+    assert resumed_prompt.count("Earlier attempt of this very round was cut off:") == 1
+    assert "executor_lost_1_raw_trajectory.jsonl" in resumed_prompt
+    assert resumed_auditor.count("Note for this audit:") == 1
+    assert "executor_lost_1_raw_trajectory.jsonl" in resumed_auditor
+
+    # The ordinary round AFTER it, in the SAME worker: byte-equal executor
+    # prompt and no lost line in the auditor.  As in t4 the reference matches
+    # this environment's real tool hint so the test passes with or without a
+    # gateway key set.
+    tool_hint = GRAPHIFY_PREAMBLE if gateway_configured() else ""
+    probe = _executor_probe(
+        str(tmp_path / "workspace"),
+        task_state=extract_role_task_state(_PLAN, fallback=""),
+        tool_hint=tool_hint,
+    )
+    ordinary_pre_change = parent.build_role_executor_prompt(**probe)
+    assert ordinary_prompt == ordinary_pre_change, (
+        "an ordinary round after a resumed-with-loss round in the same worker "
+        "must keep the byte-equal pre-change executor prompt"
+    )
+    assert "Earlier attempt of this very round was cut off:" not in ordinary_prompt
+    assert "Note for this audit:" not in ordinary_auditor
+    assert "executor_lost_1_raw_trajectory.jsonl" not in ordinary_auditor
+    # And the ledger still holds exactly the ONE loss (no spurious second
+    # detection on the resumed worker's ordinary round).
+    assert len(_lost_events(tmp_path)) == 1

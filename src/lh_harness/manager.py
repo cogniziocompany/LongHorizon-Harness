@@ -452,6 +452,14 @@ async def _run_impl(
         # carry the previous round's values.
         executor_output = ""
         auditor_report = ""
+        # easybutt0n-493: the lost-attempt state is per round as well.  The
+        # block below fills it only on a resumed round whose executor re-runs;
+        # a later ordinary round in this same worker MUST NOT inherit the
+        # earlier round's notice -- its executor prompt stays byte-equal to
+        # the pre-change one and its auditor gets no lost-attempt line, and
+        # its episode writes the canonical raw-trajectory file.
+        _lost_retry_raw_name: str | None = None
+        _lost_attempt_records: list[dict[str, Any]] = []
         if "manager_done" in restored_phases and "executor_done" not in restored_phases:
             # easybutt0n-493: DETECT/KEEP/RECORD any lost executor attempt of
             # THIS round BEFORE its ledger gains the new executor_role_start
@@ -888,7 +896,7 @@ async def _run_impl(
             workspace_path=config.workspace_path,
             language=config.prompt_language,
             tool_hint=gateway_tool_hint,
-            lost_attempt_record=_lost_attempt_notice(locals().get("_lost_attempt_records"), round_dir),
+            lost_attempt_record=_lost_attempt_notice(_lost_attempt_records, round_dir),
         )
         _write_local(round_dir / "executor_prompt.txt", executor_prompt)
         await _write_remote_round_text(env, config, round_index, "executor_prompt.txt", executor_prompt)
@@ -897,7 +905,7 @@ async def _run_impl(
         # BEFORE the prompt above was built.  An ordinary round never has a
         # restored payload, so it never enters there; a resume at
         # executor_done skips detection (points 1 and 5).
-        lost_retry_raw_name = locals().get("_lost_retry_raw_name")
+        lost_retry_raw_name = _lost_retry_raw_name
         _append_event(
             events_path,
             "executor_role_start",
@@ -1078,7 +1086,7 @@ async def _run_impl(
             language=config.prompt_language,
             # easybutt0n-493 point 5: ONE line naming the lost attempt's
             # record file, so this round's auditor can explain what it finds.
-            lost_attempt_record=_lost_attempt_notice(locals().get("_lost_attempt_records"), round_dir),
+            lost_attempt_record=_lost_attempt_notice(_lost_attempt_records, round_dir),
         )
         _write_local(round_dir / "auditor_input.txt", auditor_prompt)
         await _write_remote_round_text(env, config, round_index, "auditor_input.txt", auditor_prompt)
