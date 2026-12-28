@@ -444,6 +444,7 @@ async def _run_impl(
         # round it belongs to.
         restored_phases = mid_round_resume_phases
         restored_payload = mid_round_payload
+        round_restored = mid_round_payload is not None
         mid_round_resume_phases = frozenset()
         mid_round_payload = None
         # Round-scoped outputs: the manager checkpoint is written before the
@@ -451,6 +452,27 @@ async def _run_impl(
         # carry the previous round's values.
         executor_output = ""
         auditor_report = ""
+        # easybutt0n-493: the lost-attempt state is per round as well.  The
+        # block below fills it only on a resumed round whose executor re-runs;
+        # a later ordinary round in this same worker MUST NOT inherit the
+        # earlier round's notice -- its executor prompt stays byte-equal to
+        # the pre-change one and its auditor gets no lost-attempt line, and
+        # its episode writes the canonical raw-trajectory file.
+        _lost_retry_raw_name: str | None = None
+        _lost_attempt_records: list[dict[str, Any]] = []
+        if "manager_done" in restored_phases and "executor_done" not in restored_phases:
+            # easybutt0n-493: DETECT/KEEP/RECORD any lost executor attempt of
+            # THIS round BEFORE its ledger gains the new executor_role_start
+            # and BEFORE the new prompt exists (so the prompt can be told),
+            # and before any artifact path the restored round rewrites.  The
+            # block at the executor call site below consumes the results.
+            _lost_retry_raw_name, _lost_attempt_records = _handle_lost_executor_attempts(
+                restored=round_restored,
+                restored_phases=restored_phases,
+                events_path=events_path,
+                round_dir=round_dir,
+                round_index=round_index,
+            )
         if restored_payload is not None:
             executor_output = str(restored_payload.get("executor_output") or "")
             auditor_report = str(restored_payload.get("auditor_report") or "")
@@ -859,6 +881,11 @@ async def _run_impl(
 
         # Task prompts receive the manager-maintained state plus only the
         # auditor reports explicitly referenced by the current subtask contract.
+        # easybutt0n-493 point 4 (TELL): a resumed executor whose earlier
+        # attempt of this same round was cut off gets ONE added section at
+        # the end of its prompt, naming the surviving record; every other
+        # prompt (ordinary round, executor_done resume) stays byte-equal to
+        # before this change.
         executor_prompt = build_role_executor_prompt(
             task=task,
             plan_text=plan_text,
@@ -869,9 +896,16 @@ async def _run_impl(
             workspace_path=config.workspace_path,
             language=config.prompt_language,
             tool_hint=gateway_tool_hint,
+            lost_attempt_record=_lost_attempt_notice(_lost_attempt_records, round_dir),
         )
         _write_local(round_dir / "executor_prompt.txt", executor_prompt)
         await _write_remote_round_text(env, config, round_index, "executor_prompt.txt", executor_prompt)
+        # easybutt0n-493 points 1-3: consumed from the round-top block, which
+        # read the ledger BEFORE the new executor_role_start below lands and
+        # BEFORE the prompt above was built.  An ordinary round never has a
+        # restored payload, so it never enters there; a resume at
+        # executor_done skips detection (points 1 and 5).
+        lost_retry_raw_name = _lost_retry_raw_name
         _append_event(
             events_path,
             "executor_role_start",
@@ -896,14 +930,33 @@ async def _run_impl(
                 final_screenshot=executor_final_screenshot,
             )
         else:
+            executor_raw_name = lost_retry_raw_name or "executor_raw_trajectory.jsonl"
             executor_result = await _run_role_episode(
                 executor_agent,
                 executor_prompt,
                 env,
                 executor_budget,
-                live_trajectory_path=str(round_dir / "executor_raw_trajectory.jsonl"),
+                live_trajectory_path=str(round_dir / executor_raw_name),
                 check=gate.check_context(round_index, f"{next_step}_executor"),
             )
+            # easybutt0n-493 point 2, "never overwrite, never truncate": the
+            # raw save below writes ``executor_raw_trajectory.jsonl``.  When a
+            # failed KEEP gave this episode another live name, the canonical
+            # file still belongs to the LOST attempt.  Move the just-written
+            # live stream aside to a per-attempt save name BEFORE the save
+            # overwrites it, and save under that other name instead.
+            executor_raw_save_name = "executor_raw_trajectory.jsonl"
+            if executor_raw_name != "executor_raw_trajectory.jsonl":
+                executor_raw_save_name = (
+                    f"executor_episode_attempt_{_first_free_executor_episode_attempt(round_dir)}_raw_trajectory.jsonl"
+                )
+                for live_name, save_name in (
+                    (executor_raw_name, executor_raw_save_name),
+                    (_normalized_name(executor_raw_name), _normalized_name(executor_raw_save_name)),
+                ):
+                    live_stream = round_dir / live_name
+                    if live_stream.exists():
+                        live_stream.replace(round_dir / save_name)
             executor_final_screenshot = (
                 await _capture_environment_screenshot(env)
                 if next_step == MANAGER_NEXT_GUI
@@ -915,6 +968,7 @@ async def _run_impl(
                 executor_result,
                 episode_root=executor_episode_root,
                 final_screenshot=executor_final_screenshot,
+                raw_trajectory_name=executor_raw_save_name,
             )
         executor_output = _visible_output(executor_result).strip() or "(executor agent produced no readable natural-language output)"
         _write_local(round_dir / "executor_output.txt", executor_output)
@@ -1034,6 +1088,9 @@ async def _run_impl(
             workspace_path=config.workspace_path,
             max_executor_output_chars=config.auditor_output_chars,
             language=config.prompt_language,
+            # easybutt0n-493 point 5: ONE line naming the lost attempt's
+            # record file, so this round's auditor can explain what it finds.
+            lost_attempt_record=_lost_attempt_notice(_lost_attempt_records, round_dir),
         )
         _write_local(round_dir / "auditor_input.txt", auditor_prompt)
         await _write_remote_round_text(env, config, round_index, "auditor_input.txt", auditor_prompt)
@@ -2521,12 +2578,16 @@ def _save_role_result(
     *,
     episode_root: Path | None = None,
     final_screenshot: bytes | None = None,
+    raw_trajectory_name: str | None = None,
 ) -> dict[str, Any]:
     # Raw trajectories are stored locally for audit/debugging, while prompt
     # construction only consumes visible output and auditor reports. Claude Code
     # emits one JSON object per line (stream-json), so the trajectory is saved as
     # .jsonl to reflect its real format and make downstream parsing explicit.
-    trajectory_path = round_dir / f"{role_name}_raw_trajectory.jsonl"
+    # easybutt0n-493: ``raw_trajectory_name`` differs from the default only for
+    # an executor episode whose KEEP move failed -- writing the default name
+    # then would overwrite the lost attempt's surviving record.
+    trajectory_path = round_dir / (raw_trajectory_name or f"{role_name}_raw_trajectory.jsonl")
     preserved_live_trajectory = False
     live_trajectory = ""
     live_trajectory_truncated = False
@@ -2561,6 +2622,10 @@ def _save_role_result(
             artifact_source,
             round_dir=round_dir,
             role_name=role_name,
+            # easybutt0n-493: after a failed KEEP the canonical normalized file
+            # may still be the LOST attempt's; this episode's one gets the name
+            # that belongs to its own raw record.
+            trajectory_name=_normalized_name(raw_trajectory_name) if raw_trajectory_name else None,
         )
     except (OSError, ValueError) as exc:
         logger.warning("trajectory screenshot persistence failed for %s: %s", role_name, exc)
@@ -3871,3 +3936,262 @@ def _json_safe(value: Any) -> Any:
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
     return str(value)
+
+
+# ---------------------------------------------------------------------------
+# easybutt0n-493: a lost executor keeps its record.
+#
+# A worker killed while an executor episode was at work leaves an
+# ``executor_role_start`` in ``events.jsonl`` with no later
+# ``executor_role_done`` of the same round, plus a partial live stream at
+# ``round_dir/executor_raw_trajectory.jsonl``.  The resumed worker -- one
+# that restored the round from a mid-round checkpoint that does NOT include
+# ``executor_done`` -- must not start the new episode by truncating that
+# stream.  DETECT reads the ledger before the new ``executor_role_start`` is
+# appended, KEEP moves the partial record aside byte for byte, and RECORD
+# appends an ``executor_episode_lost`` event that names the record without
+# carrying any of its content.
+# ---------------------------------------------------------------------------
+
+
+# Named in the notices when a lost attempt left no stream at all: the roles must
+# still be told that it happened.
+LOST_EXECUTOR_RECORD_MISSING = "(none: the attempt left no record)"
+
+
+def lost_executor_attempts(events: list[dict[str, Any]] | None, round_index: int) -> list[dict[str, Any]]:
+    """The unreported executor starts of ``round_index`` that no later done closed.
+
+    Pure function over already-parsed ledger records.  A start whose round
+    has a matching ``executor_role_done`` anywhere after it is finished, never
+    lost.  Records that are not well-formed dicts with an ``event`` name are
+    skipped (an unreadable line is never fatal).  A start that an
+    ``executor_episode_lost`` event already names is not returned again: a
+    second loss in the same round is ONE new loss, not two.
+    """
+
+    lost: list[dict[str, Any]] = []
+    reported: set[str] = set()
+    for record in events or []:
+        if not isinstance(record, dict):
+            continue
+        name = record.get("event")
+        if record.get("round") != round_index:
+            continue
+        if name == "executor_role_start":
+            lost.append(record)
+        elif name == "executor_role_done" and lost:
+            # One executor runs at a time, so a done belongs to the LATEST
+            # start; an older open start stays what it is, a lost attempt.
+            lost.pop()
+        elif name == "executor_episode_lost":
+            reported.add(str(record.get("lost_event_id") or ""))
+    lost = [start for start in lost if str(start.get("event_id") or "") not in reported]
+    return [
+        {
+            "lost_event_id": str(start.get("event_id") or ""),
+            "role": start.get("role"),
+            "attempt": index,
+        }
+        for index, start in enumerate(lost, start=1)
+    ]
+
+
+def _read_events_for_loss_detection(events_path: Path) -> list[dict[str, Any]]:
+    """Parse events.jsonl best-effort: an unreadable line is skipped, never fatal."""
+
+    parsed: list[dict[str, Any]] = []
+    try:
+        text = events_path.read_text(encoding="utf-8")
+    except OSError:
+        return parsed
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            record = json.loads(stripped)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(record, dict):
+            parsed.append(record)
+    return parsed
+
+
+def _first_free_lost_attempt(round_dir: Path) -> int:
+    """The first n >= 1 whose executor_lost_<n>_ names are both free."""
+
+    n = 1
+    while (
+        (round_dir / f"executor_lost_{n}_raw_trajectory.jsonl").exists()
+        or (round_dir / f"executor_lost_{n}_trajectory.jsonl").exists()
+    ):
+        n += 1
+    return n
+
+
+def _keep_lost_executor_record(round_dir: Path, attempt: int) -> tuple[str | None, int, str]:
+    """Move the lost attempt's trajectories aside; never delete or truncate.
+
+    Returns ``(record_file, record_bytes, move_error)``.  ``record_file`` is
+    the name the raw stream now lives under (None when no raw stream existed
+    or the move failed); ``record_bytes`` is its size; ``move_error`` names a
+    failed move for the event.  A failed move is NOT fatal to the run: the
+    caller logs it and the event records it, and the new episode must still
+    not clobber the old file.
+    """
+
+    record_file: str | None = None
+    record_bytes = 0
+    move_error = ""
+    moves = (
+        ("executor_raw_trajectory.jsonl", f"executor_lost_{attempt}_raw_trajectory.jsonl"),
+        ("executor_trajectory.jsonl", f"executor_lost_{attempt}_trajectory.jsonl"),
+    )
+    for source_name, target_name in moves:
+        source = round_dir / source_name
+        target = round_dir / target_name
+        if not source.exists():
+            continue
+        try:
+            if source_name.startswith("executor_raw"):
+                record_bytes = source.stat().st_size
+            os.replace(source, target)
+            if source_name.startswith("executor_raw"):
+                record_file = target_name
+        except OSError as exc:
+            move_error = f"{source_name}: {exc}"
+            logger.warning("lost executor record move failed for %s: %s", source, exc)
+    return record_file, record_bytes, move_error
+
+
+def _normalized_name(raw_name: str) -> str:
+    """The normalized file that belongs to a raw stream file, by name."""
+
+    return raw_name.replace("_raw_trajectory.jsonl", "_trajectory.jsonl")
+
+
+def _first_free_executor_episode_attempt(round_dir: Path) -> int:
+    """The first n >= 1 whose executor_episode_attempt_<n>_ name is free."""
+
+    n = 1
+    while (round_dir / f"executor_episode_attempt_{n}_raw_trajectory.jsonl").exists():
+        n += 1
+    return n
+
+
+def _ephemeral_lost_trajectory_name(round_dir: Path) -> str:
+    """A distinct live-stream name when the lost file could not be moved.
+
+    Used only after a failed KEEP: the new episode must not truncate the
+    surviving old file, so it writes to another name.  Point 2's semantics —
+    never delete, never overwrite, never truncate — hold for the old record
+    even when the rename itself failed.
+    """
+
+    n = 1
+    while (round_dir / f"executor_retry_{n}_raw_trajectory.jsonl").exists():
+        n += 1
+    return f"executor_retry_{n}_raw_trajectory.jsonl"
+
+
+def _record_count_tool_calls(record_text: str) -> tuple[int, str | None]:
+    """Count tool calls in a raw stream with the agent_logs parser.
+
+    A cut last line is normal (a killed process ends mid-line): the parser
+    skips malformed records, so the count covers only complete tool calls and
+    a partial final line is never mistaken for one.
+    """
+
+    from .agent_logs import parse_trajectory
+
+    tool_calls = 0
+    last_tool_call_id: str | None = None
+    for step in parse_trajectory(record_text):
+        if step.get("kind") == "tool_use":
+            tool_calls += 1
+            tool_id = str(step.get("id") or "").strip()
+            if tool_id:
+                last_tool_call_id = tool_id
+    return tool_calls, last_tool_call_id
+
+
+def _handle_lost_executor_attempts(
+    *,
+    restored: bool,
+    restored_phases: frozenset[str],
+    events_path: Path,
+    round_dir: Path,
+    round_index: int,
+) -> tuple[str | None, list[dict[str, Any]]]:
+    """DETECT, KEEP and RECORD for a resumed round whose executor re-runs.
+
+    Returns ``(failed_move_name, records)``: the live-trajectory file name the
+    new episode should use when a failed move means the old raw stream could
+    not be moved aside (otherwise None and the new episode uses the canonical
+    name), and the record_file the appended ``executor_episode_lost`` events
+    named for each lost attempt (so the resumed executor's prompt and this
+    round's auditor can be told about it -- easybutt0n-493 points 4 and 5).
+    """
+
+    if not restored or "executor_done" in restored_phases:
+        return None, []
+    attempts = lost_executor_attempts(_read_events_for_loss_detection(events_path), round_index)
+    if not attempts:
+        return None, []
+    failed_move_name: str | None = None
+    records: list[dict[str, Any]] = []
+    for lost in attempts:
+        n = _first_free_lost_attempt(round_dir)
+        record_file, record_bytes, move_error = _keep_lost_executor_record(round_dir, n)
+        if move_error:
+            failed_move_name = _ephemeral_lost_trajectory_name(round_dir)
+        tool_calls = 0
+        last_tool_call_id: str | None = None
+        if record_file is not None:
+            try:
+                record_text = (round_dir / record_file).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                record_text = ""
+            tool_calls, last_tool_call_id = _record_count_tool_calls(record_text)
+        payload: dict[str, Any] = {
+            "round": round_index,
+            "role": lost.get("role"),
+            "lost_event_id": lost["lost_event_id"],
+            "attempt": n,
+            "record_file": record_file,
+            "record_bytes": record_bytes,
+            "tool_calls": tool_calls,
+            "last_tool_call_id": last_tool_call_id,
+        }
+        if move_error:
+            payload["move_error"] = move_error
+        _append_event(events_path, "executor_episode_lost", payload)
+        # The name the attempt's record survives under for the TELL/auditor
+        # notices: the moved file, and when the move failed the surviving
+        # original -- never record content, never a command text.
+        named = record_file or ("executor_raw_trajectory.jsonl" if (round_dir / "executor_raw_trajectory.jsonl").exists() else None)
+        records.append({"record_file": named, "move_error": move_error})
+    return failed_move_name, records
+
+
+def _lost_attempt_notice(records: list[dict[str, Any]] | None, round_dir: Path) -> str | None:
+    """The record paths points 4 and 5 hand to the prompt builders.
+
+    ABSOLUTE paths: the roles work in the workspace, not in the round folder,
+    so a bare file name would name a record nobody can open.  Every lost
+    attempt of this round is named, also one that an earlier resume moved
+    aside.  ``None`` unless this resume itself found a lost attempt.
+    """
+
+    if not records:
+        return None
+    root = round_dir.resolve()
+    paths = sorted(root.glob("executor_lost_*_raw_trajectory.jsonl"))
+    for record in records:
+        name = str(record.get("record_file") or "").strip()
+        if name and root / name not in paths:
+            paths.append(root / name)
+    if not paths:
+        return LOST_EXECUTOR_RECORD_MISSING
+    return ", ".join(str(path) for path in paths)
