@@ -66,3 +66,45 @@ def test_the_role_adapter_filters_them_too(tmp_path: Path, names: None, monkeypa
     asyncio.run(adapter.run_episode("x", LocalEnvironment(str(tmp_path)), EpisodeBudget(max_duration_seconds=20)))
     assert handed, "the adapter built the environment"
     assert not set(handed["env"]) & set(HIDDEN)
+
+
+@pytest.mark.parametrize("shared_key", [True, False])
+@pytest.mark.parametrize("role", ["manager", "gui_executor", "cli_executor", "gui_auditor", "cli_auditor", "auditor_format_repair", "final_response"])
+@pytest.mark.parametrize("backend", ["codex", "opencode", "deepseek"])
+def test_only_an_auditor_child_keeps_the_auditors_own_token(
+    tmp_path: Path, names: None, monkeypatch: pytest.MonkeyPatch, backend: str, role: str, shared_key: bool
+) -> None:
+    """The real adapter of every backend but Claude's, with a real child process."""
+
+    from lh_harness.adapters.codex import CodexAdapter
+    from lh_harness.adapters.deepseek_harness import DeepSeekHarnessAdapter
+    from lh_harness.adapters.opencode import OpenCodeAdapter
+    from lh_harness.types import EpisodeBudget
+
+    if shared_key:
+        monkeypatch.setenv("LH_HARNESS_MCP_GATEWAY_KEY_MANAGER", "another-role")
+    adapter = {"codex": CodexAdapter, "opencode": OpenCodeAdapter, "deepseek": DeepSeekHarnessAdapter}[backend](
+        workspace_path=str(tmp_path), role=role, prompt_dir=str(tmp_path / "prompts")
+    )
+    assert adapter.role == role
+    seen = tmp_path / "seen"
+    adapter.command_template = f"env | cut -d= -f1 > {seen}"
+    asyncio.run(adapter.run_episode("x", LocalEnvironment(str(tmp_path)), EpisodeBudget(max_duration_seconds=20)))
+    got = set(seen.read_text().split())
+    own = {"LH_HARNESS_AUDITOR_GITHUB_TOKEN"}
+    assert got & set(HIDDEN) == (own if "auditor" in role else set())
+    assert "GH_TOKEN" in got
+
+
+def test_the_auditors_verifier_finds_its_token_with_another_backend(tmp_path: Path, names: None) -> None:
+    import sys
+
+    from lh_harness.adapters.codex import CodexAdapter
+    from lh_harness.types import EpisodeBudget
+
+    adapter = CodexAdapter(workspace_path=str(tmp_path), role="cli_auditor", prompt_dir=str(tmp_path / "prompts"))
+    seen = tmp_path / "seen"
+    code = "from lh_harness.auditor_verify import resolve_auditor_credential as r; import os; print(r(os.environ).present)"
+    adapter.command_template = f"{sys.executable} -c '{code}' > {seen}"
+    asyncio.run(adapter.run_episode("x", LocalEnvironment(str(tmp_path)), EpisodeBudget(max_duration_seconds=30)))
+    assert seen.read_text().strip() == "True"
