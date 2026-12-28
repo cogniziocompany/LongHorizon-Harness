@@ -126,3 +126,51 @@ def test_live_postgres_keeps_ask_and_a_damaged_value(tmp_path) -> None:
     read.on_lost_executor = "never"
     fresh.update(read)
     assert pg_queue.PgQueueStore(store.database_url).get(entry.queue_id).on_lost_executor == "never"
+
+
+@pytest.mark.parametrize(("first", "second"), [("ask", "continue"), ("continue", "ask"), (None, "ask")])
+def test_one_key_never_answers_for_the_other_choice(supervisor: RunSupervisor, first: Any, second: Any) -> None:  # noqa: F811
+    from lh_harness.supervisor.service import IdempotencyConflict
+
+    made = supervisor.create_run(task="do it", max_rounds=2, on_lost_executor=first, idempotency_key="k1")
+    again = supervisor.create_run(task="do it", max_rounds=2, on_lost_executor=first, idempotency_key="k1")
+    assert again["id"] == made["id"] and again["owner"].get("on_lost_executor") == made["owner"].get("on_lost_executor")
+    with pytest.raises(IdempotencyConflict):
+        supervisor.create_run(task="do it", max_rounds=2, on_lost_executor=second, idempotency_key="k1")
+
+
+def test_continue_and_a_missing_option_share_the_old_fingerprint(supervisor: RunSupervisor) -> None:  # noqa: F811
+    made = supervisor.create_run(task="do it", max_rounds=2, idempotency_key="k2")
+    assert supervisor.create_run(task="do it", max_rounds=2, on_lost_executor="continue", idempotency_key="k2")["id"] == made["id"]
+
+
+def test_the_direct_create_route_carries_or_refuses_it(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from lh_harness.webapi.server import create_app
+
+    from ..test_resume import FakeProcess
+
+    monkeypatch.setattr("lh_harness.supervisor.service.subprocess.Popen", lambda *a, **k: FakeProcess())
+    (tmp_path / "workspace").mkdir()
+    monkeypatch.setattr("lh_harness.supervisor.service.os.killpg", lambda *a, **k: None)
+    owner_of_runs = RunSupervisor(tmp_path / "runs", workspace_root=tmp_path / "workspace")
+    api = TestClient(
+        create_app(runs_root=tmp_path / "runs", supervisor=owner_of_runs, control_enabled=True),
+        base_url="http://127.0.0.1",
+    )
+
+    def _owner(run_id: str) -> dict[str, Any]:
+        import json
+
+        return json.loads((tmp_path / "runs" / run_id / "control" / "owner.json").read_text(encoding="utf-8"))
+
+    asked = api.post("/api/runs", json={"task": "do it", "on_lost_executor": "ask"})
+    assert asked.status_code == 200, asked.text
+    record = _owner(asked.json()["run"]["id"])
+    assert record["on_lost_executor"] == "ask" and FLAG in record["command"]
+    plain = api.post("/api/runs", json={"task": "do it"})
+    assert "on_lost_executor" not in _owner(plain.json()["run"]["id"])
+    refused = api.post("/api/runs", json={"task": "do it", "on_lost_executor": "never"})
+    assert refused.status_code == 400 and "continue, ask" in refused.text

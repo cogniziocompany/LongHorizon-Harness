@@ -1049,6 +1049,16 @@ def _read_json(path: Path) -> dict[str, Any]:
     return _read_json_file(path, max_bytes=8 * 1024 * 1024)
 
 
+def _ask_only(on_lost_executor: str | None) -> dict[str, str]:
+    """The option as part of a create fingerprint: only when it is "ask".
+
+    One key must not answer an "ask" request with a "continue" run or the other
+    way round; every fingerprint written before the option stays equal.
+    """
+
+    return {"on_lost_executor": on_lost_executor} if on_lost_executor == "ask" else {}
+
+
 def _owner_on_lost_executor(run_id: str, owner: dict[str, Any]) -> str | None:
     """What this run does with a lost executor, from its own owner record.
 
@@ -3484,6 +3494,7 @@ class RunSupervisor:
                     "allow_auditor_write_mcp": allow_auditor_write_mcp,
                     "youtrack_issue_id": youtrack_issue_id,
                     "base_check": base_check,
+                    **_ask_only(on_lost_executor),
                 }
                 queue_fingerprint = hashlib.sha256(
                     json.dumps(queue_request, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
@@ -3591,6 +3602,7 @@ class RunSupervisor:
             "allow_auditor_write_mcp": allow_auditor_write_mcp,
             "youtrack_issue_id": youtrack_issue_id,
             "base_check": base_check,
+            **_ask_only(on_lost_executor),
         }
         fingerprint = hashlib.sha256(json.dumps(request, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()
         path = self._idempotency_path("create", key)
