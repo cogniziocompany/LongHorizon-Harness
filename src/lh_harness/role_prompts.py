@@ -494,7 +494,8 @@ def format_audit_findings(
 
 def parse_role_manager_next_step(text: str) -> RoleNextStep:
     for line in str(text or "").splitlines():
-        normalized = line.strip().strip("*").replace(" ", "").replace("　", "").lower()
+        # Models also wrap the route in Markdown, e.g. "`Next: cli`" or "**Next: cli**".
+        normalized = line.replace("*", "").replace("`", "").replace(" ", "").replace("　", "").strip().lower()
         # Models commonly append a short rationale after the required route,
         # e.g. `Next: done — all constraints passed`. Treat only an explicitly
         # delimited suffix as commentary so prose such as `Next: done later`
@@ -561,7 +562,7 @@ def extract_role_manager_answer_choices(plan_text: str) -> list[str]:
 
 
 _MANAGER_ROUTE_LINE_RE = re.compile(
-    r"(?im)^\s*(?:\*\*)?\s*(?:下一步\s*[:：]\s*(?:GUI任务|CLI任务|请示用户|请示|询问用户|完成|阻塞)|next\s*:\s*(?:gui|cli|ask|done|complete|blocked))"
+    r"(?im)^\s*[*`]*\s*(?:下一步\s*[:：]\s*(?:GUI任务|CLI任务|请示用户|请示|询问用户|完成|阻塞)|next\s*:\s*(?:gui|cli|ask|done|complete|blocked))"
 )
 
 
