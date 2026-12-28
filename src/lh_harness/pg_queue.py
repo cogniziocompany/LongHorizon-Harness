@@ -14,6 +14,7 @@ exactly like a missing connection: every method raises ``OperationalError``.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -111,6 +112,9 @@ _COLUMN_ARG_DIGEST = "arg_digest"
 # CONSTANT, so the lookup, the name check and the insert are one unit.
 _ENQUEUE_LOCK_NAME = "harness.queue.enqueue"
 _ENQUEUE_LOCK_TIMEOUT_SECONDS = 10.0
+# easybutt0n-176 (C3): the prefix of the advisory lock one run creation takes
+# per queue entry, so two callers mirroring the SAME creation write ONE row.
+_MIRROR_LOCK_PREFIX = "harness.queue.run_creation"
 # easybutt0n-489: taken before the first look at the schema, so two stores that
 # start on one empty database set it up one after the other.  Without it the
 # second one died on a name the first had just made.
@@ -792,6 +796,83 @@ class PgQueueStore:
         """Take the one enqueue lock for the rest of this transaction; the wait is bounded."""
         txn.execute(f"SET LOCAL lock_timeout = '{_ENQUEUE_LOCK_TIMEOUT_SECONDS:g}s'")
         txn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (_ENQUEUE_LOCK_NAME,))
+
+    def _lock_run_creation(self, txn: Any, queue_id: str) -> None:
+        """Take the creation lock of ONE queue entry for this transaction.
+
+        Same shape as :meth:`_lock_enqueue`: a bounded wait, then the
+        ``pg_advisory_xact_lock`` on the entry's own text, so two callers that
+        mirror the same creation at once write ONE row (easybutt0n-176).
+        """
+        txn.execute(f"SET LOCAL lock_timeout = '{_ENQUEUE_LOCK_TIMEOUT_SECONDS:g}s'")
+        txn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"{_MIRROR_LOCK_PREFIX}.{queue_id}",))
+
+    def mirror_run_creation(self, record: dict[str, Any]) -> str:
+        """Mirror one durable run-creation receipt into ``harness.queue_events``.
+
+        The file record ``create_run`` wrote stays the source; this stores a
+        row next to it for every creation that belongs to a queue entry
+        (easybutt0n-176, C3 letter a):
+
+        * ``"no_queue_entry"`` -- the record has no ``queue_id``, or
+          ``harness.queue`` has no row for it.  ``queue_events.queue_id`` is
+          NOT NULL and references ``harness.queue``, so such a run can have
+          NO row; the repair counts it and moves on.
+        * ``"present"`` -- the row is already there (same event, same queue
+          id, same payload run id and state); a crash that lost nothing is a
+          no-op.
+        * ``"written"`` -- the row was inserted.
+
+        The whole check-and-write runs in ONE transaction under the per-entry
+        advisory lock, so the answer is stable for concurrent callers.
+        """
+        queue_id = record.get("queue_id")
+        if not isinstance(queue_id, str) or not queue_id:
+            return "no_queue_entry"
+        run_id = record.get("run_id")
+        state = record.get("state")
+        created_at = record.get("created_at")
+        completed_at = record.get("completed_at")
+        # ts is created_at for "creating" and completed_at for "completed";
+        # the payload carries timestamps, so the row needs no separate read.
+        ts = completed_at if state == "completed" else created_at
+        key = record.get("key")
+        payload = {
+            "run_id": run_id,
+            "state": state,
+            "fingerprint": record.get("fingerprint"),
+            # The receipt's idempotency key itself is caller data; only its
+            # digest leaves the store.
+            "key_sha256": hashlib.sha256(str(key).encode("utf-8")).hexdigest() if key is not None else None,
+            "created_at": created_at,
+            "completed_at": completed_at,
+        }
+        try:
+            host = socket.gethostname()
+        except Exception:
+            host = ""
+        try:
+            with self._txn() as txn:
+                self._lock_run_creation(txn, queue_id)
+                txn.execute("SELECT 1 FROM harness.queue WHERE queue_id = %s", (queue_id,))
+                if not txn.fetchall():
+                    return "no_queue_entry"
+                txn.execute(
+                    "SELECT 1 FROM harness.queue_events "
+                    "WHERE event = %s AND queue_id = %s "
+                    "AND payload->>'run_id' = %s AND payload->>'state' = %s",
+                    ("run_creation", queue_id, run_id, state),
+                )
+                if txn.fetchall():
+                    return "present"
+                txn.execute(
+                    "INSERT INTO harness.queue_events (host, queue_id, ts, event, actor, rationale, payload) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                    (host, queue_id, ts, "run_creation", "", "", json.dumps(payload)),
+                )
+                txn.commit()
+        except Exception as exc:
+            raise OperationalError(f"could not mirror run creation: {exc}") from exc
+        return "written"
 
     def _find_non_terminal_by_dedup(self, dedup_key: str, txn: Any = None) -> QueueEntry | None:
         """Return the non-terminal entry currently holding ``dedup_key``, if any.
