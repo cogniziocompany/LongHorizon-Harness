@@ -562,8 +562,38 @@ class PgQueueStore:
         return _Txn(self._conn, self._conn_lock)
 
     def _connect_mirror(self) -> Any:
-        """Open the creation mirror's own connection; bounded like its statements."""
-        return _pg_connect(self.database_url, connect_timeout=int(_MIRROR_LOCK_TIMEOUT_SECONDS))
+        """Open the creation mirror's own connection; bounded like its statements.
+
+        One session more per service.  ``tcp_user_timeout`` ends a call whose
+        server vanished without a word: the statement timeout lives on the
+        server and could not.
+        """
+        seconds = int(_MIRROR_LOCK_TIMEOUT_SECONDS)
+        return _pg_connect(self.database_url, connect_timeout=seconds, tcp_user_timeout=seconds * 1000)
+
+    def _reopen_a_dead_mirror_connection(self) -> None:
+        """A kept session the server has ended is noticed BEFORE it is used.
+
+        Without this the first mirror after a server restart fails and only the
+        second works.  One round trip per mirror call, on the worker thread; a
+        lock timeout is no dead session and is never repeated here.
+        """
+        try:
+            with _Txn(self._mirror_conn) as probe:
+                probe.execute("SELECT 1")
+        except Exception:  # noqa: BLE001 - whatever is wrong with it, take a new one
+            self.close_mirror()
+            self._mirror_conn = self._connect_mirror()
+
+    def close_mirror(self) -> None:
+        """End the mirror's session; the next mirror call opens a new one."""
+        with self._mirror_conn_lock:
+            old, self._mirror_conn = self._mirror_conn, None
+            if old is not None:
+                try:
+                    old.close()
+                except Exception:  # noqa: BLE001 - it is thrown away either way
+                    pass
 
     @contextmanager
     def _mirror_txn(self) -> Iterator[_Txn]:
@@ -579,15 +609,13 @@ class PgQueueStore:
         with self._mirror_conn_lock:
             if self._mirror_conn is None:
                 self._mirror_conn = self._connect_mirror()
+            else:
+                self._reopen_a_dead_mirror_connection()
             try:
                 with _Txn(self._mirror_conn) as txn:
                     yield txn
             except BaseException:
-                broken, self._mirror_conn = self._mirror_conn, None
-                try:
-                    broken.close()
-                except Exception:  # noqa: BLE001 - it is thrown away either way
-                    pass
+                self.close_mirror()
                 raise
 
     def _migrate(self) -> None:

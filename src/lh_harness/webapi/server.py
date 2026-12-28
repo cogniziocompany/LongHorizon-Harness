@@ -2528,6 +2528,10 @@ def create_app(
         finally:
             if rss_stop_event is not None:
                 rss_stop_event.set()
+            # easybutt0n-176: the creation mirror's own session ends with the
+            # service; a late mirror call would only open a new one.
+            if isinstance(queue_store, PgQueueStore):
+                queue_store.close_mirror()
             if launcher is not None:
                 await launcher.stop()
 

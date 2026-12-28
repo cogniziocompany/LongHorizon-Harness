@@ -72,6 +72,8 @@ class _FakeDb:
             return []
         if statement.startswith("set local lock_timeout"):
             return []
+        if statement == "select 1":
+            return [(1,)]
         # easybutt0n-176 (C3b FIX 2): the mirror transaction bounds its own
         # statement time too (5 seconds), so the fake accepts that statement
         # the way it accepts the lock timeout.
@@ -1064,3 +1066,15 @@ def test_a_failed_mirror_call_opens_a_new_connection_for_the_next(tmp_path: Any)
     assert store.mirror_run_creation(_record()) == "written"
     assert store.mirror_run_creation(_record()) == "present"
     assert len(opened) == 2, "one after the failure, then kept"
+
+
+def test_a_session_ended_by_the_server_costs_no_mirror_call() -> None:
+    store, db = _repair_store()
+    assert store.mirror_run_creation(_record()) == "written"
+    dead = store._mirror_conn  # noqa: SLF001
+    dead.cursor = lambda: (_ for _ in ()).throw(RuntimeError("terminating connection due to administrator command"))
+    assert store.mirror_run_creation(_record(state="completed", completed_at=2.0)) == "written"
+    assert store._mirror_conn is not dead  # noqa: SLF001
+    store.close_mirror()
+    assert store._mirror_conn is None  # noqa: SLF001
+    assert store.mirror_run_creation(_record()) == "present", "a closed mirror opens again by itself"
