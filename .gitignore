@@ -58,3 +58,6 @@ env.local.sh
 
 # kb hook log now lives in ~/.claude; ignore any legacy in-repo copy
 kb-article/kb-hook.log
+
+# easybutt0n-493 parent-captured prompt modules, regenerated from the git object store
+tests/_eb493_parent_prompts/

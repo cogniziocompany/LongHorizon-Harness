@@ -341,3 +341,251 @@ async def test_t8_a_token_shaped_text_in_the_record_appears_in_no_event(
     # The moved record itself survives (it is the durable artifact), but the
     # event that NAMES it holds no bytes of it.
     assert (_round_dir(tmp_path, 2) / "executor_lost_1_raw_trajectory.jsonl").is_file()
+
+
+# ---------------------------------------------------------------------------
+# t4 (TELL) and t6 (failed KEEP): a resumed executor whose earlier attempt of
+# this round was cut off gets exactly ONE added section at the end of its
+# prompt; every ordinary round and every resume at executor_done keeps the
+# byte-equal prompt of before this change.  The pre-change reference is
+# rendered from the prompt builders AT origin/main (captured below), so
+# "byte-equal to before this change" is pinned against the code that ran
+# before easybutt0n-493, not against this change's defaults.
+# ---------------------------------------------------------------------------
+
+_PARENT_MODULES: dict[str, Any] = {}
+
+#: Parent files, in import order: (captured file name, path under
+#: ``src/lh_harness/`` at origin/main).  ``types.py`` and
+#: ``auditor_verify.py`` are the parent ``role_prompts``' transitive imports.
+_PARENT_CAPTURE: tuple[tuple[str, str], ...] = (
+    ("types.py", "types.py"),
+    ("auditor_verify.py", "auditor_verify.py"),
+    ("prompt_texts.py", "prompt_texts.py"),
+    ("role_prompts.py", "role_prompts.py"),
+)
+
+
+def _load_parent_capture() -> Path:
+    """Materialize origin/main's prompt modules under a private test package.
+
+    Read-only against the local git object store; the working tree is never
+    touched and no network is involved.
+    """
+
+    import subprocess
+
+    root = Path(__file__).resolve().parent / "_eb493_parent_prompts"
+    root.mkdir(exist_ok=True)
+    marker = root / ".git_parent_sha"
+    wanted = subprocess.run(
+        ["git", "rev-parse", "origin/main"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    if not marker.is_file() or marker.read_text(encoding="utf-8").strip() != wanted:
+        for file_name, source in _PARENT_CAPTURE:
+            content = subprocess.run(
+                ["git", "show", f"origin/main:src/lh_harness/{source}"],
+                check=True, capture_output=True, text=True,
+            ).stdout
+            (root / file_name).write_text(content, encoding="utf-8")
+        marker.write_text(wanted + "\n", encoding="utf-8")
+    return root
+
+
+def _load_parent_builders() -> Any:
+    """Import the pre-change ``role_prompts`` module from the parent capture."""
+
+    if _PARENT_MODULES:
+        return _PARENT_MODULES["role_prompts"]
+
+    import importlib.util
+    import sys
+    import types
+
+    pkg_name = "_eb493_parent_prompts"
+    root = _load_parent_capture()
+
+    pkg = types.ModuleType(pkg_name)
+    pkg.__path__ = [str(root)]  # type: ignore[attr-defined]
+    sys.modules[pkg_name] = pkg
+    loaded: dict[str, Any] = {}
+    for file_name, _source in _PARENT_CAPTURE:
+        module_name = f"{pkg_name}.{file_name[:-3]}"
+        spec = importlib.util.spec_from_file_location(module_name, root / file_name)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)  # type: ignore[union-attr]
+        loaded[file_name[:-3]] = module
+    _PARENT_MODULES.update(loaded)
+    return loaded["role_prompts"]
+
+
+def _resumed_round_section(record: str, language: str = "en") -> str:
+    """Exactly what the builder appends: "\\n" + the section's stripped body + "\\n"."""
+
+    from lh_harness.prompt_texts import LOST_EXECUTOR_ATTEMPT_SECTION
+
+    body = LOST_EXECUTOR_ATTEMPT_SECTION[language].format(record=record).strip()
+    return f"\n{body}\n"
+
+
+def _executor_probe(workspace: str, *, task_state: str = "", tool_hint: str = "") -> dict[str, Any]:
+    """The shared kwargs every executor-prompt render below is built from."""
+
+    return dict(
+        task="finish the refactor",
+        plan_text=_PLAN,
+        next_step="cli",
+        task_state=task_state,
+        task_contract="",
+        related_auditor_reports="",
+        workspace_path=workspace,
+        language="en",
+        tool_hint=tool_hint,
+    )
+
+
+@pytest.mark.asyncio
+async def test_t4_the_resumed_executor_prompt_gains_the_section_once_others_stay_byte_equal(
+    tmp_path: Path,
+) -> None:
+    """t4: the resumed-round executor prompt is told; other cases stay byte-equal."""
+
+    parent = _load_parent_builders()
+    from lh_harness.manager import GRAPHIFY_PREAMBLE
+    from lh_harness.role_prompts import build_role_executor_prompt, extract_role_task_state
+
+    # --- End-to-end: a real resumed manager run builds the executor prompt. --
+    # First worker: round 1 completes, round 2's executor is killed mid-work.
+    await _run_manager(
+        tmp_path,
+        resume=False,
+        replies=[_PLAN, _EXECUTED, _CLEAN_AUDIT, _PLAN, _Killed("killed mid-executor")],
+    )
+    _resume_with_seeded_loss(tmp_path, (_claude_tool_use_line("tu_t4") + "\n").encode("utf-8"))
+    report, agent = await _run_manager(
+        tmp_path,
+        resume=True,
+        replies=[_EXECUTED, _CLEAN_AUDIT, _DONE],
+    )
+    assert report["status"] == "complete"
+
+    # The pre-change reference for THIS run's real parameters: the resumed
+    # round's restored task state is the "Current Task State:" block the round-2
+    # manager extracted from its plan; the workspace path is the config's; the
+    # tool hint is the gateway preamble this runner injects.
+    resumed_state = extract_role_task_state(_PLAN, fallback="")
+    probe = _executor_probe(
+        str(tmp_path / "workspace"), task_state=resumed_state, tool_hint=GRAPHIFY_PREAMBLE
+    )
+    pre_change = parent.build_role_executor_prompt(**probe)
+
+    # agent.prompts[0] is the resumed round's executor prompt; the section
+    # appears exactly once and names the surviving record.
+    resumed_prompt = agent.prompts[0]
+    assert resumed_prompt.count("Earlier attempt of this very round was cut off:") == 1
+    assert "executor_lost_1_raw_trajectory.jsonl" in resumed_prompt
+    # The section is a pure append (at the end) over the pre-change shape: the
+    # only difference from "the prompt of before this change" is ONE section.
+    assert resumed_prompt == pre_change + _resumed_round_section(
+        "executor_lost_1_raw_trajectory.jsonl"
+    ), "the resumed round gains exactly one appended section and nothing else changes"
+    # Point 5: this round's auditor gets ONE line naming the record file.
+    auditor_prompt = agent.prompts[1]
+    assert auditor_prompt.count("Note for this audit:") == 1
+    assert "executor_lost_1_raw_trajectory.jsonl" in auditor_prompt
+
+    # --- Byte-equality proof, per case, against the pre-change builder. -----
+    # (a) an ORDINARY round: no lost attempt, no notice -- byte-equal.
+    assert build_role_executor_prompt(**probe) == pre_change
+    # (b) a resume WITH executor_done: the notice helper has no records, so the
+    #     builder's default path is taken and the prompt is byte-equal.
+    assert build_role_executor_prompt(**probe, lost_attempt_record=None) == pre_change
+    assert build_role_executor_prompt(**probe, lost_attempt_record="") == pre_change
+    # (c) a resumed round WITH a detected lost attempt: exactly ONE added
+    #     section at the end, and it is the ONLY change vs. the same prompt.
+    told = build_role_executor_prompt(
+        **probe, lost_attempt_record="executor_lost_1_raw_trajectory.jsonl"
+    )
+    assert told == pre_change + _resumed_round_section(
+        "executor_lost_1_raw_trajectory.jsonl"
+    )
+    assert told.count("Earlier attempt of this very round was cut off:") == 1
+    # The section is in the prompt language as the other sections are (zh too):
+    # it carries the section text, and the zh prompt without a loss is again
+    # byte-equal to the pre-change zh prompt.
+    zh_pre = parent.build_role_executor_prompt(**{**probe, "language": "zh"})
+    zh_told = build_role_executor_prompt(
+        **{**probe, "language": "zh"}, lost_attempt_record="executor_lost_1_raw_trajectory.jsonl"
+    )
+    assert build_role_executor_prompt(**{**probe, "language": "zh"}) == zh_pre
+    assert zh_told.startswith(zh_pre) and "本轮先前被中断的执行尝试" in zh_told
+
+
+@pytest.mark.asyncio
+async def test_t6_a_failed_move_keeps_the_run_going_and_the_old_file_intact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """t6: a failed move is logged and recorded, the run goes on, the old file survives."""
+
+    await _run_manager(
+        tmp_path,
+        resume=False,
+        replies=[_PLAN, _EXECUTED, _CLEAN_AUDIT, _PLAN, _Killed("killed mid-executor")],
+    )
+    lost_raw = (_claude_tool_use_line("tu_t6") + "\n" + _claude_text_line("kept") + "\n").encode("utf-8")
+    _resume_with_seeded_loss(tmp_path, lost_raw)
+
+    # A real failed move is a failed os.replace; simulate it ONLY for the
+    # KEEP's own rename of the raw stream (never for the manager's internal
+    # bookkeeping, which also uses os.replace with keyword arguments).
+    from lh_harness import manager as manager_module
+
+    real_replace = manager_module.os.replace
+
+    def _fails_only_for_the_keep(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+        import os as _os
+
+        if _os.fspath(dst).endswith("_raw_trajectory.jsonl") and "executor_lost_" in _os.fspath(dst):
+            raise OSError("simulated: permissions")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(manager_module.os, "replace", _fails_only_for_the_keep)
+
+    report, _agent = await _run_manager(
+        tmp_path,
+        resume=True,
+        replies=[_EXECUTED, _CLEAN_AUDIT, _DONE],
+    )
+    assert report["status"] == "complete", "the run must go on after a failed move"
+
+    round_dir = _round_dir(tmp_path, 2)
+    survivor = round_dir / "executor_raw_trajectory.jsonl"
+    assert survivor.is_file(), "the old raw stream still exists at its original name"
+    assert survivor.read_bytes() == lost_raw, "the old raw stream is byte for byte intact"
+    # Nothing was moved by the KEEP (its rename failed), so no lost_<n> file
+    # exists; the old record stayed at the canonical name.
+    assert not (round_dir / "executor_lost_1_raw_trajectory.jsonl").exists()
+    # The new episode did NOT write to the canonical name: its stream and its
+    # raw save live under per-attempt names, independent of the survivor.
+    assert not (round_dir / "executor_retry_1_raw_trajectory.jsonl").exists(), (
+        "the transient live name is moved aside once the episode's save lands"
+    )
+    attempt_save = round_dir / "executor_episode_attempt_1_raw_trajectory.jsonl"
+    assert attempt_save.is_file(), "the new episode's own record survived under a different name"
+    assert attempt_save.read_bytes() != b"", "the new episode still produced its own stream"
+    # The event records the failed move (and still carries the named fields).
+    lost = _lost_events(tmp_path)
+    assert len(lost) == 1
+    event = lost[0]
+    assert "move_error" in event, "recorded as move_error"
+    assert event.get("move_error"), "the failed move is recorded"
+    assert not (set(event) - {"schema_version", "event_id", "ts", "event"}) - {
+        "round", "role", "lost_event_id", "attempt", "record_file",
+        "record_bytes", "tool_calls", "last_tool_call_id", "move_error",
+    }, f"event payload fields were {sorted(set(event) - {'schema_version', 'event_id', 'ts', 'event'})}"
+    assert event["record_file"] is None, "move failed, so no lost_<n> file was claimed"
+    # No content of the record leaks into the event.
+    assert "kept" not in json.dumps(event), "the event holds no record content"

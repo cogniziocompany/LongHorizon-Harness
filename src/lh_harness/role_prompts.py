@@ -10,6 +10,8 @@ from .prompt_texts import (
     FINAL_RESPONSE_INSTRUCTIONS,
     GUI_AUDITOR_INSTRUCTIONS,
     GUI_EXECUTOR_INSTRUCTIONS,
+    LOST_EXECUTOR_ATTEMPT_AUDITOR_LINE,
+    LOST_EXECUTOR_ATTEMPT_SECTION,
     MANAGER_INSTRUCTIONS,
     TASK_CONTRACT_RULES,
     USER_CLARIFICATION_NOTE,
@@ -142,12 +144,22 @@ def build_role_executor_prompt(
     workspace_path: str = "",
     language: str = "en",
     tool_hint: str = "",
+    lost_attempt_record: str | None = None,
 ) -> str:
     lang = normalize_prompt_language(language)
     gui = next_step == MANAGER_NEXT_GUI
     role_name = "GUI/visual" if gui and lang == "en" else "CLI/non-GUI" if lang == "en" else "GUI/视觉" if gui else "CLI/非 GUI"
     role_instructions = GUI_EXECUTOR_INSTRUCTIONS[lang] if gui else CLI_EXECUTOR_INSTRUCTIONS[lang]
     hint_line = f"\n{tool_hint.strip()}\n" if tool_hint.strip() else ""
+    # easybutt0n-493 point 4 (TELL): exactly ONE added section, appended at
+    # the very end, and ONLY for a resumed executor whose earlier attempt of
+    # this same round was cut off.  With no lost attempt the prompt stays
+    # byte-equal to before this change.
+    lost_section = (
+        f"\n{LOST_EXECUTOR_ATTEMPT_SECTION[lang].format(record=lost_attempt_record.strip()).strip()}\n"
+        if lost_attempt_record and lost_attempt_record.strip()
+        else ""
+    )
     if lang == "en":
         return f"""\
 {role_instructions.strip()}{hint_line}
@@ -181,7 +193,7 @@ Related auditor reports selected by round id:
 {related_auditor_reports.strip() or "(The manager referenced no related auditor report.)"}
 
 Complete only this subtask. Treat audited state and the stable contract as the trusted semantic boundary. Do not repeat audited work or use suspect, violating, fabricated, untrusted, or deleted artifacts. If context is missing or another dominant task type is required, stop and report it; do not guess or globally replan.
-"""
+{lost_section}"""
     return f"""\
 {role_instructions.strip()}{hint_line}
 
@@ -214,7 +226,7 @@ Complete only this subtask. Treat audited state and the stable contract as the t
 {related_auditor_reports.strip() or "(任务管理器没有引用相关报告。)"}
 
 只完成当前子任务。把已审计状态和稳定契约视为可信语义边界；不要重复已审计工作，不要使用 suspect/violation、伪造、不可信或已删除产物。上下文不足或需要另一主任务类型时停止并报告，不要猜测或全局重规划。
-"""
+{lost_section}"""
 
 
 def build_role_auditor_prompt(
@@ -229,11 +241,20 @@ def build_role_auditor_prompt(
     workspace_path: str = "",
     max_executor_output_chars: int = 24_000,
     language: str = "en",
+    lost_attempt_record: str | None = None,
 ) -> str:
     lang = normalize_prompt_language(language)
     gui = next_step == MANAGER_NEXT_GUI
     role_name = "GUI/visual" if gui and lang == "en" else "CLI/non-GUI" if lang == "en" else "GUI/视觉" if gui else "CLI/非 GUI"
     role_instructions = GUI_AUDITOR_INSTRUCTIONS[lang] if gui else CLI_AUDITOR_INSTRUCTIONS[lang]
+    # easybutt0n-493 point 5: ONE line naming the lost attempt's record file,
+    # so the auditor of this round can explain what it finds.  Absent a lost
+    # attempt the prompt is byte-equal to before this change.
+    lost_line = (
+        f"\n{LOST_EXECUTOR_ATTEMPT_AUDITOR_LINE[lang].format(record=lost_attempt_record.strip()).strip()}\n"
+        if lost_attempt_record and lost_attempt_record.strip()
+        else ""
+    )
     if lang == "en":
         return f"""\
 {role_instructions.strip()}
@@ -268,7 +289,7 @@ Related auditor reports (background, never a substitute for direct read-only aud
 {AUDITOR_CONTRACT_BACKCHECK[lang].strip()}
 
 Audit only whether this subtask truly completed, stayed within its dominant boundary, and remained trustworthy. Record still-trusted state, new trusted artifacts, and untrusted/deleted artifacts. End with `State update for manager:`. Never output JSON.
-"""
+{lost_line}"""
     return f"""\
 {role_instructions.strip()}
 
@@ -302,7 +323,7 @@ executor 自然语言输出:
 {AUDITOR_CONTRACT_BACKCHECK[lang].strip()}
 
 只审计当前子任务是否真实完成、是否保持主目标边界、是否可信。写清仍可信状态、新增可信产物和不可信/已删除产物；以 `给任务管理器的状态更新:` 结束。不要输出 JSON。
-"""
+{lost_line}"""
 
 
 def build_role_auditor_format_repair_prompt(*, report_text: str, language: str = "en") -> str:

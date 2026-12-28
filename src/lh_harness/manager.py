@@ -452,6 +452,19 @@ async def _run_impl(
         # carry the previous round's values.
         executor_output = ""
         auditor_report = ""
+        if "manager_done" in restored_phases and "executor_done" not in restored_phases:
+            # easybutt0n-493: DETECT/KEEP/RECORD any lost executor attempt of
+            # THIS round BEFORE its ledger gains the new executor_role_start
+            # and BEFORE the new prompt exists (so the prompt can be told),
+            # and before any artifact path the restored round rewrites.  The
+            # block at the executor call site below consumes the results.
+            _lost_retry_raw_name, _lost_attempt_records = _handle_lost_executor_attempts(
+                restored=round_restored,
+                restored_phases=restored_phases,
+                events_path=events_path,
+                round_dir=round_dir,
+                round_index=round_index,
+            )
         if restored_payload is not None:
             executor_output = str(restored_payload.get("executor_output") or "")
             auditor_report = str(restored_payload.get("auditor_report") or "")
@@ -860,6 +873,11 @@ async def _run_impl(
 
         # Task prompts receive the manager-maintained state plus only the
         # auditor reports explicitly referenced by the current subtask contract.
+        # easybutt0n-493 point 4 (TELL): a resumed executor whose earlier
+        # attempt of this same round was cut off gets ONE added section at
+        # the end of its prompt, naming the surviving record; every other
+        # prompt (ordinary round, executor_done resume) stays byte-equal to
+        # before this change.
         executor_prompt = build_role_executor_prompt(
             task=task,
             plan_text=plan_text,
@@ -870,25 +888,16 @@ async def _run_impl(
             workspace_path=config.workspace_path,
             language=config.prompt_language,
             tool_hint=gateway_tool_hint,
+            lost_attempt_record=_lost_attempt_notice(locals().get("_lost_attempt_records"), round_dir),
         )
         _write_local(round_dir / "executor_prompt.txt", executor_prompt)
         await _write_remote_round_text(env, config, round_index, "executor_prompt.txt", executor_prompt)
-        # easybutt0n-493: BEFORE the new executor_role_start is appended, a
-        # resumed round whose executor will re-run checks the ledger for a
-        # lost attempt of THIS round (a start with no later done).  Detection
-        # only fires for a worker that restored this round and has no
-        # executor_done in restored_phases, so an ordinary round never enters
-        # here.  On a detected loss the old record is moved aside (never
-        # deleted, never truncated) and an executor_episode_lost event names
-        # it; on a failed move the new episode writes to a different file
-        # name so the old file still survives.
-        lost_retry_raw_name = _handle_lost_executor_attempts(
-            restored=round_restored,
-            restored_phases=restored_phases,
-            events_path=events_path,
-            round_dir=round_dir,
-            round_index=round_index,
-        )
+        # easybutt0n-493 points 1-3: consumed from the round-top block, which
+        # read the ledger BEFORE the new executor_role_start below lands and
+        # BEFORE the prompt above was built.  An ordinary round never has a
+        # restored payload, so it never enters there; a resume at
+        # executor_done skips detection (points 1 and 5).
+        lost_retry_raw_name = locals().get("_lost_retry_raw_name")
         _append_event(
             events_path,
             "executor_role_start",
@@ -922,6 +931,20 @@ async def _run_impl(
                 live_trajectory_path=str(round_dir / executor_raw_name),
                 check=gate.check_context(round_index, f"{next_step}_executor"),
             )
+            # easybutt0n-493 point 2, "never overwrite, never truncate": the
+            # raw save below writes ``executor_raw_trajectory.jsonl``.  When a
+            # failed KEEP gave this episode another live name, the canonical
+            # file still belongs to the LOST attempt.  Move the just-written
+            # live stream aside to a per-attempt save name BEFORE the save
+            # overwrites it, and save under that other name instead.
+            executor_raw_save_name = "executor_raw_trajectory.jsonl"
+            if executor_raw_name != "executor_raw_trajectory.jsonl":
+                executor_raw_save_name = (
+                    f"executor_episode_attempt_{_first_free_executor_episode_attempt(round_dir)}_raw_trajectory.jsonl"
+                )
+                live_stream = round_dir / executor_raw_name
+                if live_stream.exists():
+                    live_stream.replace(round_dir / executor_raw_save_name)
             executor_final_screenshot = (
                 await _capture_environment_screenshot(env)
                 if next_step == MANAGER_NEXT_GUI
@@ -933,6 +956,7 @@ async def _run_impl(
                 executor_result,
                 episode_root=executor_episode_root,
                 final_screenshot=executor_final_screenshot,
+                raw_trajectory_name=executor_raw_save_name,
             )
         executor_output = _visible_output(executor_result).strip() or "(executor agent produced no readable natural-language output)"
         _write_local(round_dir / "executor_output.txt", executor_output)
@@ -1052,6 +1076,9 @@ async def _run_impl(
             workspace_path=config.workspace_path,
             max_executor_output_chars=config.auditor_output_chars,
             language=config.prompt_language,
+            # easybutt0n-493 point 5: ONE line naming the lost attempt's
+            # record file, so this round's auditor can explain what it finds.
+            lost_attempt_record=_lost_attempt_notice(locals().get("_lost_attempt_records"), round_dir),
         )
         _write_local(round_dir / "auditor_input.txt", auditor_prompt)
         await _write_remote_round_text(env, config, round_index, "auditor_input.txt", auditor_prompt)
@@ -2539,12 +2566,16 @@ def _save_role_result(
     *,
     episode_root: Path | None = None,
     final_screenshot: bytes | None = None,
+    raw_trajectory_name: str | None = None,
 ) -> dict[str, Any]:
     # Raw trajectories are stored locally for audit/debugging, while prompt
     # construction only consumes visible output and auditor reports. Claude Code
     # emits one JSON object per line (stream-json), so the trajectory is saved as
     # .jsonl to reflect its real format and make downstream parsing explicit.
-    trajectory_path = round_dir / f"{role_name}_raw_trajectory.jsonl"
+    # easybutt0n-493: ``raw_trajectory_name`` differs from the default only for
+    # an executor episode whose KEEP move failed -- writing the default name
+    # then would overwrite the lost attempt's surviving record.
+    trajectory_path = round_dir / (raw_trajectory_name or f"{role_name}_raw_trajectory.jsonl")
     preserved_live_trajectory = False
     live_trajectory = ""
     live_trajectory_truncated = False
@@ -4011,6 +4042,15 @@ def _keep_lost_executor_record(round_dir: Path, attempt: int) -> tuple[str | Non
     return record_file, record_bytes, move_error
 
 
+def _first_free_executor_episode_attempt(round_dir: Path) -> int:
+    """The first n >= 1 whose executor_episode_attempt_<n>_ name is free."""
+
+    n = 1
+    while (round_dir / f"executor_episode_attempt_{n}_raw_trajectory.jsonl").exists():
+        n += 1
+    return n
+
+
 def _ephemeral_lost_trajectory_name(round_dir: Path) -> str:
     """A distinct live-stream name when the lost file could not be moved.
 
@@ -4054,20 +4094,24 @@ def _handle_lost_executor_attempts(
     events_path: Path,
     round_dir: Path,
     round_index: int,
-) -> str | None:
+) -> tuple[str | None, list[dict[str, Any]]]:
     """DETECT, KEEP and RECORD for a resumed round whose executor re-runs.
 
-    Returns the live-trajectory file name the new episode should use when a
-    failed move means the old raw stream could not be moved aside (otherwise
-    None and the new episode uses the canonical name).
+    Returns ``(failed_move_name, records)``: the live-trajectory file name the
+    new episode should use when a failed move means the old raw stream could
+    not be moved aside (otherwise None and the new episode uses the canonical
+    name), and the record_file the appended ``executor_episode_lost`` events
+    named for each lost attempt (so the resumed executor's prompt and this
+    round's auditor can be told about it -- easybutt0n-493 points 4 and 5).
     """
 
     if not restored or "executor_done" in restored_phases:
-        return None
+        return None, []
     attempts = lost_executor_attempts(_read_events_for_loss_detection(events_path), round_index)
     if not attempts:
-        return None
+        return None, []
     failed_move_name: str | None = None
+    records: list[dict[str, Any]] = []
     for lost in attempts:
         attempt = int(lost["attempt"])
         base = _first_free_lost_attempt(round_dir)
@@ -4096,4 +4140,24 @@ def _handle_lost_executor_attempts(
         if move_error:
             payload["move_error"] = move_error
         _append_event(events_path, "executor_episode_lost", payload)
-    return failed_move_name
+        # The name the attempt's record survives under for the TELL/auditor
+        # notices: the moved file, and when the move failed the surviving
+        # original -- never record content, never a command text.
+        named = record_file or ("executor_raw_trajectory.jsonl" if (round_dir / "executor_raw_trajectory.jsonl").exists() else None)
+        records.append({"record_file": named, "move_error": move_error})
+    return failed_move_name, records
+
+
+def _lost_attempt_notice(records: list[dict[str, Any]] | None, round_dir: Path) -> str | None:
+    """The file name points 4 and 5 hand to the prompt builders.
+
+    ``round_dir`` itself lives under the harness run-record directory, so the
+    file named in the notices is RELATIVE to it (a bare file name): the notice
+    is about this round's record, not about where the harness stores rounds.
+    """
+
+    for record in records or []:
+        name = str(record.get("record_file") or "").strip()
+        if name:
+            return name
+    return None

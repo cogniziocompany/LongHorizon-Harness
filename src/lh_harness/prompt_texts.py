@@ -313,3 +313,40 @@ Write the reply to the person who asked for this task. You are the only role tha
     此外，您必须确保在您的角色下运行不会通过任何路径（包括ssh、pct、远程执行代理或网关ssh工具）到达工作区以外的主机。如果合同项需要这样的访问，您必须将其返回给监督者，而不是继续。
 """,
 }
+
+
+# easybutt0n-493: appended ONCE, at the very end of the resumed executor's
+# prompt, when an earlier attempt of THIS round was cut off.  ``{record}`` is
+# the file the attempt's record survives in -- nothing else of its content.
+LOST_EXECUTOR_ATTEMPT_SECTION: dict[PromptLanguage, str] = {
+    "en": """\
+Earlier attempt of this very round was cut off:
+- An earlier attempt of this same round was cut off mid-work; every action it performed may already have happened outside even though you never saw its outcome.
+- Its record survives in the file: {record}
+- BEFORE any action with an effect outside the workspace, or any action that cannot be repeated, CHECK whether the cut-off attempt already did it, and if it did, do NOT do it again.
+- Say in your answer what you checked and what you found.
+- If the task text forbids such a check, say so in your answer instead of guessing.
+""",
+    "zh": """\
+本轮先前被中断的执行尝试:
+- 本轮先前的一次执行尝试在工作中途被切断；它已执行的每个动作都可能已经生效，即使你从未看到它的结果。
+- 它的记录保存在文件: {record}
+- 在执行任何具有工作区之外影响、或不可重复的动作之前，先检查被切断的尝试是否已经做过；如果已经做过，不要重复执行。
+- 在回答中说明你检查了什么、发现了什么。
+- 如果任务文本禁止这种检查，请在回答中如实说明，不要猜测。
+""",
+}
+
+
+# easybutt0n-493: ONE line for the auditor of that round, naming the record
+# file so the auditor can explain what it finds.
+LOST_EXECUTOR_ATTEMPT_AUDITOR_LINE: dict[PromptLanguage, str] = {
+    "en": (
+        "Note for this audit: an earlier executor attempt of this round was cut off mid-work; "
+        "its actions may already have happened. Its record is the file {record} — use it to explain what you find."
+    ),
+    "zh": (
+        "本轮审计请注意: 本轮先前的一次执行尝试在工作中途被切断；它已执行的动作可能已经生效。"
+        "其记录是文件 {record}——请用它解释你看到的结果。"
+    ),
+}
