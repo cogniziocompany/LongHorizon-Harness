@@ -211,7 +211,7 @@ class OccurrenceJournal:
             if (
                 record is None
                 or record["occurrence_id"] != ack_occurrence_id
-                or record["content_digest"] != ack_record_digest
+                or record["digest"] != ack_record_digest
             ):
                 raise CollectionError(
                     "ack cursor references a record that is not stored"
@@ -330,11 +330,11 @@ class OccurrenceJournal:
         stored_by_seq = by_sequence.get(validated["sequence"])
         if stored_by_id is not None or stored_by_seq is not None:
             stored = stored_by_id if stored_by_id is not None else stored_by_seq
-            if stored["content_digest"] == validated["content_digest"]:
+            if stored["digest"] == record_digest:
                 return CollectionReceipt(
                     "existing",
                     validated["occurrence_id"],
-                    validated["content_digest"],
+                    record_digest,
                     self.cursor,
                 )
             reason = (
@@ -347,14 +347,14 @@ class OccurrenceJournal:
                 {
                     "reason": reason,
                     "occurrence_id": validated["occurrence_id"],
-                    "stored_digest": stored["content_digest"],
+                    "stored_digest": stored["digest"],
                     "offered": {**validated, "digest": record_digest},
                 },
             )
             return CollectionReceipt(
                 "conflict",
                 validated["occurrence_id"],
-                validated["content_digest"],
+                record_digest,
                 self.cursor,
             )
         unacknowledged = sum(
@@ -364,7 +364,7 @@ class OccurrenceJournal:
             return CollectionReceipt(
                 "backpressure",
                 validated["occurrence_id"],
-                validated["content_digest"],
+                record_digest,
                 self.cursor,
             )
         _append_jsonl(
@@ -374,7 +374,7 @@ class OccurrenceJournal:
         return CollectionReceipt(
             "appended",
             validated["occurrence_id"],
-            validated["content_digest"],
+            record_digest,
             self.cursor,
         )
 
@@ -394,34 +394,29 @@ class OccurrenceJournal:
         records = self._read_records()
         conflict_ids, conflict_sequences = _conflict_marks(self.root)
         ack_path = self.root / "ack.json"
-        previous_payload = None
-        if ack_path.exists():
-            previous_payload = ack_path.read_bytes()
         target_sequence = self.cursor + 1
         record = next(
             (r for r in records if r["sequence"] == target_sequence), None
         )
-        forward = (
+        if (
             record is not None
             and record["occurrence_id"] == occurrence_id
-            and record["content_digest"] == record_digest
+            and record["digest"] == record_digest
             and record["occurrence_id"] not in conflict_ids
             and record["sequence"] not in conflict_sequences
-        )
-        if forward:
-            if previous_payload is None:
-                # The first acknowledgement of this journal establishes the
-                # durable cursor document; later ones only advance it.
-                _atomic_bytes_write(
-                    ack_path,
-                    canonical_bytes(
-                        {
-                            "occurrence_id": occurrence_id,
-                            "record_digest": record_digest,
-                            "sequence": target_sequence,
-                        }
-                    ),
-                )
+        ):
+            # The file is always replaced first; only then does the in-memory
+            # cursor advance, so a reload after any acknowledgement finds it.
+            _atomic_bytes_write(
+                ack_path,
+                canonical_bytes(
+                    {
+                        "occurrence_id": occurrence_id,
+                        "record_digest": record_digest,
+                        "sequence": target_sequence,
+                    }
+                ),
+            )
             self.cursor = target_sequence
             return AckReceipt(occurrence_id, target_sequence, record_digest, False)
         previous = next(
@@ -432,7 +427,12 @@ class OccurrenceJournal:
             ),
             None,
         )
-        if previous is not None and previous["content_digest"] == record_digest:
+        if (
+            previous is not None
+            and previous["digest"] == record_digest
+            and previous["occurrence_id"] not in conflict_ids
+            and previous["sequence"] not in conflict_sequences
+        ):
             return AckReceipt(occurrence_id, self.cursor, record_digest, True)
         if previous is not None:
             raise CollectionError(
