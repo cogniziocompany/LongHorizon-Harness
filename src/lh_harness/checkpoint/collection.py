@@ -65,6 +65,17 @@ RECORD_FIELDS = OCCURRENCE_FIELDS | {"digest"}
 #: The closed field set of the durable ``ack.json`` cursor document.
 ACK_FIELDS = frozenset({"sequence", "occurrence_id", "record_digest"})
 
+#: The closed field set of one ``quarantine.jsonl`` conflict record.
+QUARANTINE_FIELDS = frozenset(
+    {"reason", "occurrence_id", "stored_digest", "offered"}
+)
+
+#: The only reasons under which an offered record is quarantined.
+CONFLICT_REASONS = (
+    "occurrence_id reuse with different content",
+    "sequence reuse with different content",
+)
+
 _ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
@@ -135,49 +146,39 @@ def _validate_occurrence(occurrence: Any) -> dict[str, Any]:
     }
 
 
-def _conflict_marks(root: Path) -> tuple[frozenset[str], frozenset[int]]:
-    """The ids and sequences tainted by quarantined conflicts, or empty sets.
+def _validate_quarantine_entry(entry: Any) -> tuple[str, int]:
+    """Validate one quarantine record; fail closed on any damage.
 
-    ``quarantine.jsonl`` is append-only history; its lines are read only to
-    learn which occurrence ids were contradicted and which sequences were
-    reused with different content, so a conflicted pair stays ineligible
-    for acknowledgement across restarts.
+    The record carries exactly ``reason``, ``occurrence_id``,
+    ``stored_digest`` and ``offered``; the offered record is the five
+    reference fields plus its own ``digest``, which must recompute to
+    match (a self-digest, never the caller's content digest).
     """
-    path = root / "quarantine.jsonl"
-    if not path.exists():
-        return frozenset(), frozenset()
-    raw = path.read_bytes()
-    if raw and not raw.endswith(b"\n"):
+    if not isinstance(entry, Mapping) or set(entry) != QUARANTINE_FIELDS:
         raise CollectionError(
-            "quarantine journal ends in a partial line: refusing to discard it"
+            "quarantine records carry exactly reason, occurrence_id, "
+            "stored_digest and offered"
         )
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise CollectionError("quarantine journal is not valid UTF-8") from exc
-    conflict_ids: set[str] = set()
-    conflict_sequences: set[int] = set()
-    for line in text.splitlines():
-        if not line:
-            continue
-        try:
-            entry = json.loads(line)
-        except ValueError as exc:
-            raise CollectionError(f"quarantine record is not valid JSON: {exc}") from exc
-        if not isinstance(entry, Mapping):
-            raise CollectionError("quarantine records must be JSON objects")
-        offered = entry.get("offered")
-        occurrence_id = entry.get("occurrence_id")
-        if not isinstance(occurrence_id, str) or not isinstance(offered, Mapping):
-            raise CollectionError(
-                "quarantine records name their occurrence_id and offered record"
-            )
-        sequence = offered.get("sequence")
-        if isinstance(sequence, bool) or not isinstance(sequence, int):
-            raise CollectionError("quarantine offered records carry an int sequence")
-        conflict_ids.add(occurrence_id)
-        conflict_sequences.add(sequence)
-    return frozenset(conflict_ids), frozenset(conflict_sequences)
+    if entry["reason"] not in CONFLICT_REASONS:
+        raise CollectionError("quarantine record reason is not a known conflict")
+    occurrence_id = entry["occurrence_id"]
+    if not isinstance(occurrence_id, str) or not _ID.fullmatch(occurrence_id):
+        raise CollectionError("quarantine record occurrence_id is malformed")
+    stored_digest = entry["stored_digest"]
+    if not isinstance(stored_digest, str) or _DIGEST.fullmatch(stored_digest) is None:
+        raise CollectionError("quarantine stored_digest is malformed")
+    offered = entry["offered"]
+    if not isinstance(offered, Mapping) or set(offered) != RECORD_FIELDS:
+        raise CollectionError("quarantine offered records carry six fields")
+    validated = _validate_occurrence(
+        {key: offered[key] for key in OCCURRENCE_FIELDS}
+    )
+    digest = offered["digest"]
+    if not isinstance(digest, str) or _DIGEST.fullmatch(digest) is None:
+        raise CollectionError("quarantine offered digest is malformed")
+    if document_digest(validated) != digest:
+        raise CollectionError("offered record digest does not match its content")
+    return occurrence_id, validated["sequence"]
 
 
 class OccurrenceJournal:
@@ -201,8 +202,10 @@ class OccurrenceJournal:
             raise CollectionError("max_pending must be an int from 1 to 10000")
         self.max_pending = max_pending
         self.cursor, ack_occurrence_id, ack_record_digest = self._load_ack()
-        # Construction is a reload: a corrupted journal must fail closed
-        # here, before any caller can trust the cursor or append on top.
+        # Construction is a reload: every journal file, the quarantine
+        # included, must validate before any caller can trust the cursor
+        # or append on top.
+        self._conflict_marks()
         records = self._read_records()
         if self.cursor:
             record = next(
@@ -216,6 +219,41 @@ class OccurrenceJournal:
                 raise CollectionError(
                     "ack cursor references a record that is not stored"
                 )
+
+    def _conflict_marks(self) -> tuple[frozenset[str], frozenset[int]]:
+        """Validate the quarantine; return its tainted ids and sequences.
+
+        Every line is validated, so a damaged quarantine fails closed at
+        construction and before every write, and a conflicted pair stays
+        ineligible for acknowledgement across restarts.
+        """
+        path = self.root / "quarantine.jsonl"
+        if not path.exists():
+            return frozenset(), frozenset()
+        raw = path.read_bytes()
+        if raw and not raw.endswith(b"\n"):
+            raise CollectionError(
+                "quarantine journal ends in a partial line: refusing to discard it"
+            )
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise CollectionError("quarantine journal is not valid UTF-8") from exc
+        conflict_ids: set[str] = set()
+        conflict_sequences: set[int] = set()
+        for line in text.split("\n")[:-1]:
+            if not line:
+                raise CollectionError("quarantine journal holds a blank line")
+            try:
+                entry = json.loads(line)
+            except ValueError as exc:
+                raise CollectionError(
+                    f"quarantine record is not valid JSON: {exc}"
+                ) from exc
+            occurrence_id, sequence = _validate_quarantine_entry(entry)
+            conflict_ids.add(occurrence_id)
+            conflict_sequences.add(sequence)
+        return frozenset(conflict_ids), frozenset(conflict_sequences)
 
     def _load_ack(self) -> tuple[int, str | None, str | None]:
         """Reload the durable cursor; fail closed on anything malformed."""
@@ -323,6 +361,8 @@ class OccurrenceJournal:
         """
         validated = _validate_occurrence(occurrence)
         record_digest = document_digest(validated)
+        # Before any write: a damaged quarantine is refused here.
+        conflict_ids, conflict_sequences = self._conflict_marks()
         records = self._read_records()
         by_id = {record["occurrence_id"]: record for record in records}
         by_sequence = {record["sequence"]: record for record in records}
@@ -357,8 +397,14 @@ class OccurrenceJournal:
                 record_digest,
                 self.cursor,
             )
+        # Capacity counts only stored records above the cursor that are not
+        # in conflict; a conflicted id or sequence is ineligible.
         unacknowledged = sum(
-            1 for record in records if record["sequence"] > self.cursor
+            1
+            for record in records
+            if record["sequence"] > self.cursor
+            and record["occurrence_id"] not in conflict_ids
+            and record["sequence"] not in conflict_sequences
         )
         if unacknowledged >= self.max_pending:
             return CollectionReceipt(
@@ -392,7 +438,7 @@ class OccurrenceJournal:
         current exact acknowledgement is idempotent with ``repeated=True``.
         """
         records = self._read_records()
-        conflict_ids, conflict_sequences = _conflict_marks(self.root)
+        conflict_ids, conflict_sequences = self._conflict_marks()
         ack_path = self.root / "ack.json"
         target_sequence = self.cursor + 1
         record = next(
