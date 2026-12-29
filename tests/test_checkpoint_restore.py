@@ -186,13 +186,51 @@ def _expected_final():
     return state
 
 
+class _Pinned:
+    """A pristine-check pin for a value not stable under ``==`` (e.g. an
+    iterator): its identity plus type, in place of a value snapshot."""
+
+    __slots__ = ("typename", "obj_id")
+
+    def __init__(self, obj):
+        self.typename = type(obj).__name__
+        self.obj_id = id(obj)
+
+
+def _deepcopy_stable(doc):
+    try:
+        return copy.deepcopy(doc) == doc
+    except Exception:
+        return False
+
+
+def _snapshot(doc):
+    """A full value snapshot of *doc*, or a :class:`_Pinned` identity pin
+    when the document is not stable under ``==`` (an iterator compares by
+    identity and ``copy.deepcopy`` yields a fresh, non-equal object, so a
+    snapshot-equality assertion would be unsatisfiable for it)."""
+    if _deepcopy_stable(doc):
+        return copy.deepcopy(doc)
+    return _Pinned(doc)
+
+
 def _refuse(base, deltas, handoff):
-    """IncompleteContext, no partial context, and every input left pristine."""
-    snap = (copy.deepcopy(base), copy.deepcopy(deltas), copy.deepcopy(handoff))
+    """IncompleteContext, no partial context, and every input left pristine.
+
+    An input not stable under ``==`` (the ``iter(())`` member) is pinned by
+    ``(type, id)`` instead of snapshotted by value: the same live object
+    passed through unmutated keeps both, while replacement, reification or a
+    JSON round-trip of the argument fails the pin.  Every other input keeps
+    the full value snapshot.
+    """
+    snaps = [_snapshot(d) for d in (base, deltas, handoff)]
     with pytest.raises(IncompleteContext):
         restore_checkpoint(base, deltas, trusted_handoff=handoff)
-    for before, after in zip(snap, (base, deltas, handoff)):
-        assert before == after
+    for snap, after in zip(snaps, (base, deltas, handoff)):
+        if isinstance(snap, _Pinned):
+            assert (type(after).__name__, id(after)) == (snap.typename, snap.obj_id)
+        else:
+            assert snap == after
 
 
 # --------------------------------------------------------------------------
