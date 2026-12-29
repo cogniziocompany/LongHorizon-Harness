@@ -102,7 +102,7 @@ def _record_digest(occurrence):
 
 def _snapshot(root):
     paths = (root / "occurrences.jsonl", root / "quarantine.jsonl", root / "ack.json")
-    return {p: (p.read_bytes() if p.exists() else None) for p in paths}
+    return {p.name: (p.read_bytes() if p.exists() else None) for p in paths}
 
 
 def _journal(tmp_path, name="j"):
