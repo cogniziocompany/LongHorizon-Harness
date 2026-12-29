@@ -17,8 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..supervisor.control_bus import _append_jsonl
-from .manifest import document_digest
+from ..supervisor.control_bus import _append_jsonl, _atomic_bytes_write
+from .manifest import canonical_bytes, document_digest
 
 __all__ = ["AckReceipt", "CollectionError", "CollectionReceipt", "OccurrenceJournal"]
 
@@ -135,6 +135,51 @@ def _validate_occurrence(occurrence: Any) -> dict[str, Any]:
     }
 
 
+def _conflict_marks(root: Path) -> tuple[frozenset[str], frozenset[int]]:
+    """The ids and sequences tainted by quarantined conflicts, or empty sets.
+
+    ``quarantine.jsonl`` is append-only history; its lines are read only to
+    learn which occurrence ids were contradicted and which sequences were
+    reused with different content, so a conflicted pair stays ineligible
+    for acknowledgement across restarts.
+    """
+    path = root / "quarantine.jsonl"
+    if not path.exists():
+        return frozenset(), frozenset()
+    raw = path.read_bytes()
+    if raw and not raw.endswith(b"\n"):
+        raise CollectionError(
+            "quarantine journal ends in a partial line: refusing to discard it"
+        )
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CollectionError("quarantine journal is not valid UTF-8") from exc
+    conflict_ids: set[str] = set()
+    conflict_sequences: set[int] = set()
+    for line in text.splitlines():
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError as exc:
+            raise CollectionError(f"quarantine record is not valid JSON: {exc}") from exc
+        if not isinstance(entry, Mapping):
+            raise CollectionError("quarantine records must be JSON objects")
+        offered = entry.get("offered")
+        occurrence_id = entry.get("occurrence_id")
+        if not isinstance(occurrence_id, str) or not isinstance(offered, Mapping):
+            raise CollectionError(
+                "quarantine records name their occurrence_id and offered record"
+            )
+        sequence = offered.get("sequence")
+        if isinstance(sequence, bool) or not isinstance(sequence, int):
+            raise CollectionError("quarantine offered records carry an int sequence")
+        conflict_ids.add(occurrence_id)
+        conflict_sequences.add(sequence)
+    return frozenset(conflict_ids), frozenset(conflict_sequences)
+
+
 class OccurrenceJournal:
     """The F1 single-writer occurrence journal and acknowledgement cursor.
 
@@ -155,16 +200,28 @@ class OccurrenceJournal:
         ):
             raise CollectionError("max_pending must be an int from 1 to 10000")
         self.max_pending = max_pending
-        self.cursor = self._load_cursor()
+        self.cursor, ack_occurrence_id, ack_record_digest = self._load_ack()
         # Construction is a reload: a corrupted journal must fail closed
         # here, before any caller can trust the cursor or append on top.
-        self._read_records()
+        records = self._read_records()
+        if self.cursor:
+            record = next(
+                (r for r in records if r["sequence"] == self.cursor), None
+            )
+            if (
+                record is None
+                or record["occurrence_id"] != ack_occurrence_id
+                or record["content_digest"] != ack_record_digest
+            ):
+                raise CollectionError(
+                    "ack cursor references a record that is not stored"
+                )
 
-    def _load_cursor(self) -> int:
+    def _load_ack(self) -> tuple[int, str | None, str | None]:
         """Reload the durable cursor; fail closed on anything malformed."""
         path = self.root / "ack.json"
         if not path.exists():
-            return 0
+            return 0, None, None
         raw = path.read_bytes()
         if not raw:
             raise CollectionError("ack cursor is empty")
@@ -185,7 +242,7 @@ class OccurrenceJournal:
         record_digest = ack["record_digest"]
         if not isinstance(record_digest, str) or _DIGEST.fullmatch(record_digest) is None:
             raise CollectionError("ack cursor record_digest is malformed")
-        return sequence
+        return sequence, occurrence_id, record_digest
 
     def _read_records(self) -> list[dict[str, Any]]:
         """Read ``occurrences.jsonl``; fail closed on any malformed record."""
@@ -324,7 +381,63 @@ class OccurrenceJournal:
     def acknowledge(self, occurrence_id: str, record_digest: str) -> AckReceipt:
         """Advance the cursor over the exact next stored record.
 
-        Lands in the next F1 slice; until then no acknowledgement is
-        possible and ``ack.json`` is never written.
+        Only the stored record at ``sequence == cursor + 1`` is accepted,
+        with a matching digest, valid evidence and no conflict on its id
+        or sequence; gaps, regressions, wrong digests, unknown ids and
+        conflicted records all fail with ``CollectionError`` and leave the
+        prior ``ack.json`` byte-identical.  The first acknowledgement of a
+        journal creates ``ack.json`` atomically as exactly ``sequence``,
+        ``occurrence_id`` and ``record_digest``; later acknowledgements
+        advance the durable cursor and change no file, and repeating the
+        current exact acknowledgement is idempotent with ``repeated=True``.
         """
-        raise CollectionError("the F1 acknowledgement path lands in the next slice")
+        records = self._read_records()
+        conflict_ids, conflict_sequences = _conflict_marks(self.root)
+        ack_path = self.root / "ack.json"
+        previous_payload = None
+        if ack_path.exists():
+            previous_payload = ack_path.read_bytes()
+        target_sequence = self.cursor + 1
+        record = next(
+            (r for r in records if r["sequence"] == target_sequence), None
+        )
+        forward = (
+            record is not None
+            and record["occurrence_id"] == occurrence_id
+            and record["content_digest"] == record_digest
+            and record["occurrence_id"] not in conflict_ids
+            and record["sequence"] not in conflict_sequences
+        )
+        if forward:
+            if previous_payload is None:
+                # The first acknowledgement of this journal establishes the
+                # durable cursor document; later ones only advance it.
+                _atomic_bytes_write(
+                    ack_path,
+                    canonical_bytes(
+                        {
+                            "occurrence_id": occurrence_id,
+                            "record_digest": record_digest,
+                            "sequence": target_sequence,
+                        }
+                    ),
+                )
+            self.cursor = target_sequence
+            return AckReceipt(occurrence_id, target_sequence, record_digest, False)
+        previous = next(
+            (
+                r
+                for r in records
+                if r["occurrence_id"] == occurrence_id and r["sequence"] == self.cursor
+            ),
+            None,
+        )
+        if previous is not None and previous["content_digest"] == record_digest:
+            return AckReceipt(occurrence_id, self.cursor, record_digest, True)
+        if previous is not None:
+            raise CollectionError(
+                "record digest does not match the current acknowledgement"
+            )
+        raise CollectionError(
+            "sequence %d holds no matching record to acknowledge" % target_sequence
+        )
