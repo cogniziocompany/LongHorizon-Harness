@@ -132,41 +132,42 @@ def restore_checkpoint(
             unbound chain.  No partial context is returned, no caller value
             is mutated, and no state or config value appears in the message.
     """
+    try:
+        return _restore(checkpoint, deltas, trusted_handoff)
+    except IncompleteContext:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a caller's object may raise anything when it is read
+        kind = type(exc).__name__
+    # Outside the handler: the caller's error, and a value in its text, is not carried along.
+    raise IncompleteContext(f"restoration is incomplete ({kind})")
+
+
+def _restore(checkpoint: Any, deltas: Any, trusted_handoff: Any) -> RestoredContext:
     base_copy, delta_copies, handoff_copy = _normalize_documents(
         checkpoint, deltas, trusted_handoff
     )
     facts = _require_trusted_facts(handoff_copy)
     _require_binding(base_copy["state"], base_copy["cursor"], facts)
-    try:
-        chain = validate_chain(
-            base_copy,
-            delta_copies,
-            handoff=TrustedHandoff.from_document(handoff_copy),
-        )
-    except IncompleteContext:
-        raise
-    except (KeyError, TypeError, AttributeError, ValueError) as exc:
-        raise IncompleteContext("checkpoint chain is incomplete") from exc
+    chain = validate_chain(
+        base_copy,
+        delta_copies,
+        handoff=TrustedHandoff.from_document(handoff_copy),
+    )
     state = copy.deepcopy(base_copy["state"])
     cursor = copy.deepcopy(base_copy["cursor"])
-    try:
-        # The trusted mandatory schemas run against the FULL baseline and the
-        # FULL state after every delta, in addition to validate_chain's
-        # mandatory-only projection checks.
+    # The trusted mandatory schemas run against the FULL baseline and the
+    # FULL state after every delta, in addition to validate_chain's
+    # mandatory-only projection checks.
+    require_mandatory(state, facts.required_state_schemas)
+    for document in sorted(delta_copies, key=lambda item: item["sequence"]):
+        before = {
+            field: copy.deepcopy(state.get(field))
+            for field in _IMMUTABLE_STATE_FIELDS
+        }
+        _apply_delta(state, document)
+        _require_immutable_unchanged(before, state)
+        _require_binding(state, cursor, facts)
         require_mandatory(state, facts.required_state_schemas)
-        for document in sorted(delta_copies, key=lambda item: item["sequence"]):
-            before = {
-                field: copy.deepcopy(state.get(field))
-                for field in _IMMUTABLE_STATE_FIELDS
-            }
-            _apply_delta(state, document)
-            _require_immutable_unchanged(before, state)
-            _require_binding(state, cursor, facts)
-            require_mandatory(state, facts.required_state_schemas)
-    except IncompleteContext:
-        raise
-    except (KeyError, TypeError, AttributeError, ValueError) as exc:
-        raise IncompleteContext("restoration is incomplete") from exc
     return RestoredContext(
         state=state,
         cursor=cursor,
@@ -230,6 +231,10 @@ def _require_delta_member(document: Mapping[str, Any], index: int) -> None:
         for key in changes:
             if not isinstance(key, str):
                 raise IncompleteContext(f"delta {index} changes keys must be strings")
+        # The digest sorts the keys, so it can not tell which of ``a`` and
+        # ``a.b`` was written last: one digest would restore two states.
+        if any(f"{key}.".startswith(f"{other}.") for key in changes for other in changes if key != other):
+            raise IncompleteContext(f"delta {index} changes paths contain each other")
     if "removals" in document:
         removals = document["removals"]
         if not isinstance(removals, (list, tuple)):
@@ -247,13 +252,12 @@ def _canonical_copy(document: Any, name: str) -> Any:
         copied = copy.deepcopy(document)
         _require_string_keys(copied)
         canonical_bytes(copied)
+        return copied
     except IncompleteContext:
         raise
     except Exception as exc:  # noqa: BLE001 - a lock, a generator, a cycle, endless nesting
-        raise IncompleteContext(
-            f"{name} is not a canonical document ({type(exc).__name__})"
-        ) from None
-    return copied
+        kind = type(exc).__name__
+    raise IncompleteContext(f"{name} is not a canonical document ({kind})")
 
 
 def _same(left: Any, right: Any) -> bool:

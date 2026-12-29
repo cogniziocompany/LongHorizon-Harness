@@ -799,3 +799,52 @@ def test_what_is_no_document_refuses_and_never_leaks_a_raw_error(where, make):
     {"checkpoint": base["state"], "delta": deltas[0]["changes"], "handoff": handoff}[where]["odd"] = make()
     with pytest.raises(IncompleteContext, match="not a canonical document"):
         restore_checkpoint(base, deltas, trusted_handoff=handoff)
+
+
+def _hostile(kind, method):
+    def refuse(self, *args):
+        raise TypeError(MARKER)
+
+    return type("Hostile", (kind,), {method: refuse})
+
+
+@pytest.mark.parametrize("where, kind, method", [
+    ("checkpoint", dict, "get"), ("checkpoint", dict, "__contains__"), ("checkpoint", dict, "__getitem__"),
+    ("delta", dict, "get"), ("delta", dict, "__getitem__"), ("delta", dict, "__contains__"),
+    ("deltas", list, "__iter__"), ("deltas", tuple, "__iter__"),
+    ("handoff", dict, "get"), ("handoff", dict, "__getitem__"), ("handoff", dict, "keys"),
+])
+def test_an_argument_that_raises_when_it_is_read_refuses(where, kind, method):
+    """Review 8203793945: the argument itself, not a value inside it."""
+    base, deltas, handoff = _chain()
+    hostile = _hostile(kind, method)
+    if where == "checkpoint":
+        base = hostile(base)
+    elif where == "delta":
+        deltas = [hostile(deltas[0]), deltas[1]]
+    elif where == "deltas":
+        deltas = hostile(deltas)
+    else:
+        handoff = hostile(handoff)
+    with pytest.raises(IncompleteContext) as caught:
+        restore_checkpoint(base, deltas, trusted_handoff=handoff)
+    seen, error = [], caught.value
+    while error is not None:
+        seen.append(str(error))
+        error = error.__cause__ or error.__context__
+    assert MARKER not in " ".join(seen)
+
+
+@pytest.mark.parametrize("order", [("evidence", "evidence.receipt"), ("evidence.receipt", "evidence")])
+def test_paths_that_contain_each_other_refuse_in_either_order(order):
+    """One digest for both orders, but two restored states: neither is accepted."""
+    values = {"evidence": {"receipt": "PARENT"}, "evidence.receipt": "CHILD"}
+    chain = _chain(d1_changes={path: values[path] for path in order})
+    with pytest.raises(IncompleteContext, match="contain each other"):
+        restore_checkpoint(chain[0], chain[1], trusted_handoff=chain[2])
+
+
+def test_paths_that_only_look_alike_are_accepted():
+    chain = _chain(d1_changes={"evidence.note": "a", "evidence.notes": "b"})
+    restored = restore_checkpoint(chain[0], chain[1], trusted_handoff=chain[2])
+    assert restored.state["evidence"]["note"] == "a" and restored.state["evidence"]["notes"] == "b"
