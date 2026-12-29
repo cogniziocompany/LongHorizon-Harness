@@ -337,3 +337,14 @@ def test_g_storage_stays_reference_only(tmp_path):
     assert record["evidence_refs"] == ["ev://trusted/receipt"]
     assert json.loads(after["ack.json"].decode("utf-8")) == {
         "sequence": 1, "occurrence_id": "occ-1", "record_digest": receipt.record_digest}
+
+
+def test_h_list_changes_refused(tmp_path):
+    base, journal, root = _base(), *_journal(tmp_path)
+    doc = {**_delta(base.digest, 1).as_document(), "changes": [1]}
+    doc["digest"] = document_digest(doc)
+    journal.append(occ := _occ(base.digest))
+    before = _snapshot(root)
+    with pytest.raises(CollectionError):
+        _ebj()(journal, _handoff(base)).acknowledge("occ-1", _record_digest(occ), base, [doc])
+    assert _snapshot(root) == before

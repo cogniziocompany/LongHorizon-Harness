@@ -45,7 +45,7 @@ class EvidenceBoundJournal:
             return self.journal.acknowledge(occurrence_id, record_digest)
         try:
             summary: ChainSummary = validate_chain(checkpoint, deltas, handoff=self.handoff)
-        except (IncompleteContext, KeyError, TypeError, ValueError) as exc:
+        except (IncompleteContext, KeyError, TypeError, ValueError, AttributeError) as exc:
             # Convert without printing or embedding any state or evidence value.
             raise CollectionError("evidence chain failed validation") from exc
         if summary.terminal_digest != match["content_digest"]:
