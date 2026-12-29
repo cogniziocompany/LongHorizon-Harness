@@ -76,6 +76,8 @@ from .supervisor.control_bus import (
     _ensure_dir_nofollow,
     _open_nofollow,
 )
+from .lost_processes import LOST_EPISODE_UNSETTLED, REGISTRY_DIR, settle_lost_processes
+from .utils.episode_registry import configure_episode_registry
 from .workspace_guard import WORKSPACE_BASE_MODES
 from .auditor_agent import (
     VISIBLE_OUTPUT_KEYS,
@@ -161,7 +163,11 @@ async def run(*args: Any, **kwargs: Any) -> dict[str, Any]:
     config = kwargs.get("config")
     run_progress = _RunProgress()
     try:
-        return await _run_impl(*args, _run_progress=run_progress, **kwargs)
+        try:
+            return await _run_impl(*args, _run_progress=run_progress, **kwargs)
+        finally:
+            # The registry is one setting per process; it must not outlive its run.
+            configure_episode_registry(None, None)
     except asyncio.CancelledError as exc:
         return _write_terminal_failure(
             config,
@@ -295,6 +301,33 @@ async def _run_impl(
     events_path = role_dir / "events.jsonl"
     started = time.monotonic()
 
+    # easybutt0n-493 slice C: every process of this worker is recorded before it
+    # can act.  A resume settles what the lost worker left behind FIRST: before
+    # any command of its own, the layout below included, before a record is
+    # moved, a question is asked or a role is started.
+    registry_run_id = events_path.parents[2].name if len(events_path.parents) > 2 else "local"
+    records_episodes = bool(getattr(env, "records_episodes", False))
+    settled_episodes: list[dict[str, Any]] = []
+    if resume:
+        settled_episodes, doubt = settle_lost_processes(role_dir, registry_run_id)
+        if doubt:
+            _append_event(events_path, LOST_EPISODE_UNSETTLED, {"reason": doubt[:2000], "episodes": settled_episodes[:50]})
+            return _write_terminal_failure(
+                config,
+                task,
+                status="failed",
+                reason=(
+                    f"{LOST_EPISODE_UNSETTLED}: a process of the lost worker may still be running, nothing was "
+                    f"started ({doubt[:600]}); an operator must look at it before this run is resumed"
+                ),
+                exc=RuntimeError(LOST_EPISODE_UNSETTLED),
+                abort_reason=LOST_EPISODE_UNSETTLED,
+                progress=_run_progress,
+                replace_terminal=True,
+                preserve_finished=True,
+            )
+    configure_episode_registry(role_dir / REGISTRY_DIR if records_episodes else None, registry_run_id)
+
     await _ensure_remote_layout(env, config)
 
     rounds: list[ManagedRound] = []
@@ -373,6 +406,7 @@ async def _run_impl(
             "cli_executor_budget": _budget_to_dict(cli_executor_budget),
             "auditor_budget": _budget_to_dict(auditor_budget),
             "resumed": bool(resume),
+            "episode_registry": records_episodes,
             "resumed_rounds": len(rounds),
             "workspace_round_zero": _workspace_round_zero_record(
                 config.workspace_path,
@@ -480,6 +514,7 @@ async def _run_impl(
                 events_path=events_path,
                 round_dir=round_dir,
                 round_index=round_index,
+                settled_episodes=settled_episodes,
             )
         if restored_payload is not None:
             executor_output = str(restored_payload.get("executor_output") or "")
@@ -2368,6 +2403,13 @@ def _stamp_verification(ctx: _GateContext, *, round_index: int) -> dict[str, Any
         return None
 
 
+def _larger_than(path: Path, max_bytes: int) -> bool:
+    try:
+        return path.lstat().st_size > max_bytes
+    except OSError:
+        return False
+
+
 def _read_local_bounded(path: Path, max_bytes: int, *, tail: bool = False) -> str | None:
     """Read a worker-owned diagnostic file through a bounded no-follow fd."""
 
@@ -2465,6 +2507,12 @@ def _write_terminal_failure(
                     existing = parsed_role
             except json.JSONDecodeError:
                 pass
+    if preserve_finished and not existing.get("status") and (
+        _larger_than(report_path, report_bound) or _larger_than(role_report_path, report_bound)
+    ):
+        # Too large to read is not "nothing there": it may be a finished result,
+        # so it is kept and the failure is recorded beside it.
+        existing = {"status": "completed", "task": task}
     if preserve_finished and existing.get("status") in {"complete", "completed"}:
         # The prior run FINISHED.  Its report must survive this failure
         # untouched -- both files stay byte-identical -- so the failure is
@@ -4245,6 +4293,7 @@ def _handle_lost_executor_attempts(
     events_path: Path,
     round_dir: Path,
     round_index: int,
+    settled_episodes: list[dict[str, Any]] | None = None,
 ) -> tuple[str | None, list[dict[str, Any]]]:
     """DETECT, KEEP and RECORD for a resumed round whose executor re-runs.
 
@@ -4283,6 +4332,9 @@ def _handle_lost_executor_attempts(
             "tool_calls": tool_calls,
             "last_tool_call_id": last_tool_call_id,
         }
+        if settled_episodes:
+            # What became of the lost worker's processes, read back before this.
+            payload["settled_processes"] = settled_episodes[:50]
         if move_error:
             payload["move_error"] = move_error
         _append_event(events_path, "executor_episode_lost", payload)

@@ -80,6 +80,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from .lost_processes import successor_doubt
 from .safe_subprocess import child_env, git_argv
 
 # The canonical failure-cause label for a run whose worker died because the
@@ -972,6 +973,14 @@ def reconcile_interrupted_run(
     workspace = str(getattr(entry, "workspace", "") or "")
     run_id = str(getattr(entry, "run_id", "") or "")
 
+    # easybutt0n-493 slice C: a restart that ended the worker alone leaves the
+    # shells of its roles; they would work beside the successor and into the
+    # stash.  Settle them first; a doubt needs a person, like undecided effects.
+    doubt = successor_doubt(runs_root, run_id)
+    if doubt:
+        _mark_needs_review(queue_store, entry, original_queue_id, reason=doubt)
+        return None
+
     # --- step 3: detect the interrupted run's effects BEFORE creating any
     # successor.  An effect that cannot be determined is never guessed.
     effects = detect_run_effects(workspace, probe_pr=probe_pr) if workspace else RunEffects()
@@ -1018,7 +1027,7 @@ def reconcile_interrupted_run(
     return successor
 
 
-def _mark_needs_review(queue_store: Any, entry: Any, original_queue_id: str) -> None:
+def _mark_needs_review(queue_store: Any, entry: Any, original_queue_id: str, *, reason: str = "") -> None:
     """Mark the entry ``needs_review``; create NO successor.
 
     The interrupted run's effects could not be determined, so the recovery
@@ -1029,7 +1038,7 @@ def _mark_needs_review(queue_store: Any, entry: Any, original_queue_id: str) -> 
 
     try:
         entry.needs_review = True
-        entry.reason = NEEDS_REVIEW_REASON[:_MAX_REASON_LEN]
+        entry.reason = (reason or NEEDS_REVIEW_REASON)[:_MAX_REASON_LEN]
         queue_store.update(entry)
     except Exception:  # noqa: BLE001 - the flag is best-effort, never fatal
         return

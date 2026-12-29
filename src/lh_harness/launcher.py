@@ -31,6 +31,7 @@ from typing import Any, Callable
 from .safe_subprocess import child_env, git_argv
 from .config import DEFAULT_NODE_MAX_RUNS, PROJECT_CONFIG_PATH, load_run_defaults
 from .contention import ContentionGroup, detect_contention, groups_to_json
+from .lost_processes import successor_doubt
 from .queue import (
     DEFAULT_QUOTA_BACKOFF_MINUTES,
     QueueEntry,
@@ -315,6 +316,9 @@ _NON_RETRYABLE_CAUSE_SIGNATURES = (
     "worker_cancelled",
     # per-task wall-clock limit (fc-H2): the run was stopped on purpose
     "time_limit",
+    # easybutt0n-493: a killed worker left a process behind that could not be
+    # proven or ended.  A successor would work beside it in the same workspace.
+    "lost_episode_unsettled",
     # pre-spawn agent refusal (easybutt0n-238 B): a role's agent has no
     # worker installed on this node.  A successor entry would hit the exact
     # same refusal on the same node, so the entry stays failed instead of
@@ -3356,6 +3360,25 @@ class Launcher:
             f"and the fallback trio has a role that is not none; the entry stays on {entry.trio}"
         )
 
+    def _refuse_beside_lost_processes(self, failed_entry: QueueEntry) -> bool:
+        """True when a process of the failed run may still work in its workspace."""
+        run_id = str(failed_entry.run_id or "")
+        if not run_id:
+            return False
+        alive = getattr(self.supervisor, "_is_alive", None)
+        worker_alive: bool | None = False
+        if callable(alive):
+            try:
+                worker_alive = bool(alive(run_id))
+            except Exception:  # noqa: BLE001 - not known is not dead
+                worker_alive = None
+        doubt = successor_doubt(getattr(self.supervisor, "runs_root", None), run_id, worker_alive=worker_alive)
+        if not doubt:
+            return False
+        self.queue_store.record_skip(failed_entry.queue_id, doubt[:300])
+        self._emit_service_event("queue.requeue_error", {"queue_id": failed_entry.queue_id, "error": doubt[:200]})
+        return True
+
     def _handle_retry(self, failed_entry: QueueEntry, cause: str) -> None:
         """Create a successor entry for a retryably-failed entry.
 
@@ -3364,6 +3387,11 @@ class Launcher:
         original's dedup id).  A refused requeue (cap reached) is logged as a
         service event, never raised into the launcher tick.
         """
+        # easybutt0n-493 slice C: asked HERE and not at the classification of the
+        # cause, because an owed retry comes back with an older cause and a
+        # report that could not be written says nothing.
+        if self._refuse_beside_lost_processes(failed_entry):
+            return
         try:
             backoff = self._quota_backoff(failed_entry, cause)
             target = self._quota_route(failed_entry, backoff[1]) if backoff else None
