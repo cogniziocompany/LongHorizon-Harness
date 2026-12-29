@@ -205,14 +205,11 @@ def _normalize_documents(
             "trusted_handoff must be the raw handoff mapping, "
             "not a TrustedHandoff object"
         )
-    base_copy = copy.deepcopy(checkpoint)
-    delta_copies = [copy.deepcopy(member) for member in deltas]
-    handoff_copy = copy.deepcopy(trusted_handoff)
-    _require_canonical_document(base_copy, "checkpoint")
-    for index, document in enumerate(delta_copies):
-        _require_canonical_document(document, f"delta {index}")
-    _require_canonical_document(handoff_copy, "trusted handoff")
-    return base_copy, delta_copies, handoff_copy
+    base_copy = _canonical_copy(checkpoint, "checkpoint")
+    delta_copies = [
+        _canonical_copy(member, f"delta {index}") for index, member in enumerate(deltas)
+    ]
+    return base_copy, delta_copies, _canonical_copy(trusted_handoff, "trusted handoff")
 
 
 def _require_delta_member(document: Mapping[str, Any], index: int) -> None:
@@ -244,10 +241,24 @@ def _require_delta_member(document: Mapping[str, Any], index: int) -> None:
                 )
 
 
-def _require_canonical_document(document: Any, name: str) -> None:
-    """Refuse non-string mapping keys and non-canonical values (by name only)."""
-    _require_string_keys(document)
-    canonical_bytes(document)
+def _canonical_copy(document: Any, name: str) -> Any:
+    """A deep copy; what can not be copied, read to its end or written as canonical JSON refuses."""
+    try:
+        copied = copy.deepcopy(document)
+        _require_string_keys(copied)
+        canonical_bytes(copied)
+    except IncompleteContext:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a lock, a generator, a cycle, endless nesting
+        raise IncompleteContext(
+            f"{name} is not a canonical document ({type(exc).__name__})"
+        ) from None
+    return copied
+
+
+def _same(left: Any, right: Any) -> bool:
+    """Equal as documents: ``1``, ``1.0`` and ``True`` are three different values."""
+    return canonical_bytes(left) == canonical_bytes(right)
 
 
 def _require_string_keys(value: Any) -> None:
@@ -279,6 +290,8 @@ def _require_trusted_facts(handoff: Mapping[str, Any]) -> _TrustedFacts:
             raise IncompleteContext(
                 f"trusted handoff scope field {key} must be a nonempty string"
             )
+    if len(scope) != 3:
+        raise IncompleteContext("trusted handoff scope carries an unlisted field")
     schemas = handoff.get("required_state_schemas")
     if not isinstance(schemas, Mapping) or not schemas:
         raise IncompleteContext(
@@ -358,7 +371,7 @@ def _require_binding(
     config = state.get("config")
     if not isinstance(config, Mapping):
         raise IncompleteContext("state.config must be an object")
-    if config != facts.config_in_force:
+    if not _same(config, facts.config_in_force):
         raise IncompleteContext(
             "state.config does not equal the trusted config_in_force"
         )
@@ -383,7 +396,7 @@ def _require_immutable_unchanged(
 ) -> None:
     """For an active attempt the binding objects survive every delta intact."""
     for field in _IMMUTABLE_STATE_FIELDS:
-        if state.get(field) != before[field]:
+        if not _same(state.get(field), before[field]):
             raise IncompleteContext(f"state.{field} is immutable across deltas")
 
 

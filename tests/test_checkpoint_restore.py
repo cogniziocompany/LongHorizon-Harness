@@ -19,6 +19,7 @@ guarantee.
 from __future__ import annotations
 
 import copy
+import threading
 
 import pytest
 
@@ -737,3 +738,64 @@ def test_refused_documents_stay_byte_for_byte_value_unchanged():
         restore_checkpoint(base, deltas, trusted_handoff=handoff)
     for before, after in zip(snap, raw):
         assert before == after
+
+
+# --------------------------------------------------------------------------
+# correction by overseer1: values that Python calls equal, inputs that leaked
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("trusted, claimed", [(1, True), (1, 1.0), (0, False), (True, 1)])
+def test_config_equal_in_python_only_refuses(trusted, claimed):
+    chain = _chain(
+        mutate=lambda state: state["config"].__setitem__("max_retries", claimed),
+        handoff_mut=lambda doc: doc["config_in_force"].__setitem__("max_retries", trusted),
+    )
+    with pytest.raises(IncompleteContext, match="config_in_force"):
+        restore_checkpoint(chain[0], chain[1], trusted_handoff=chain[2])
+
+
+@pytest.mark.parametrize("path, before, after", [("config.max_retries", 1, True), ("task.priority", 0, False)])
+def test_a_delta_may_not_retype_a_binding_value(path, before, after):
+    field, leaf = path.split(".")
+
+    def handoff(doc):
+        if field == "config":
+            doc["config_in_force"][leaf] = before
+
+    chain = _chain(
+        mutate=lambda state: state[field].__setitem__(leaf, before),
+        handoff_mut=handoff,
+        d1_changes={path: after},
+        d2_changes={path: before},
+    )
+    with pytest.raises(IncompleteContext, match="immutable"):
+        restore_checkpoint(chain[0], chain[1], trusted_handoff=chain[2])
+
+
+def test_an_unlisted_scope_field_refuses():
+    chain = _chain(handoff_mut=lambda doc: doc["scope"].__setitem__("extra", "x"))
+    with pytest.raises(IncompleteContext, match="unlisted"):
+        restore_checkpoint(chain[0], chain[1], trusted_handoff=chain[2])
+
+
+def _deep():
+    value = []
+    for _ in range(100_000):
+        value = [value]
+    return value
+
+
+def _cycle():
+    value = {}
+    value["me"] = value
+    return value
+
+
+@pytest.mark.parametrize("where", ["checkpoint", "delta", "handoff"])
+@pytest.mark.parametrize("make", [threading.Lock, lambda: (i for i in ()), _deep, _cycle], ids=["lock", "generator", "deep", "cycle"])
+def test_what_is_no_document_refuses_and_never_leaks_a_raw_error(where, make):
+    base, deltas, handoff = _chain()
+    {"checkpoint": base["state"], "delta": deltas[0]["changes"], "handoff": handoff}[where]["odd"] = make()
+    with pytest.raises(IncompleteContext, match="not a canonical document"):
+        restore_checkpoint(base, deltas, trusted_handoff=handoff)
