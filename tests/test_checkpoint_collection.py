@@ -4,8 +4,15 @@ Behavioural tests for the single-writer, local-only occurrence journal
 (``OccurrenceJournal``).  They pin the T4.2-F1 contract: reference-only
 occurrences (no inlined content, no fetched/restored-content claims),
 canonical self-digested records, retry/conflict/backpressure statuses, a
-strictly sequential acknowledgement cursor, and fail-closed reload.  No
-multi-process, multi-writer or Fleet guarantee is exercised here.
+strictly sequential acknowledgement cursor that survives a restart, and
+fail-closed reload.  No multi-process, multi-writer or Fleet guarantee is
+exercised here.
+
+Digest vocabulary (spec): ``content_digest`` is the digest the caller hands
+over for the content; ``record_digest`` is ``document_digest`` over the five
+stored fields.  Every expected digest below is computed with
+``document_digest`` over the five fields -- never taken from
+``content_digest``.
 """
 
 from __future__ import annotations
@@ -53,6 +60,13 @@ def _occ(
     }
 
 
+def _record_digest(occurrence: dict) -> str:
+    """The spec record digest: ``document_digest`` over the five fields."""
+    from lh_harness.checkpoint.manifest import document_digest
+
+    return document_digest(dict(occurrence))
+
+
 def _files(root: Path):
     return root / "occurrences.jsonl", root / "quarantine.jsonl", root / "ack.json"
 
@@ -78,7 +92,9 @@ def test_a_append_two_and_reload_returns_reference_only_fields(tmp_path):
     assert isinstance(first, CollectionReceipt)
     assert first.status == "appended"
     assert first.occurrence_id == "occ-1"
-    assert first.record_digest == D1
+    assert first.record_digest == _record_digest(
+        _occ("occ-1", 1, "ref://trusted/a", D1, ("ev-1", "ev-2"))
+    )
     assert first.cursor == 0
     assert second.status == "appended"
 
@@ -131,7 +147,7 @@ def test_b_identical_retry_is_existing_and_files_byte_identical(tmp_path):
     retry = journal.append(_occ("occ-1", 1))  # equal values, fresh mapping
     assert retry.status == "existing"
     assert retry.occurrence_id == "occ-1"
-    assert retry.record_digest == D1
+    assert retry.record_digest == _record_digest(occ_a)
     assert [_raw(p) for p in (occ_file, quarantine_file, ack_file)] == before
 
 
@@ -143,22 +159,31 @@ def test_b_identical_retry_is_existing_and_files_byte_identical(tmp_path):
 def test_c_same_id_changed_content_is_quarantined_and_ack_denied(tmp_path):
     _AR, CollectionError, _CR, OccurrenceJournal = _api()
     journal = OccurrenceJournal(tmp_path)
-    assert journal.append(_occ("occ-1", 1, "ref://trusted/a", D1)).status == "appended"
+    original = _occ("occ-1", 1, "ref://trusted/a", D1)
+    assert journal.append(original).status == "appended"
     occ_file, quarantine_file, ack_file = _files(tmp_path)
     before = [_raw(p) for p in (occ_file, quarantine_file, ack_file)]
 
     conflict = journal.append(_occ("occ-1", 1, "ref://trusted/OTHER", D2))
     assert conflict.status == "conflict"
+    assert journal.cursor == 0, "a conflict moves no cursor"
     quarantine = _lines(quarantine_file)
     assert len(quarantine) == 1
     entry = quarantine[0]
     assert "reason" in entry, "quarantine record names its reason"
+    assert entry["stored_digest"] == _record_digest(original), (
+        "quarantine stored_digest is the stored record digest"
+    )
     blob = json.dumps(entry)
-    assert D1 in blob and D2 in blob, "quarantine names stored and offered digests"
+    assert _record_digest(original) in blob, "quarantine names the stored record digest"
+    assert _record_digest(_occ("occ-1", 1, "ref://trusted/OTHER", D2)) in blob, (
+        "quarantine names the offered record digest"
+    )
     assert before[0] == _raw(occ_file), "the original record is never overwritten"
     assert before[2] == _raw(ack_file), "a conflict touches no acknowledgement"
     with pytest.raises(CollectionError):
-        journal.acknowledge("occ-1", D1)
+        journal.acknowledge("occ-1", _record_digest(original))
+    assert journal.cursor == 0, "a refused acknowledgement moves no cursor"
 
 
 # --------------------------------------------------------------------------
@@ -230,7 +255,9 @@ def test_e_invalid_occurrence_raises_before_any_write(tmp_path, label, mutate):
     mutate(occurrence)
     with pytest.raises(CollectionError):
         journal.append(occurrence)
-    assert _raw(tmp_path / "occurrences.jsonl") is None, f"[{label}] nothing may be written"
+    occ_file, quarantine_file, ack_file = _files(tmp_path)
+    for path in (occ_file, quarantine_file, ack_file):
+        assert _raw(path) is None, f"[{label}] nothing may be written to any journal file"
 
 
 # --------------------------------------------------------------------------
@@ -244,37 +271,48 @@ def test_f_ack_is_sequential_across_restart_and_idempotent(tmp_path):
     assert journal.append(_occ("occ-1", 1, "ref://a", D1)).status == "appended"
     assert journal.append(_occ("occ-3", 3, "ref://c", D3)).status == "appended"
     assert journal.append(_occ("occ-2", 2, "ref://b", D2)).status == "appended"
+    rd1 = _record_digest(_occ("occ-1", 1, "ref://a", D1))
+    rd2 = _record_digest(_occ("occ-2", 2, "ref://b", D2))
+    rd3 = _record_digest(_occ("occ-3", 3, "ref://c", D3))
 
     reloaded = OccurrenceJournal(tmp_path)
     assert [r["sequence"] for r in reloaded.occurrences()] == [1, 2, 3], (
         "out-of-order appends are retained in sequence order"
     )
+    snapshot = _raw(tmp_path / "ack.json")
     with pytest.raises(CollectionError):
-        reloaded.acknowledge("occ-3", D3)  # skips the gap at 1
+        reloaded.acknowledge("occ-3", rd3)  # skips the gap at 1
+    assert _raw(tmp_path / "ack.json") == snapshot, "a gap leaves no ack file"
     with pytest.raises(CollectionError):
-        reloaded.acknowledge("occ-2", D2)  # still a gap
-    first = reloaded.acknowledge("occ-1", D1)
+        reloaded.acknowledge("occ-2", rd2)  # still a gap
+    assert _raw(tmp_path / "ack.json") == snapshot
+    first = reloaded.acknowledge("occ-1", rd1)
     assert isinstance(first, AckReceipt)
     assert first.repeated is False
-    assert (first.sequence, first.occurrence_id, first.record_digest) == (1, "occ-1", D1)
+    assert (first.sequence, first.occurrence_id) == (1, "occ-1")
+    assert first.record_digest == rd1
     ack_file = tmp_path / "ack.json"
     ack_after_first = _raw(ack_file)
 
     restarted = OccurrenceJournal(tmp_path)  # cursor survives restart
     assert restarted.cursor == 1
-    second = restarted.acknowledge("occ-2", D2)
+    second = restarted.acknowledge("occ-2", rd2)
     assert second.repeated is False
+    assert second.record_digest == rd2
     assert restarted.cursor == 2
     ack_before_repeat = _raw(ack_file)
-    repeat = restarted.acknowledge("occ-2", D2)
+    repeat = restarted.acknowledge("occ-2", second.record_digest)
     assert repeat.repeated is True
     assert _raw(ack_file) == ack_before_repeat, "an exact repeat changes nothing"
 
+    snapshot = _raw(ack_file)
     with pytest.raises(CollectionError):
         restarted.acknowledge("occ-3", _digest("wrong"))  # wrong digest
+    assert _raw(ack_file) == snapshot, "a wrong digest leaves ack.json byte-identical"
+    snapshot = _raw(ack_file)
     with pytest.raises(CollectionError):
-        restarted.acknowledge("occ-1", D1)  # regression below the cursor
-    assert _raw(ack_file) == ack_after_first, "failures leave ack.json byte-identical"
+        restarted.acknowledge("occ-1", first.record_digest)  # regression below the cursor
+    assert _raw(ack_file) == snapshot, "failures leave ack.json byte-identical"
 
 
 # --------------------------------------------------------------------------
@@ -287,17 +325,22 @@ def test_g_backpressure_at_capacity_and_ack_frees_it(tmp_path):
     journal = OccurrenceJournal(tmp_path, max_pending=2)
     assert journal.append(_occ("occ-1", 1, "ref://a", D1)).status == "appended"
     assert journal.append(_occ("occ-2", 2, "ref://b", D2)).status == "appended"
-    occ_file, _quarantine, _ack = _files(tmp_path)
-    at_capacity = _raw(occ_file)
+    occ_file, quarantine_file, ack_file = _files(tmp_path)
+    at_capacity = [_raw(p) for p in (occ_file, quarantine_file, ack_file)]
 
     pressured = journal.append(_occ("occ-3", 3, "ref://c", D3))
     assert pressured.status == "backpressure"
-    assert _raw(occ_file) == at_capacity, "backpressure writes nothing"
+    assert [_raw(p) for p in (occ_file, quarantine_file, ack_file)] == at_capacity, (
+        "backpressure writes nothing"
+    )
 
     retry = journal.append(_occ("occ-1", 1, "ref://a", D1))
     assert retry.status == "existing", "an identical retry stays idempotent at capacity"
+    assert [_raw(p) for p in (occ_file, quarantine_file, ack_file)] == at_capacity, (
+        "an identical retry changes no file"
+    )
 
-    journal.acknowledge("occ-1", D1)
+    journal.acknowledge("occ-1", _record_digest(_occ("occ-1", 1, "ref://a", D1)))
     freed = journal.append(_occ("occ-3", 3, "ref://c", D3))
     assert freed.status == "appended", "acknowledgement frees capacity"
 
@@ -359,8 +402,8 @@ def test_h_malformed_ack_fails_closed(tmp_path):
     _AR, CollectionError, _CR, _OJ = _api()
     _seed_one(tmp_path)
     journal = _OJ(tmp_path)
-    journal.acknowledge("occ-1", D1)
-    ack, _, _ = _files(tmp_path)
+    journal.acknowledge("occ-1", _record_digest(_occ("occ-1", 1, "ref://a", D1)))
+    _, _, ack = _files(tmp_path)  # the third value is ack.json
     for payload in (b'{"sequence": 1}\n', _raw(ack)[:10], b""):
         ack.write_bytes(payload)
         with pytest.raises(CollectionError):
@@ -384,10 +427,236 @@ def test_i_conflicted_ids_are_never_acked(tmp_path):
     _AR, CollectionError, _CR, OccurrenceJournal = _api()
     journal = OccurrenceJournal(tmp_path)
     assert journal.append(_occ("occ-1", 1, "ref://a", D1)).status == "appended"
-    assert journal.append(_occ("occ-1", 1, "ref://a2", D2)).status == "conflict"
+    assert journal.append(_occ("occ-2", 1, "ref://b", D2)).status == "conflict"
+    record_digest = _record_digest(_occ("occ-1", 1, "ref://a", D1))
     with pytest.raises(CollectionError):
-        journal.acknowledge("occ-1", D1)
-    assert journal.append(_occ("occ-2", 2, "ref://b", D3)).status == "appended"
-    assert journal.append(_occ("occ-3", 2, "ref://c", D4)).status == "conflict"
+        journal.acknowledge("occ-1", record_digest)
+    reloaded = OccurrenceJournal(tmp_path)  # the conflict survives a reload
+    assert reloaded.cursor == 0
     with pytest.raises(CollectionError):
-        journal.acknowledge("occ-3", D4)
+        reloaded.acknowledge("occ-1", record_digest)
+
+
+# --------------------------------------------------------------------------
+# (j) durable cursor across several acknowledgements
+# --------------------------------------------------------------------------
+
+
+def _append_three(journal) -> None:
+    assert journal.append(_occ("occ-1", 1, "ref://a", D1)).status == "appended"
+    assert journal.append(_occ("occ-2", 2, "ref://b", D2)).status == "appended"
+    assert journal.append(_occ("occ-3", 3, "ref://c", D3)).status == "appended"
+
+
+def _ack_one(journal, n: int) -> None:
+    ref, content_digest = f"ref://{chr(96 + n)}", (D1, D2, D3)[n - 1]
+    journal.acknowledge(f"occ-{n}", _record_digest(_occ(f"occ-{n}", n, ref, content_digest)))
+
+
+def test_j_three_acks_then_reload_keeps_cursor_three(tmp_path):
+    _AR, _CE, _CR, OccurrenceJournal = _api()
+    journal = OccurrenceJournal(tmp_path)
+    _append_three(journal)
+    _ack_one(journal, 1)
+    _ack_one(journal, 2)
+    _ack_one(journal, 3)
+    reloaded = OccurrenceJournal(tmp_path)  # fresh journal on the same folder
+    assert reloaded.cursor == 3
+    assert json.loads(_raw(tmp_path / "ack.json"))["sequence"] == 3
+
+
+def test_j_ack_two_reload_ack_three(tmp_path):
+    _AR, _CE, _CR, OccurrenceJournal = _api()
+    journal = OccurrenceJournal(tmp_path)
+    _append_three(journal)
+    _ack_one(journal, 1)
+    restarted = OccurrenceJournal(tmp_path)
+    assert restarted.cursor == 1
+    _ack_one(restarted, 2)
+    assert restarted.cursor == 2
+    again = OccurrenceJournal(tmp_path)  # the second ack survived the reload
+    assert again.cursor == 2
+    _ack_one(again, 3)
+    assert OccurrenceJournal(tmp_path).cursor == 3
+
+
+# --------------------------------------------------------------------------
+# (k) record-digest identity: same content, different references
+# --------------------------------------------------------------------------
+
+
+def test_k_same_content_digest_other_evidence_is_conflict(tmp_path):
+    _AR, _CE, _CR, OccurrenceJournal = _api()
+    journal = OccurrenceJournal(tmp_path)
+    original = _occ("occ-1", 1, "ref://a", D1, ("ev-1",))
+    assert journal.append(original).status == "appended"
+    offer = _occ("occ-1", 1, "ref://a", D1, ("ev-2",))  # same content_digest
+    occ_file, quarantine_file, _ack = _files(tmp_path)
+    occ_before = _raw(occ_file)
+
+    conflict = journal.append(offer)
+    assert conflict.status == "conflict", (
+        "same content digest with other evidence_refs is a conflict, not existing"
+    )
+    entry = _lines(quarantine_file)[0]
+    assert entry["stored_digest"] == _record_digest(original)
+    assert entry["offered"]["digest"] == _record_digest(offer)
+    assert _raw(occ_file) == occ_before, "the original record is never overwritten"
+
+
+def test_k_repeat_after_conflict_is_refused(tmp_path):
+    _AR, CollectionError, _CR, OccurrenceJournal = _api()
+    journal = OccurrenceJournal(tmp_path)
+    original = _occ("occ-1", 1, "ref://a", D1)
+    assert journal.append(original).status == "appended"
+    ack = journal.acknowledge("occ-1", _record_digest(original))
+    assert ack.repeated is False
+    ack_bytes = _raw(tmp_path / "ack.json")
+    assert journal.append(_occ("occ-1", 1, "ref://b", D2)).status == "conflict"
+    with pytest.raises(CollectionError):
+        journal.acknowledge("occ-1", _record_digest(original))  # exact repeat, conflicted now
+    assert _raw(tmp_path / "ack.json") == ack_bytes, "ack.json stays byte-identical"
+
+
+# --------------------------------------------------------------------------
+# (l) quarantine damage fails closed at construction and before writes
+# --------------------------------------------------------------------------
+
+
+def _seed_conflict(root: Path) -> None:
+    _AR, _CE, _CR, OccurrenceJournal = _api()
+    journal = OccurrenceJournal(root)
+    assert journal.append(_occ("occ-1", 1, "ref://a", D1)).status == "appended"
+    assert journal.append(_occ("occ-1", 1, "ref://b", D2)).status == "conflict"
+
+
+@pytest.mark.parametrize(
+    ("label", "mutate"),
+    [
+        ("malformed json", lambda q, valid: q.write_bytes(b"{not json\n")),
+        ("blank line", lambda q, valid: q.write_bytes(valid + b"\n")),
+        ("partial tail", lambda q, valid: q.write_bytes(valid[:-3])),
+        (
+            "unknown field set",
+            lambda q, valid: q.write_bytes(
+                (json.dumps({**_lines(q)[0], "note": "extra"}, sort_keys=True) + "\n").encode("utf-8")
+            ),
+        ),
+        (
+            "wrong reason",
+            lambda q, valid: q.write_bytes(
+                (json.dumps({**_lines(q)[0], "reason": "bogus reason"}, sort_keys=True) + "\n").encode(
+                    "utf-8"
+                )
+            ),
+        ),
+        (
+            "wrong stored_digest format",
+            lambda q, valid: q.write_bytes(
+                (
+                    json.dumps(
+                        {**_lines(q)[0], "stored_digest": "sha256:" + "0" * 63},
+                        sort_keys=True,
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            ),
+        ),
+        (
+            "offered record does not match its own digest",
+            lambda q, valid: q.write_bytes(
+                (
+                    json.dumps(
+                        {
+                            **_lines(q)[0],
+                            "offered": {
+                                **_lines(q)[0]["offered"],
+                                "content_ref": "ref://tampered",
+                            },
+                        },
+                        sort_keys=True,
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            ),
+        ),
+    ],
+)
+def test_l_damaged_quarantine_fails_closed(tmp_path, label, mutate):
+    _AR, CollectionError, _CR, _OJ = _api()
+    _seed_conflict(tmp_path)
+    occ_file, quarantine_file, _ack = _files(tmp_path)
+    occ_before = _raw(occ_file)
+    valid = _raw(quarantine_file)
+    mutate(quarantine_file, valid)
+    with pytest.raises(CollectionError):
+        _OJ(tmp_path)  # a damaged quarantine is refused at construction
+    assert _raw(occ_file) == occ_before, f"[{label}] no other file is touched"
+
+
+def test_l_damaged_quarantine_blocks_append(tmp_path):
+    _AR, CollectionError, _CR, OccurrenceJournal = _api()
+    _seed_conflict(tmp_path)
+    journal = OccurrenceJournal(tmp_path)
+    occ_file, quarantine_file, _ack = _files(tmp_path)
+    occ_before = _raw(occ_file)
+    quarantine_file.write_bytes(b"{torn\n")
+    with pytest.raises(CollectionError):
+        journal.append(_occ("occ-2", 2, "ref://c", D3))  # no write on a torn quarantine
+    assert _raw(occ_file) == occ_before
+    assert quarantine_file.read_bytes() == b"{torn\n", "no repair is attempted"
+
+
+# --------------------------------------------------------------------------
+# (m) capacity: only valid, unconflicted records consume max_pending
+# --------------------------------------------------------------------------
+
+
+def test_m_conflicted_occurrence_consumes_no_capacity(tmp_path):
+    _AR, _CE, _CR, OccurrenceJournal = _api()
+    journal = OccurrenceJournal(tmp_path, max_pending=1)
+    assert journal.append(_occ("occ-1", 1, "ref://a", D1)).status == "appended"
+    assert journal.append(_occ("occ-1", 1, "ref://b", D2)).status == "conflict"
+    freed = journal.append(_occ("occ-2", 2, "ref://c", D3))
+    assert freed.status == "appended", (
+        "a conflicted occurrence is ineligible and consumes no max_pending capacity"
+    )
+
+
+# --------------------------------------------------------------------------
+# (n) journal components must be regular files: no symlink, folder or device
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["occurrences.jsonl", "quarantine.jsonl", "ack.json"])
+@pytest.mark.parametrize("kind", ["symlink", "dangling", "folder"])
+def test_n_non_regular_journal_component_refused(tmp_path, name, kind):
+    _AR, CollectionError, _CR, _OJ = _api()
+    if kind == "symlink":
+        target = tmp_path / f"{name}.target"
+        target.write_bytes(b"")  # a plausible-valid payload behind the link
+        (tmp_path / name).symlink_to(target)
+    elif kind == "dangling":
+        (tmp_path / name).symlink_to(tmp_path / "does-not-exist")
+    else:
+        (tmp_path / name).mkdir()
+    with pytest.raises(CollectionError):
+        _OJ(tmp_path)  # refused before any content is read
+
+
+# --------------------------------------------------------------------------
+# (o) mapping keys: anything but a string key is CollectionError
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_key", [1, None])
+def test_o_non_string_mapping_key_is_collection_error(tmp_path, bad_key):
+    _AR, CollectionError, _CR, OccurrenceJournal = _api()
+    journal = OccurrenceJournal(tmp_path)
+    occurrence = _occ()
+    occurrence[bad_key] = "extra"
+    with pytest.raises(CollectionError):
+        journal.append(occurrence)  # never TypeError, and no write
+    occ_file, quarantine_file, ack_file = _files(tmp_path)
+    for path in (occ_file, quarantine_file, ack_file):
+        assert _raw(path) is None
