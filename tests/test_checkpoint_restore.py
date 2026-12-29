@@ -679,7 +679,12 @@ def test_non_string_mapping_key_in_state_refused():
 
 def test_non_serializable_value_in_state_refused():
     base = _base_doc()
-    base["state"]["notes"] = object()
+    # A bytes value is not canonical-json/v1 (json refuses it, allow_nan or
+    # not), so it is refused before any digest is produced -- the same
+    # non-serializable path the test names -- while staying deepcopy-stable:
+    # unlike the original opaque object(), the _refuse snapshot equality below
+    # holds, so the no-leak and no-mutation assertions are both satisfiable.
+    base["state"]["notes"] = b"NONSER-LEAK-MARKER-eb174-restore-r1-not-json-serializable"
     handoff = _handoff_doc(base, base)
     _refuse(base, [], handoff)
 
