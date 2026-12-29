@@ -348,3 +348,71 @@ def test_h_list_changes_refused(tmp_path):
     with pytest.raises(CollectionError):
         _ebj()(journal, _handoff(base)).acknowledge("occ-1", _record_digest(occ), base, [doc])
     assert _snapshot(root) == before
+
+
+_CHANGES = [[], None, False, 0, "", [1], "status", {1: "x"}]
+_REMOVALS = [None, False, 0, "", {}, "status", [1], [["status"]]]
+
+
+@pytest.mark.parametrize("field,value", [("changes", v) for v in _CHANGES] + [("removals", v) for v in _REMOVALS])
+def test_i_wrong_shape_is_never_no_change(tmp_path, field, value):
+    # Digest, terminal and occurrence all agree; only the shape is wrong.
+    base, journal, root = _base(), *_journal(tmp_path)
+    doc = {**_delta(base.digest, 1).as_document(), field: value}
+    try:
+        doc["digest"] = document_digest(doc)
+    except ValueError:
+        doc["digest"] = "sha256:" + "0" * 64
+    handoff = _handoff(base, expected_terminal={"delta_id": "d-1", "sequence": 1, "digest": doc["digest"]})
+    journal.append(occ := _occ(doc["digest"]))
+    before = _snapshot(root)
+    with pytest.raises(CollectionError):
+        _ebj()(journal, handoff).acknowledge("occ-1", _record_digest(occ), base, [doc])
+    assert _snapshot(root) == before
+
+
+@pytest.mark.parametrize("deltas", ["", {}, b"", None, 0, False, [None], ["d"], [[]]])
+def test_j_wrong_container_is_never_an_empty_chain(tmp_path, deltas):
+    base, journal, root = _base(), *_journal(tmp_path)
+    journal.append(occ := _occ(base.digest))
+    before = _snapshot(root)
+    with pytest.raises(CollectionError):
+        _ebj()(journal, _handoff(base)).acknowledge("occ-1", _record_digest(occ), base, deltas)
+    assert _snapshot(root) == before
+
+
+def test_k_manifest_object_with_a_string_as_removals_refused(tmp_path):
+    base, journal, root = _base(), *_journal(tmp_path)
+    delta = _delta(base.digest, 1, removals="xy")
+    journal.append(occ := _occ(delta.digest))
+    before = _snapshot(root)
+    with pytest.raises(CollectionError):
+        _ebj()(journal, _handoff(base, delta)).acknowledge("occ-1", _record_digest(occ), base, [delta])
+    assert _snapshot(root) == before
+
+
+def test_l_absent_fields_still_mean_unchanged(tmp_path):
+    base, journal, _ = _base(), *_journal(tmp_path)
+    doc = {k: v for k, v in _delta(base.digest, 1).as_document().items() if k not in ("changes", "removals")}
+    doc["digest"] = document_digest(doc)
+    handoff = _handoff(base, expected_terminal={"delta_id": "d-1", "sequence": 1, "digest": doc["digest"]})
+    journal.append(occ := _occ(doc["digest"]))
+    assert _ebj()(journal, handoff).acknowledge("occ-1", _record_digest(occ), base, [doc]).sequence == 1
+
+
+def test_m_no_state_value_reaches_a_rendered_error(tmp_path):
+    import traceback
+
+    marker = "STATE-VALUE-7c1e"
+    base, journal, _ = _base(), *_journal(tmp_path)
+    journal.append(occ := _occ(base.digest))
+    seen = 0
+    for state in ({**BASE_STATE, "status": marker}, {**BASE_STATE, "producer": marker, "question": {"state": marker}},
+                  {**BASE_STATE, marker: object()}):
+        doc = {"checkpoint_id": "cp-base", "sequence": 0, "state": state, "cursor": {"round": 0}, **SCOPE, marker: 1}
+        with pytest.raises(CollectionError) as caught:
+            _ebj()(journal, _handoff(base)).acknowledge("occ-1", _record_digest(occ), doc, [])
+        assert caught.value.__cause__ is None and caught.value.__context__ is None
+        assert marker not in "".join(traceback.format_exception_only(caught.value)) + str(caught.value)
+        seen += 1
+    assert seen == 3
