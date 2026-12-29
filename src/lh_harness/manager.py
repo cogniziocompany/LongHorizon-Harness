@@ -2507,7 +2507,9 @@ def _write_terminal_failure(
                     existing = parsed_role
             except json.JSONDecodeError:
                 pass
-    if preserve_finished and not existing.get("status") and _larger_than(report_path, report_bound):
+    if preserve_finished and not existing.get("status") and (
+        _larger_than(report_path, report_bound) or _larger_than(role_report_path, report_bound)
+    ):
         # Too large to read is not "nothing there": it may be a finished result,
         # so it is kept and the failure is recorded beside it.
         existing = {"status": "completed", "task": task}

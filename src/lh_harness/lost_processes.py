@@ -9,10 +9,11 @@ restart -- calls this first and starts NOTHING while there is a doubt.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
-from .utils.episode_registry import NO_REGISTRY, settle_lost_episodes
+from .utils.episode_registry import NO_REGISTRY, opened_since, settle_lost_episodes
 
 #: The one word of the refusal.  The launcher's non-retryable list carries it.
 LOST_EPISODE_UNSETTLED = "lost_episode_unsettled"
@@ -44,11 +45,14 @@ def settle_lost_processes(role_dir: Path, run_id: str) -> tuple[list[dict[str, A
     registry, so a missing one is a doubt.  ``False``: an environment without
     local processes, nothing to end.  No answer at all: an older build, and
     then an executor that never reported its end is a doubt, because nothing
-    can prove that its process is gone.
+    can prove that its process is gone.  And with a registry, an executor that
+    never reported its end needs a record opened after it started: an index
+    without one was rebuilt, or the worker died before the first announcement.
     """
 
     kept: Any = None
     executor_open = False
+    executor_since: Any = None
     try:
         events = _events(role_dir / "events.jsonl")
     except OSError as exc:
@@ -58,7 +62,7 @@ def settle_lost_processes(role_dir: Path, run_id: str) -> tuple[list[dict[str, A
         if name == "role_harness_start":
             kept, executor_open = event.get("episode_registry"), False
         elif name in ("executor_role_start", "executor_role_done"):
-            executor_open = name == "executor_role_start"
+            executor_open, executor_since = name == "executor_role_start", event.get("ts")
     report = settle_lost_episodes(role_dir / REGISTRY_DIR, run_id)
     entries = [dict(entry) for entry in report.entries]
     if not report.ok:
@@ -67,21 +71,44 @@ def settle_lost_processes(role_dir: Path, run_id: str) -> tuple[list[dict[str, A
         return entries, "the registry of the lost worker is missing"
     if report.reason == NO_REGISTRY and kept is not False and executor_open:
         return entries, "the lost worker ran an older build that kept no registry of its processes"
+    if kept is True and executor_open:
+        known = isinstance(executor_since, (int, float)) and not isinstance(executor_since, bool)
+        if not known or not opened_since(role_dir / REGISTRY_DIR, run_id, executor_since):
+            return entries, "the lost executor has no record in the registry"
     return entries, ""
 
 
-def successor_doubt(runs_root: Path | str | None, run_id: str | None, *, worker_alive: bool = False) -> str:
+def _worker_process_seen(run_id: str) -> bool:
+    """Whether some process was started as the worker of exactly this run."""
+    wanted = f"--run-id={run_id}".encode()
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            try:
+                arguments = Path(f"/proc/{name}/cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            if wanted in arguments:
+                return True
+    return False
+
+
+def successor_doubt(runs_root: Path | str | None, run_id: str | None, *, worker_alive: bool | None = False) -> str:
     """Why no successor of ``run_id`` may start, or "" when it may.
 
     Never raises: what can not be answered is a doubt.  A living worker owns its
-    processes, so nothing is ended then.
+    processes, so nothing is ended then, and neither when ``worker_alive`` is
+    None, not known.
     """
 
-    if runs_root is None or not run_id:
+    if not run_id:
         return ""
-    if worker_alive:
-        return f"{LOST_EPISODE_UNSETTLED}: the worker of run {run_id} is still alive"
+    if worker_alive is None:
+        return f"{LOST_EPISODE_UNSETTLED}: it is not known whether the worker of run {run_id} is alive"
     try:
+        if worker_alive or _worker_process_seen(run_id):
+            return f"{LOST_EPISODE_UNSETTLED}: the worker of run {run_id} is still alive"
+        if runs_root is None:
+            return ""
         run_dir = Path(runs_root) / run_id
         if Path(run_id).name != run_id or run_id in (".", ".."):
             return f"{LOST_EPISODE_UNSETTLED}: the run id is not a directory name"

@@ -173,6 +173,9 @@ def _spoil(kind: str, root: Path, record: dict[str, Any]) -> None:
     elif kind == "index cut to nothing":
         (_registry(root) / episode_registry.INDEX_NAME).write_text("")
         path.unlink()
+    elif kind == "header only":
+        (_registry(root) / episode_registry.INDEX_NAME).write_text(episode_registry.INDEX_HEADER + "\n")
+        path.unlink()
     elif kind == "older build":
         _spoil("registry gone", root, record)
         ledger = root / "logs" / "role_orchestration" / "events.jsonl"
@@ -184,7 +187,7 @@ def _spoil(kind: str, root: Path, record: dict[str, Any]) -> None:
 
 @pytest.mark.parametrize("option", ["continue", "ask"])
 @pytest.mark.parametrize("kind", ["record gone", "half a record", "another start time", "registry gone", "older build", "kill fails",
-                                  "index gone", "registry emptied", "index cut to nothing"])
+                                  "index gone", "registry emptied", "index cut to nothing", "header only"])
 async def test_a_doubt_starts_nothing(lost, monkeypatch, kind: str, option: str) -> None:
     root, record, _ = lost
     if kind == "kill fails":
@@ -239,11 +242,14 @@ async def test_nothing_runs_before_the_settle_not_even_the_layout(lost, monkeypa
     assert order == ["settle", "layout, registry True, shell alive False"]
 
 
-async def test_a_finished_report_too_large_to_read_is_kept(lost, monkeypatch) -> None:
+@pytest.mark.parametrize("only_the_role_report", [False, True])
+async def test_a_finished_report_too_large_to_read_is_kept(lost, monkeypatch, only_the_role_report: bool) -> None:
     root, record, _ = lost
     _spoil("another start time", root, record)
     monkeypatch.setattr(manager, "_MAX_PRESERVED_REPORT_BYTES", 200)
     reports = [root / "logs" / "report.json", root / "logs" / "role_orchestration" / "report.json"]
+    if only_the_role_report:
+        reports.pop(0).unlink(missing_ok=True)
     for path in reports:
         path.write_text(json.dumps({"status": "complete", "final_response": "x" * 500}))
     before = [path.read_bytes() for path in reports]

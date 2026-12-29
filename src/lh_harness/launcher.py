@@ -3366,10 +3366,12 @@ class Launcher:
         if not run_id:
             return False
         alive = getattr(self.supervisor, "_is_alive", None)
-        try:
-            worker_alive = bool(alive(run_id)) if callable(alive) else False
-        except Exception:  # noqa: BLE001 - no owner record is no living worker
-            worker_alive = False
+        worker_alive: bool | None = False
+        if callable(alive):
+            try:
+                worker_alive = bool(alive(run_id))
+            except Exception:  # noqa: BLE001 - not known is not dead
+                worker_alive = None
         doubt = successor_doubt(getattr(self.supervisor, "runs_root", None), run_id, worker_alive=worker_alive)
         if not doubt:
             return False

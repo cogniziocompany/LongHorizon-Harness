@@ -595,6 +595,40 @@ def test_l_a_fork_behind_the_reader_is_not_gone(tmp_path: Path, monkeypatch) -> 
         assert _proc_state(child) not in (None, "Z")
 
 
+def test_l2_births_during_the_reading_are_never_gone(tmp_path: Path, monkeypatch) -> None:
+    """Review 8200564719, 1: a chain of forks shows zombies only, reading after reading."""
+    with _group("sleep 30 >/dev/null & echo $!") as proc:
+        child = int(proc.stdout.readline())
+        assert _until(lambda: _proc_state(proc.pid) in (None, "Z"), 5.0)
+        real, hidden = reg._scan, [1] * 6
+
+        def always_late():
+            if hidden:
+                hidden.pop()
+                subprocess.run(["true"], check=True)  # somebody is born while it is read
+                return {pid: p for pid, p in real().items() if p.pgid != proc.pid or p.zombie}
+            return real()
+
+        monkeypatch.setattr(reg, "_scan", always_late)
+        monkeypatch.setattr(reg, "_group_exists", lambda pgid: False)
+        episode = uuid.uuid4().hex
+        _write_records(tmp_path / "l2", [_record(episode, "r", proc.pid, proc.pid, proc.pid, _ticks(proc.pid))])
+        report = _settle(tmp_path / "l2", "r")
+        assert not hidden and _find_entry(report, episode)["outcome"] == "unproven" and not report.ok
+        assert _proc_state(child) not in (None, "Z")
+
+
+def test_l3_a_group_of_zombies_only_is_gone_and_endless_births_are_a_doubt(monkeypatch) -> None:
+    with _group("exit 0") as proc:
+        assert _until(lambda: _proc_state(proc.pid) == "Z", 5.0)
+        record = _record("e", "r", proc.pid, proc.pid, proc.pid, _ticks(proc.pid))
+        assert reg._survey(record) == ("gone", [])
+        numbers = iter(range(10**6))
+        monkeypatch.setattr(reg, "_births", lambda: str(next(numbers)))
+        with pytest.raises(reg._ScanError):
+            reg._survey(record, 0.1)
+
+
 def test_m_a_signal_reaches_only_the_process_it_was_proven_for() -> None:
     with _group("sleep 30") as proc:
         record = _record("e", "r", proc.pid, proc.pid, proc.pid, _ticks(proc.pid))

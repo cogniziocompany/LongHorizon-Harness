@@ -382,40 +382,61 @@ def _group_exists(pgid: int) -> bool:
     return True
 
 
-def _survey(record: dict[str, Any]) -> tuple[str, list[_Process]]:
+def _births() -> str:
+    """The last pid the kernel gave out here; the same text twice means nobody was born between."""
+    try:
+        return Path("/proc/sys/kernel/ns_last_pid").read_text(encoding="ascii")
+    except (OSError, ValueError) as exc:
+        raise _ScanError(f"the kernel's last pid is not readable ({type(exc).__name__})") from None
+
+
+def _judge(record: dict[str, Any], processes: dict[int, _Process]) -> tuple[str, list[_Process]] | None:
+    """What one reading says; None when it shows nobody living."""
+    pid = record["pid"]
+    if os.getpid() not in processes:
+        raise _ScanError("this process is not in its own scan")
+    if pid <= 1 or record["pgid"] != pid or record["sid"] != pid or pid in _own_groups(processes):
+        return "refused", []
+    leader = processes.get(pid)
+    if leader is not None and leader.start_ticks != record["start_ticks"]:
+        return "reused", []
+    every = [p for p in processes.values() if _belongs(record, p)]
+    members = [p for p in every if not p.zombie]
+    if not members:
+        if not every and _group_exists(record["pgid"]):
+            # An existing group without anybody seen in it was read too late.
+            return "again", []
+        return None
+    # A living leader with the recorded start time is the recorded shell, and
+    # its number names one group and one session.  Without it every member has
+    # to show the episode's own variable.
+    living = leader is not None and not leader.zombie
+    if not living and not all(_carries_episode(p.pid, record["episode_id"]) for p in members):
+        return "unproven", members
+    return "proven", members
+
+
+def _survey(record: dict[str, Any], patience_seconds: float = 5.0) -> tuple[str, list[_Process]]:
     """``gone``, ``refused``, ``reused``, ``unproven`` or ``proven``, and the living members.
 
     ``/proc`` is read one process after the other, so a member can fork behind
-    the reader and end before it is read.  ``gone`` therefore needs more than
-    one empty reading: the kernel says the group does not exist, or only
-    zombies are in it, and a SECOND reading finds nobody either.
+    the reader and end before it is read; no number of empty readings proves
+    that nobody is left.  ``gone`` needs two readings in a row that show nobody
+    living while NO process was born on this system: whoever lived at the start
+    was then either read or has ended without a child.
     """
-    pid, empty = record["pid"], 0
-    for _ in range(20):
-        processes = _scan()
-        if os.getpid() not in processes:
-            raise _ScanError("this process is not in its own scan")
-        if pid <= 1 or record["pgid"] != pid or record["sid"] != pid or pid in _own_groups(processes):
-            return "refused", []
-        leader = processes.get(pid)
-        if leader is not None and leader.start_ticks != record["start_ticks"]:
-            return "reused", []
-        every = [p for p in processes.values() if _belongs(record, p)]
-        members = [p for p in every if not p.zombie]
-        if members:
-            # A living leader with the recorded start time is the recorded shell,
-            # and its number names one group and one session.  Without it every
-            # member has to show the episode's own variable.
-            living = leader is not None and not leader.zombie
-            if not living and not all(_carries_episode(p.pid, record["episode_id"]) for p in members):
-                return "unproven", members
-            return "proven", members
-        # An existing group without anybody seen in it was read too late.
-        empty = empty + 1 if every or not _group_exists(record["pgid"]) else 0
-        if empty >= 2:
-            return "gone", []
+    deadline = time.monotonic() + patience_seconds
+    while True:
+        born = _births()
+        verdict = _judge(record, _scan()) or _judge(record, _scan())
+        if verdict is None:
+            if _births() == born:
+                return "gone", []
+        elif verdict[0] != "again":
+            return verdict
+        if time.monotonic() >= deadline:
+            raise _ScanError("processes kept being born while the group was read")
         time.sleep(0.01)
-    raise _ScanError("the group exists but nobody could be read in it")
 
 
 def _signal(record: dict[str, Any], members: Iterable[_Process], number: int) -> None:
@@ -523,3 +544,15 @@ def settle_lost_episodes(
     doubts = [entry for entry in entries if entry["outcome"] not in _SETTLED]
     reason = "; ".join(f"{entry['episode_id']} {entry['outcome']}" for entry in doubts)
     return SettleReport(not doubts, entries, reason or "settled")
+
+
+def opened_since(directory: Path | str, run_id: str, moment: float) -> bool:
+    """Whether a valid record of ``run_id`` was opened at ``moment`` (epoch seconds) or later."""
+    for path in Path(directory).glob("*.json"):
+        record = _parse(path, run_id)
+        try:
+            if record is not None and datetime.fromisoformat(record["opened_at"]).timestamp() >= moment:
+                return True
+        except ValueError:
+            continue
+    return False

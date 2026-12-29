@@ -115,9 +115,34 @@ def test_an_owed_retry_with_an_older_cause(env, lost_shell, proven: bool) -> Non
         assert any(LOST_EPISODE_UNSETTLED in reason for reason in store.get(launched.queue_id).skip_reasons)
 
 
-def test_a_living_worker_keeps_its_processes(tmp_path: Path, lost_shell) -> None:
+def test_a_living_or_unknown_worker_keeps_its_processes(tmp_path: Path, lost_shell) -> None:
     lost_shell(tmp_path, "run", proven=True)
-    assert "still alive" in successor_doubt(tmp_path, "run", worker_alive=True) and lost_shell.alive()
+    assert "still alive" in successor_doubt(tmp_path, "run", worker_alive=True)
+    assert "still alive" in successor_doubt(None, "run", worker_alive=True)
+    assert "not known" in successor_doubt(tmp_path, "run", worker_alive=None)
+    worker = subprocess.Popen(["/bin/sh", "-c", "sleep 60; :", "lh_harness", "--run-id=run"])
+    try:
+        assert "still alive" in successor_doubt(tmp_path, "run")
+    finally:
+        worker.kill()
+        worker.wait()
+    assert lost_shell.alive()
+
+
+def test_an_owed_retry_waits_when_nobody_knows_whether_the_worker_lives(env, lost_shell, monkeypatch) -> None:  # noqa: F811
+    root, store, supervisor_, launcher, launched = _failed(env)
+    lost_shell(root, launched.run_id, proven=True)
+    launched.status = "failed"
+    launched.skip_reasons = ["retry owed: executor timeout"]
+    store.update(launched)
+
+    def unknown(run_id):
+        raise OSError("owner record not readable")
+
+    monkeypatch.setattr(supervisor_, "_is_alive", unknown, raising=False)
+    launcher._settle_owed_successors(store.list())
+    assert lost_shell.alive() and not _successors(store, launched.queue_id)
+    assert any("not known" in reason for reason in store.get(launched.queue_id).skip_reasons)
 
 
 @pytest.mark.parametrize("run_id", ["..", "a/b", "../x"])
