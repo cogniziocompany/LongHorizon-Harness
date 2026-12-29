@@ -596,27 +596,70 @@ def test_l_a_fork_behind_the_reader_is_not_gone(tmp_path: Path, monkeypatch) -> 
         assert _proc_state(child) not in (None, "Z")
 
 
-def test_l2_births_during_the_reading_are_never_gone(tmp_path: Path, monkeypatch) -> None:
-    """Review 8200564719, 1: a chain of forks shows zombies only, reading after reading."""
-    with _group("sleep 30 >/dev/null & echo $!") as proc:
-        child = int(proc.stdout.readline())
-        assert _until(lambda: _proc_state(proc.pid) in (None, "Z"), 5.0)
-        real, hidden = reg._scan, [1] * 6
+_CHAIN = """
+import os, sys
+sys.stdin.readline()
+while True:
+    if os.fork():
+        os._exit(0)
+    os.write(1, b"%d\\n" % os.getpid())
+    if not os.read(0, 1):
+        os._exit(0)
+"""
 
-        def always_late():
-            if hidden:
-                hidden.pop()
-                subprocess.run(["true"], check=True)  # somebody is born while it is read
-                return {pid: p for pid, p in real().items() if p.pgid != proc.pid or p.zombie}
-            return real()
 
-        monkeypatch.setattr(reg, "_scan", always_late)
-        monkeypatch.setattr(reg, "_group_exists", lambda pgid: False)
-        episode = uuid.uuid4().hex
-        _write_records(tmp_path / "l2", [_record(episode, "r", proc.pid, proc.pid, proc.pid, _ticks(proc.pid))])
-        report = _settle(tmp_path / "l2", "r")
-        assert not hidden and _find_entry(report, episode)["outcome"] == "unproven" and not report.ok
-        assert _proc_state(child) not in (None, "Z")
+def test_l2_a_chain_of_forks_never_hides_behind_the_listing(tmp_path: Path, monkeypatch) -> None:
+    """Review 8200564719, 1: at every listing the living member is one born after it, its parent is gone."""
+    proc = subprocess.Popen([sys.executable, "-c", _CHAIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True, bufsize=0)
+    record = _record("e", "r", proc.pid, proc.pid, proc.pid, _ticks(proc.pid))
+    real, births = reg._scan, []
+
+    def step() -> int:
+        proc.stdin.write(b"\n")
+        births.append(int(proc.stdout.readline()))
+        return births[-1]
+
+    def late():
+        newest = step()
+        return {pid: p for pid, p in real().items() if pid != newest}
+
+    try:
+        step()
+        proc.wait(timeout=5)
+        monkeypatch.setattr(reg, "_scan", late)
+        for _ in range(5):
+            outcome, members = reg._survey(record)
+            assert outcome == "unproven" and [m.pid for m in members] == [births[-1]]
+        monkeypatch.setattr(reg, "_scan", real)
+        proc.stdin.close()
+        assert _until(lambda: _proc_state(births[-1]) in (None, "Z"), 5.0)
+        assert reg._survey(record) == ("gone", [])
+    finally:
+        for pid in _group_members(proc.pid):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_l3_births_all_around_do_not_make_a_doubt() -> None:
+    """A busy host: a group that is gone is still seen as gone."""
+    noise = [subprocess.Popen(["/bin/sh", "-c", "while :; do /bin/true; done"], start_new_session=True) for _ in range(3)]
+    try:
+        with _group("exit 0") as proc:
+            assert _until(lambda: _proc_state(proc.pid) == "Z", 5.0)
+            record = _record("e", "r", proc.pid, proc.pid, proc.pid, _ticks(proc.pid))
+            assert [reg._survey(record)[0] for _ in range(20)] == ["gone"] * 20
+    finally:
+        for shell in noise:
+            os.killpg(shell.pid, signal.SIGKILL)
+            shell.wait()
+
+
+def test_l3b_births_that_never_end_are_a_doubt(monkeypatch) -> None:
+    with _group("exit 0") as proc:
+        assert _until(lambda: _proc_state(proc.pid) == "Z", 5.0)
+        numbers = iter(range(3 * 10**6, 4 * 10**6))
+        monkeypatch.setattr(reg, "_last_pid", lambda: next(numbers))
+        with pytest.raises(reg._ScanError):
+            reg._survey(_record("e", "r", proc.pid, proc.pid, proc.pid, _ticks(proc.pid)), 0.1)
 
 
 @pytest.mark.parametrize("copy", [0, 1])
@@ -634,22 +677,58 @@ def test_l4_one_lost_copy_of_the_index_is_seen(tmp_path: Path, copy: int, loss: 
         assert not _settle(directory, "r").ok and proc.poll() is None
 
 
+async def _exec_once(directory: Path, workspace: Path) -> None:
+    reg.configure_episode_registry(directory, "r")
+    try:
+        await LocalEnvironment(str(workspace)).exec("true", timeout=10)
+    finally:
+        reg.configure_episode_registry(None, None)
+
+
+@pytest.mark.asyncio
+async def test_l6_no_process_exists_before_it_is_announced(tmp_path: Path, monkeypatch) -> None:
+    """Review 8201383375: a worker that dies between the start and the record."""
+    from lh_harness.environment import local
+
+    real, seen = local.open_record, []
+
+    def at_the_record(pid, episode_id):
+        seen.append(_settle(tmp_path / "l6", "r"))
+        return real(pid, episode_id)
+
+    monkeypatch.setattr(local, "open_record", at_the_record)
+    await _exec_once(tmp_path / "l6", tmp_path)
+    assert [r.ok for r in seen] == [False] and "missing" in seen[0].reason
+    assert _settle(tmp_path / "l6", "r").ok
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("way", ["no process", "no record", "no withdrawal"])
+async def test_l7_what_never_ran_is_withdrawn(tmp_path: Path, monkeypatch, way: str) -> None:
+    from lh_harness.environment import local
+
+    async def no_process(*args, **kwargs):
+        raise OSError("no process today")
+
+    def no_record(pid, episode_id):
+        raise reg.EpisodeRegistryError("no record today")
+
+    if way == "no process":
+        monkeypatch.setattr(local.asyncio, "create_subprocess_shell", no_process)
+    else:
+        monkeypatch.setattr(local, "open_record", no_record)
+    if way == "no withdrawal":
+        monkeypatch.setattr(local, "withdraw_episode", lambda episode_id: None)
+    with pytest.raises((OSError, reg.EpisodeRegistryError)):
+        await _exec_once(tmp_path / "l7", tmp_path)
+    assert _settle(tmp_path / "l7", "r").ok is (way != "no withdrawal")
+
+
 def test_l5_nothing_announced_is_settled(tmp_path: Path) -> None:
     """The worker died before its first command: the gate never opened."""
     reg.configure_episode_registry(tmp_path / "l5", "r")
     reg.configure_episode_registry(None, None)
     assert _settle(tmp_path / "l5", "r").ok
-
-
-def test_l3_a_group_of_zombies_only_is_gone_and_endless_births_are_a_doubt(monkeypatch) -> None:
-    with _group("exit 0") as proc:
-        assert _until(lambda: _proc_state(proc.pid) == "Z", 5.0)
-        record = _record("e", "r", proc.pid, proc.pid, proc.pid, _ticks(proc.pid))
-        assert reg._survey(record) == ("gone", [])
-        numbers = iter(range(10**6))
-        monkeypatch.setattr(reg, "_births", lambda: str(next(numbers)))
-        with pytest.raises(reg._ScanError):
-            reg._survey(record, 0.1)
 
 
 def test_m_a_signal_reaches_only_the_process_it_was_proven_for() -> None:

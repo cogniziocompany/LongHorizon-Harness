@@ -86,10 +86,6 @@ def is_configured() -> bool:
         return _directory is not None
 
 
-def new_episode_id() -> str:
-    return uuid.uuid4().hex
-
-
 def _start_ticks(pid: int) -> str | None:
     """Field 22 of ``/proc/<pid>/stat`` as text, or None when unreadable.
 
@@ -189,10 +185,7 @@ def _start_index(directory: Path) -> None:
 
 
 def _announce(directory: Path, episode_id: str) -> None:
-    """Append the id to both indexes, durable, BEFORE its record is written.
-
-    A record that is missing later is then a visible doubt and not silence.
-    """
+    """Append one line to both indexes, durable."""
     for path in _indexes(directory):
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | getattr(os, "O_CLOEXEC", 0))
         try:
@@ -202,8 +195,40 @@ def _announce(directory: Path, episode_id: str) -> None:
             os.close(fd)
 
 
+def announce_episode() -> str:
+    """A new episode id, durable in the index BEFORE its process is started.
+
+    So there is no moment with a process nobody knows of: a worker that dies
+    between this and the record leaves an id without a record, a visible doubt.
+    """
+    with _lock:
+        directory = _directory
+    if directory is None:
+        raise RuntimeError("the episode registry is not configured")
+    episode_id = uuid.uuid4().hex
+    try:
+        _announce(directory, episode_id)
+    except OSError as exc:
+        raise EpisodeRegistryError(f"the episode could not be announced ({type(exc).__name__})") from exc
+    return episode_id
+
+
+def withdraw_episode(episode_id: str) -> None:
+    """Take an announcement back: its process never started, or was waited for behind a closed gate.
+
+    A withdrawal that can not be written leaves the doubt standing.
+    """
+    with _lock:
+        directory = _directory
+    if directory is not None:
+        try:
+            _announce(directory, f"-{episode_id}")
+        except OSError as exc:
+            logger.error("an episode announcement could not be withdrawn: %s", type(exc).__name__)
+
+
 def _announced(directory: Path) -> list[str]:
-    """Every id either copy names; a copy that is not one raises ``_ScanError``."""
+    """Every id either copy names and none withdraws; a copy that is not one raises ``_ScanError``."""
     names: dict[str, None] = {}
     for path in _indexes(directory):
         try:
@@ -213,7 +238,7 @@ def _announced(directory: Path) -> list[str]:
         if header != INDEX_HEADER:
             raise _ScanError("the registry index is not one")
         names.update(dict.fromkeys(line for line in lines if line))
-    return list(names)
+    return [name for name in names if not name.startswith("-") and f"-{name}" not in names]
 
 
 def open_record(pid: int, episode_id: str) -> dict:
@@ -222,7 +247,7 @@ def open_record(pid: int, episode_id: str) -> dict:
     Durability IS the contract: the caller releases the gate only after this
     returns.  A write that cannot become durable raises
     :class:`EpisodeRegistryError`, which keeps the gate closed so nothing of
-    the command runs.
+    the command runs.  ``episode_id`` comes from :func:`announce_episode`.
     """
     with _lock:
         directory, run_id = _directory, _run_id
@@ -249,7 +274,6 @@ def open_record(pid: int, episode_id: str) -> dict:
             f"cannot durably identify pid {pid}: start ticks or boot id unreadable"
         )
     try:
-        _announce(directory, episode_id)
         durable_write_json(directory / f"{episode_id}.json", record)
     except Exception as exc:
         raise EpisodeRegistryError(
@@ -406,12 +430,47 @@ def _group_exists(pgid: int) -> bool:
     return True
 
 
-def _births() -> str:
-    """The last pid the kernel gave out here; the same text twice means nobody was born between."""
+def _last_pid() -> int:
+    """The last pid the kernel gave out here."""
     try:
-        return Path("/proc/sys/kernel/ns_last_pid").read_text(encoding="ascii")
+        return int(Path("/proc/sys/kernel/ns_last_pid").read_text(encoding="ascii"))
     except (OSError, ValueError) as exc:
         raise _ScanError(f"the kernel's last pid is not readable ({type(exc).__name__})") from None
+
+
+def _is_process(pid: int) -> bool:
+    """False for a thread, whose number answers in ``/proc`` as well."""
+    try:
+        return f"\nTgid:\t{pid}\n" in Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except OSError as exc:
+        raise _ScanError(f"a process is not readable ({type(exc).__name__})") from None
+
+
+def _complete_scan(deadline: float) -> dict[int, _Process]:
+    """A reading in which nobody who lives at its end is missing.
+
+    Who was born before it is in the listing.  Who was born during it has one of
+    the pids given out since, and each of those is read as well, until no new
+    one was given out.  So births, however many, delay it and never hide anybody.
+    """
+    while True:
+        last = _last_pid()
+        processes = _scan()
+        while True:
+            if time.monotonic() >= deadline:
+                raise _ScanError("processes were born faster than they could be read")
+            now = _last_pid()
+            if now == last:
+                return processes
+            if not last < now <= last + 5000:
+                break  # the numbers began again, or too many: read everything anew
+            for pid in range(last + 1, now + 1):
+                process = _read_process(pid)
+                if process is not None and _is_process(pid):
+                    processes[pid] = process
+            last = now
 
 
 def _judge(record: dict[str, Any], processes: dict[int, _Process]) -> tuple[str, list[_Process]] | None:
@@ -445,21 +504,17 @@ def _survey(record: dict[str, Any], patience_seconds: float = 5.0) -> tuple[str,
 
     ``/proc`` is read one process after the other, so a member can fork behind
     the reader and end before it is read; no number of empty readings proves
-    that nobody is left.  ``gone`` needs two readings in a row that show nobody
-    living while NO process was born on this system: whoever lived at the start
-    was then either read or has ended without a child.
+    that nobody is left.  ``gone`` therefore needs COMPLETE readings, see
+    :func:`_complete_scan`, and two of them: a process whose number was given
+    out a moment before it can be seen is in the second.
     """
     deadline = time.monotonic() + patience_seconds
     while True:
-        born = _births()
-        verdict = _judge(record, _scan()) or _judge(record, _scan())
+        verdict = _judge(record, _complete_scan(deadline)) or _judge(record, _complete_scan(deadline))
         if verdict is None:
-            if _births() == born:
-                return "gone", []
-        elif verdict[0] != "again":
+            return "gone", []
+        if verdict[0] != "again":
             return verdict
-        if time.monotonic() >= deadline:
-            raise _ScanError("processes kept being born while the group was read")
         time.sleep(0.01)
 
 

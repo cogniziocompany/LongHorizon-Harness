@@ -25,10 +25,11 @@ from ..utils.episode_registry import (
     EPISODE_ID_ENV,
     GATE_LINE,
     EpisodeRegistryError,
+    announce_episode,
     end_record,
     is_configured,
-    new_episode_id,
     open_record,
+    withdraw_episode,
 )
 from ..utils.process_group import (
     kill_process_group,
@@ -211,12 +212,12 @@ class LocalEnvironment:
             # so the settling function can prove a found member belongs to the
             # record.  Registry off, child_env and the spawn are as before.
             if registry_on:
-                child_env[EPISODE_ID_ENV] = new_episode_id()
+                child_env[EPISODE_ID_ENV] = announce_episode()
             # The gate line waits for the release newline on stdin before
             # anything of the command runs, so the durable record always
             # exists first.  Registry off, there is no stdin argument at all.
             stdin_kwargs = {"stdin": asyncio.subprocess.PIPE} if registry_on else {}
-            proc = await asyncio.create_subprocess_shell(
+            spawn = asyncio.create_subprocess_shell(
                 command if not registry_on else f"{GATE_LINE}\n{command}",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -233,6 +234,12 @@ class LocalEnvironment:
                 limit=64 * 1024 * 1024,
                 **user_kwargs,
             )
+            try:
+                proc = await spawn
+            except Exception:
+                if registry_on:
+                    withdraw_episode(child_env[EPISODE_ID_ENV])  # nothing was started
+                raise
             track_process_group(proc.pid)
             if registry_on:
                 # The record must be durable BEFORE the gate opens: until the
@@ -249,6 +256,7 @@ class LocalEnvironment:
                     except asyncio.TimeoutError:
                         signal_process_group(proc.pid, signal.SIGTERM)
                         await asyncio.wait_for(proc.wait(), timeout=5)
+                    withdraw_episode(child_env[EPISODE_ID_ENV])  # it ended behind the closed gate
                     raise
                 try:
                     proc.stdin.write(b"\n")
