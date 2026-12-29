@@ -37,6 +37,7 @@ from .collection import (
     CollectionReceipt,
     OccurrenceJournal,
 )
+from .evidence import EvidenceBoundJournal
 from .manifest import (
     CANONICAL_JSON_VERSION,
     SCHEMA_ID,
@@ -61,6 +62,7 @@ __all__ = [
     "CollectionError",
     "CollectionReceipt",
     "DeltaManifest",
+    "EvidenceBoundJournal",
     "IncompleteContext",
     "OccurrenceJournal",
     "TrustedHandoff",
