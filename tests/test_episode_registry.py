@@ -388,6 +388,8 @@ def _record(episode_id, run_id, pid, pgid, sid, start_ticks="1", boot_id=None, s
 def _write_records(directory: Path, records: list) -> list[str]:
     """Write one JSON record per episode id into a fresh directory."""
     directory.mkdir()
+    lines = [reg.INDEX_HEADER, *(record["episode_id"] for record in records), ""]
+    (directory / reg.INDEX_NAME).write_text("\n".join(lines))
     for record in records:
         (directory / f"{record['episode_id']}.json").write_text(json.dumps(record))
     return [record["episode_id"] for record in records]
@@ -396,7 +398,7 @@ def _write_records(directory: Path, records: list) -> list[str]:
 def _forbid_kill(mp: pytest.MonkeyPatch) -> list:
     """No signal may leave the settle; a call is recorded and nothing is ended."""
     calls: list = []
-    mp.setattr(reg, "kill_process_group", lambda pgid, **k: calls.append(pgid))
+    mp.setattr(reg, "_signal", lambda record, members, number: calls.append(record["pgid"]))
     return calls
 
 
@@ -569,6 +571,94 @@ def test_k_a_term_ignoring_group_is_ended_and_its_children_too(tmp_path: Path) -
         report = _settle(tmp_path / "k", "r", grace_seconds=0.3)
         assert _find_entry(report, episode)["outcome"] == "ended" and report.ok
         assert _group_members(proc.pid) == []
+
+
+def test_l_a_fork_behind_the_reader_is_not_gone(tmp_path: Path, monkeypatch) -> None:
+    """/proc is read one by one: the first reading misses a member that is there."""
+    with _group("sleep 30 >/dev/null & echo $!") as proc:
+        child = int(proc.stdout.readline())
+        assert _until(lambda: _proc_state(proc.pid) in (None, "Z"), 5.0)
+        real, misses = reg._scan, [1]
+
+        def late():
+            found = real()
+            if misses:
+                misses.pop()
+                return {pid: p for pid, p in found.items() if p.pgid != proc.pid}
+            return found
+
+        monkeypatch.setattr(reg, "_scan", late)
+        episode = uuid.uuid4().hex
+        _write_records(tmp_path / "l", [_record(episode, "r", proc.pid, proc.pid, proc.pid, _ticks(proc.pid))])
+        report = _settle(tmp_path / "l", "r")
+        assert not misses and _find_entry(report, episode)["outcome"] == "unproven" and not report.ok
+        assert _proc_state(child) not in (None, "Z")
+
+
+def test_m_a_signal_reaches_only_the_process_it_was_proven_for() -> None:
+    with _group("sleep 30") as proc:
+        record = _record("e", "r", proc.pid, proc.pid, proc.pid, _ticks(proc.pid))
+        other = reg._Process(proc.pid, 1, proc.pid, proc.pid, "1", False)  # the number was given to somebody else
+        reg._signal(record, [other], signal.SIGKILL)
+        reg._signal({**record, "pgid": 1, "sid": 1}, [reg._read_process(proc.pid)], signal.SIGKILL)
+        time.sleep(0.2)
+        assert proc.poll() is None, "a process that was not the proven one was signalled"
+
+
+def test_n_a_refused_signal_is_a_doubt(tmp_path: Path, monkeypatch) -> None:
+    def refuse(*a):
+        raise PermissionError("no")
+
+    with _group("sleep 0.4") as proc:
+        monkeypatch.setattr(reg.signal, "pidfd_send_signal", refuse)
+        episode = uuid.uuid4().hex
+        _write_records(tmp_path / "n", [_record(episode, "r", proc.pid, proc.pid, proc.pid, _ticks(proc.pid))])
+        report = _settle(tmp_path / "n", "r")
+        # It ends by itself a moment later; that is not our ending.
+        assert _find_entry(report, episode)["outcome"] == "unreadable" and not report.ok
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("way", ["timeout", "stall", "cancel"])
+async def test_o_a_child_that_survives_the_cleanup_keeps_the_record_open(tmp_path: Path, way: str) -> None:
+    directory, pidfile = tmp_path / "o", tmp_path / "child"
+    reg.configure_episode_registry(directory, "r")
+    # The leader ends on SIGTERM, its child ignores it.
+    command = f"(trap '' TERM; echo $$ > /dev/null; sleep 30) >/dev/null 2>&1 & echo $! > '{pidfile}'; wait"
+    options = {"timeout": 1} if way == "timeout" else {"timeout": 60, "no_output_stall_seconds": 1} if way == "stall" else {"timeout": 60}
+    task = asyncio.ensure_future(LocalEnvironment(str(tmp_path)).exec(command, **options))
+    try:
+        for _ in range(100):
+            if pidfile.exists() and pidfile.read_text().strip():
+                break
+            await asyncio.sleep(0.05)
+        if way == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            assert (await task).termination_reason == way
+        record = _read_record(_only(directory))
+        assert _group_members(record["pgid"]), "the setup has no survivor"
+        assert record["state"] == "open", "a living child was forgotten"
+        report = _settle(directory, "r")
+        assert report.ok and _find_entry(report, record["episode_id"])["outcome"] == "ended"
+        assert _group_members(record["pgid"]) == []
+    finally:
+        reg.configure_episode_registry(None, None)
+        for pid in _group_members(_read_record(_only(directory))["pgid"]):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_p_a_failed_sweep_of_the_isolated_user_stays_a_doubt(tmp_path: Path) -> None:
+    directory = tmp_path / "p"
+    reg.configure_episode_registry(directory, "r")
+    with _group("sleep 30") as proc:
+        record = reg.open_record(proc.pid, uuid.uuid4().hex)
+        reg.end_record(record, ended_by_itself=False, unclean=True)
+    reg.configure_episode_registry(None, None)
+    report = _settle(directory, "r")
+    assert _find_entry(report, record["episode_id"])["outcome"] == "unclean" and not report.ok
 
 
 def test_vanished_shell_is_an_episode_registry_error(tmp_path: Path) -> None:

@@ -76,7 +76,8 @@ from .supervisor.control_bus import (
     _ensure_dir_nofollow,
     _open_nofollow,
 )
-from .utils.episode_registry import configure_episode_registry, settle_lost_episodes
+from .lost_processes import LOST_EPISODE_UNSETTLED, REGISTRY_DIR, settle_lost_processes
+from .utils.episode_registry import configure_episode_registry
 from .workspace_guard import WORKSPACE_BASE_MODES
 from .auditor_agent import (
     VISIBLE_OUTPUT_KEYS,
@@ -300,6 +301,33 @@ async def _run_impl(
     events_path = role_dir / "events.jsonl"
     started = time.monotonic()
 
+    # easybutt0n-493 slice C: every process of this worker is recorded before it
+    # can act.  A resume settles what the lost worker left behind FIRST: before
+    # any command of its own, the layout below included, before a record is
+    # moved, a question is asked or a role is started.
+    registry_run_id = events_path.parents[2].name if len(events_path.parents) > 2 else "local"
+    records_episodes = bool(getattr(env, "records_episodes", False))
+    settled_episodes: list[dict[str, Any]] = []
+    if resume:
+        settled_episodes, doubt = settle_lost_processes(role_dir, registry_run_id)
+        if doubt:
+            _append_event(events_path, LOST_EPISODE_UNSETTLED, {"reason": doubt[:2000], "episodes": settled_episodes[:50]})
+            return _write_terminal_failure(
+                config,
+                task,
+                status="failed",
+                reason=(
+                    f"{LOST_EPISODE_UNSETTLED}: a process of the lost worker may still be running, nothing was "
+                    f"started ({doubt[:600]}); an operator must look at it before this run is resumed"
+                ),
+                exc=RuntimeError(LOST_EPISODE_UNSETTLED),
+                abort_reason=LOST_EPISODE_UNSETTLED,
+                progress=_run_progress,
+                replace_terminal=True,
+                preserve_finished=True,
+            )
+    configure_episode_registry(role_dir / REGISTRY_DIR if records_episodes else None, registry_run_id)
+
     await _ensure_remote_layout(env, config)
 
     rounds: list[ManagedRound] = []
@@ -311,33 +339,6 @@ async def _run_impl(
     # it that the lost worker already finished.  Empty on every other path.
     mid_round_payload: dict[str, Any] | None = None
     mid_round_resume_phases: frozenset[str] = frozenset()
-
-    # easybutt0n-493 slice C: every process of a role is recorded before it can
-    # act.  A resume settles what the lost worker left behind FIRST: before a
-    # record is moved, a question is asked or anything is started.
-    registry_dir = role_dir / "episodes"
-    registry_run_id = events_path.parents[2].name if len(events_path.parents) > 2 else "local"
-    records_episodes = bool(getattr(env, "records_episodes", False))
-    settled_episodes: list[dict[str, Any]] = []
-    if resume:
-        settled_episodes, doubt = _settle_lost_processes(registry_dir, registry_run_id, events_path)
-        if doubt:
-            _append_event(events_path, "lost_episode_unsettled", {"reason": doubt[:2000], "episodes": settled_episodes[:50]})
-            return _write_terminal_failure(
-                config,
-                task,
-                status="failed",
-                reason=(
-                    f"lost_episode_unsettled: a process of the lost worker may still be running, nothing was "
-                    f"started ({doubt[:600]}); an operator must look at it before this run is resumed"
-                ),
-                exc=RuntimeError("lost_episode_unsettled"),
-                abort_reason="lost_episode_unsettled",
-                progress=_run_progress,
-                replace_terminal=True,
-                preserve_finished=True,
-            )
-    configure_episode_registry(registry_dir if records_episodes else None, registry_run_id)
 
     if resume:
         # A resumed worker reopens the same ledger, so the loop continues from
@@ -2402,6 +2403,13 @@ def _stamp_verification(ctx: _GateContext, *, round_index: int) -> dict[str, Any
         return None
 
 
+def _larger_than(path: Path, max_bytes: int) -> bool:
+    try:
+        return path.lstat().st_size > max_bytes
+    except OSError:
+        return False
+
+
 def _read_local_bounded(path: Path, max_bytes: int, *, tail: bool = False) -> str | None:
     """Read a worker-owned diagnostic file through a bounded no-follow fd."""
 
@@ -2499,6 +2507,10 @@ def _write_terminal_failure(
                     existing = parsed_role
             except json.JSONDecodeError:
                 pass
+    if preserve_finished and not existing.get("status") and _larger_than(report_path, report_bound):
+        # Too large to read is not "nothing there": it may be a finished result,
+        # so it is kept and the failure is recorded beside it.
+        existing = {"status": "completed", "task": task}
     if preserve_finished and existing.get("status") in {"complete", "completed"}:
         # The prior run FINISHED.  Its report must survive this failure
         # untouched -- both files stay byte-identical -- so the failure is
@@ -4270,35 +4282,6 @@ def _record_count_tool_calls(record_text: str) -> tuple[int, str | None]:
             if tool_id:
                 last_tool_call_id = tool_id
     return tool_calls, last_tool_call_id
-
-
-def _settle_lost_processes(directory: Path, run_id: str, events_path: Path) -> tuple[list[dict[str, Any]], str]:
-    """End what the lost worker left running; ``(entries, doubt)``, doubt empty when settled.
-
-    The last ``role_harness_start`` says what that worker kept.  ``True``: a
-    registry, so a missing one is a doubt.  ``False``: an environment without
-    local processes, nothing to end.  No answer at all: an older build, and
-    then an executor that never reported its end is a doubt, because nothing
-    can prove that its process is gone.
-    """
-
-    kept: Any = None
-    executor_open = False
-    for event in _read_events_for_loss_detection(events_path):
-        name = event.get("event")
-        if name == "role_harness_start":
-            kept, executor_open = event.get("episode_registry"), False
-        elif name in ("executor_role_start", "executor_role_done"):
-            executor_open = name == "executor_role_start"
-    report = settle_lost_episodes(directory, run_id)
-    entries = [dict(entry) for entry in report.entries]
-    if not report.ok:
-        return entries, report.reason
-    if report.reason == "no registry" and kept is True:
-        return entries, "the registry of the lost worker is missing"
-    if report.reason == "no registry" and kept is not False and executor_open:
-        return entries, "the lost worker ran an older build that kept no registry of its processes"
-    return entries, ""
 
 
 def _handle_lost_executor_attempts(

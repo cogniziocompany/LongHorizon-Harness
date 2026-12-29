@@ -17,10 +17,11 @@ from typing import Any
 
 import pytest
 
-from lh_harness import manager
+from lh_harness import lost_processes, manager
 from lh_harness.environment.local import LocalEnvironment
 from lh_harness.launcher import _classify_failure_cause
 from lh_harness.types import EpisodeResult
+from lh_harness.utils import episode_registry
 
 from .test_ask_before_repeat import _config_for, _lost_events, _executor_start_events, _recording_hook
 from .test_checkpoint_restore_recovery import _CLEAN_AUDIT, _DONE, _EXECUTED, _PLAN
@@ -130,7 +131,7 @@ async def test_the_lost_shell_is_ended_and_the_effect_happens_once(lost) -> None
 
 async def test_counter_proof_without_the_settle_the_effect_happens_twice(lost, monkeypatch) -> None:
     root, _, wait = lost
-    monkeypatch.setattr(manager, "_settle_lost_processes", lambda *a: ([], ""))
+    monkeypatch.setattr(manager, "settle_lost_processes", lambda *a: ([], ""))
     await _work(root, resume=True, replies=REST, command=f"echo new >> '{root}/effects'")
     wait()
     assert sorted(_effects(root)) == ["lost", "new"]
@@ -164,6 +165,14 @@ def _spoil(kind: str, root: Path, record: dict[str, Any]) -> None:
         for item in _registry(root).iterdir():
             item.unlink()
         _registry(root).rmdir()
+    elif kind == "index gone":
+        (_registry(root) / episode_registry.INDEX_NAME).unlink()
+    elif kind == "registry emptied":
+        for item in _registry(root).iterdir():
+            item.unlink()
+    elif kind == "index cut to nothing":
+        (_registry(root) / episode_registry.INDEX_NAME).write_text("")
+        path.unlink()
     elif kind == "older build":
         _spoil("registry gone", root, record)
         ledger = root / "logs" / "role_orchestration" / "events.jsonl"
@@ -174,15 +183,14 @@ def _spoil(kind: str, root: Path, record: dict[str, Any]) -> None:
 
 
 @pytest.mark.parametrize("option", ["continue", "ask"])
-@pytest.mark.parametrize("kind", ["record gone", "half a record", "another start time", "registry gone", "older build", "kill fails"])
+@pytest.mark.parametrize("kind", ["record gone", "half a record", "another start time", "registry gone", "older build", "kill fails",
+                                  "index gone", "registry emptied", "index cut to nothing"])
 async def test_a_doubt_starts_nothing(lost, monkeypatch, kind: str, option: str) -> None:
     root, record, _ = lost
     if kind == "kill fails":
-        from lh_harness.utils import episode_registry
-
-        monkeypatch.setattr(episode_registry, "kill_process_group", lambda *a, **k: None)
+        monkeypatch.setattr(episode_registry, "_signal", lambda *a: None)
         monkeypatch.setattr(
-            manager, "settle_lost_episodes",
+            lost_processes, "settle_lost_episodes",
             lambda d, r: episode_registry.settle_lost_episodes(d, r, timeout_seconds=0.3),
         )
     _spoil(kind, root, record)
@@ -210,3 +218,35 @@ async def test_the_registry_is_off_after_the_run(tmp_path: Path) -> None:
     assert not is_configured()
     states = {json.loads(p.read_text())["state"] for p in _registry(root).glob("*.json")}
     assert states == {"ended"}
+
+
+async def test_nothing_runs_before_the_settle_not_even_the_layout(lost, monkeypatch) -> None:
+    root, record, _ = lost
+    order: list[str] = []
+    settle, layout = manager.settle_lost_processes, manager._ensure_remote_layout
+
+    def first(*args):
+        order.append("settle")
+        return settle(*args)
+
+    async def second(*args):
+        order.append(f"layout, registry {episode_registry.is_configured()}, shell alive {_alive(record['pgid'])}")
+        return await layout(*args)
+
+    monkeypatch.setattr(manager, "settle_lost_processes", first)
+    monkeypatch.setattr(manager, "_ensure_remote_layout", second)
+    await _work(root, resume=True, replies=REST, command="true")
+    assert order == ["settle", "layout, registry True, shell alive False"]
+
+
+async def test_a_finished_report_too_large_to_read_is_kept(lost, monkeypatch) -> None:
+    root, record, _ = lost
+    _spoil("another start time", root, record)
+    monkeypatch.setattr(manager, "_MAX_PRESERVED_REPORT_BYTES", 200)
+    reports = [root / "logs" / "report.json", root / "logs" / "role_orchestration" / "report.json"]
+    for path in reports:
+        path.write_text(json.dumps({"status": "complete", "final_response": "x" * 500}))
+    before = [path.read_bytes() for path in reports]
+    report, agent = await _work(root, resume=True, replies=REST, command="true")
+    assert report["abort_reason"] == "lost_episode_unsettled" and agent.calls == 0
+    assert [path.read_bytes() for path in reports] == before

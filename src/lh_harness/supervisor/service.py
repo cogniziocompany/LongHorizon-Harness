@@ -51,6 +51,7 @@ from .lifecycle import (
 )
 from ..agent_registry import normalise_reasoning_effort, supports_reasoning_effort
 from .. import worker_isolation
+from ..lost_processes import successor_doubt
 from ..workspace_park import (
     WorkspaceUnparkError,
     park_epoch_evidence,
@@ -5407,6 +5408,12 @@ class RunSupervisor:
                     role_profiles=entry_role_profiles,
                     prepared_epoch=prepared_epoch,
                 )
+            # easybutt0n-493 slice C: ``retry`` is a NEW run in the same
+            # workspace, so its worker never sees the old registry.  Ask here;
+            # that the old worker is gone was decided above.
+            doubt = successor_doubt(self.runs_root, run_id)
+            if doubt:
+                raise ValueError(doubt)
             created = self._create_run_once(
                 task=task,
                 agent=str(owner.get("agent") or "codex"),

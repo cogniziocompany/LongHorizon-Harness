@@ -317,7 +317,7 @@ class LocalEnvironment:
                 # The watchdog killed the child; _communicate_streaming saw EOF
                 # and is draining the tail.  Collect it before reporting.
                 await self._finish_io(io_task)
-                end_record(episode_record)  # slice C: the episode is ended, durable
+                end_record(episode_record, ended_by_itself=False, unclean=bool(stall_cleanup_error))
                 # easybutt0n-415: stderr is persisted as the episode's error /
                 # stderr_tail; mask the assembled text (chunk-wise masking
                 # could split a value across a read boundary).
@@ -348,7 +348,7 @@ class LocalEnvironment:
         except asyncio.TimeoutError:
             cleanup_note = await self._terminate_note(proc, run_as)
             await self._finish_io(io_task)
-            end_record(episode_record)  # slice C: the episode is ended, durable
+            end_record(episode_record, ended_by_itself=False, unclean=bool(cleanup_note))
             captured_stderr = mask_credentials(
                 bytes(stderr_chunks).decode("utf-8", errors="replace")
             )
@@ -365,9 +365,11 @@ class LocalEnvironment:
         except BaseException as exc:
             # Covers Ctrl+C and task cancellation: kill the agent before the
             # exception unwinds, or it keeps running with no parent.
+            unclean = False
             try:
                 await self._terminate(proc, run_as)
             except ExecutorIsolationCleanupError as cleanup_error:
+                unclean = True
                 # Never let the cleanup failure replace or mask the exception
                 # that is unwinding (a cancellation stays a cancellation):
                 # chain it and record it.
@@ -379,7 +381,7 @@ class LocalEnvironment:
                     exc.__context__ = exc.__context__ or cleanup_error
                     exc.add_note(f"{_ISOLATION_CLEANUP_MARKER}: {cleanup_error}")
             await self._finish_io(io_task)
-            end_record(episode_record)  # slice C: the episode is ended, durable
+            end_record(episode_record, ended_by_itself=False, unclean=unclean)
             raise
         finally:
             if proc is not None:

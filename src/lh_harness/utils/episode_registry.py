@@ -9,9 +9,14 @@ environment, or a path of a secret.
 
 ``settle_lost_episodes`` is the other half: a resume calls it BEFORE it moves a
 record, asks a question or starts a successor.  It ends an open episode's group
-only when the group is PROVEN to be the recorded one, always through
-``kill_process_group`` in ``utils/process_group.py``, and reads back that no
-member is left.  Any doubt is ``ok=False`` and no signal.
+only when the group is PROVEN to be the recorded one and reads back that no
+member is left.  Any doubt is ``ok=False``.
+
+Why not ``kill_process_group``: it signals a NUMBER, twice, and hides a refused
+signal.  A group can end and its number be given to somebody else between the
+proof and the signal.  Here every signal goes through a pidfd whose process is
+compared with the record AFTER the pidfd is open, so it can not reach another
+one, and a refused signal is a doubt.
 
 What this can NOT do: a process that left its group AND its session is not
 found; an effect that was already sent out can not be taken back; and it is no
@@ -23,6 +28,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import signal
 import threading
 import time
 import uuid
@@ -31,8 +37,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-
-from .process_group import kill_process_group
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +48,11 @@ EPISODE_ID_ENV = "LH_HARNESS_EPISODE_ID"
 GATE_LINE = "IFS= read -r _ || exit 97; exec </dev/null"
 
 
-#: One episode id per line, append-only, in the registry directory.
+#: A header, then one episode id per line, append-only, in the registry directory.
 INDEX_NAME = "index.txt"
+INDEX_HEADER = "lh-harness episodes 1"
+#: ``SettleReport.reason`` when there is no registry directory at all.
+NO_REGISTRY = "no registry"
 
 
 class EpisodeRegistryError(Exception):
@@ -65,13 +72,12 @@ def configure_episode_registry(directory: Path | None, run_id: str | None) -> No
     matches records against it.
     """
     global _directory, _run_id
+    if directory is not None:
+        # From here on a missing registry or index is a visible loss.
+        _start_index(Path(directory))
     with _lock:
-        if directory is None:
-            _directory = None
-            _run_id = None
-        else:
-            _directory = Path(directory)
-            _run_id = run_id
+        _directory = None if directory is None else Path(directory)
+        _run_id = None if directory is None else run_id
 
 
 def is_configured() -> bool:
@@ -147,13 +153,38 @@ def durable_write_json(path: object, payload: dict) -> None:
                 pass
 
 
+def _sync_directory(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _start_index(directory: Path) -> None:
+    """Create directory and index, durable; an existing index is left alone."""
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / INDEX_NAME
+    if path.exists():
+        return
+    temporary = directory / f".{INDEX_NAME}.{uuid.uuid4().hex}.tmp"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        os.write(fd, f"{INDEX_HEADER}\n".encode("ascii"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(temporary, path)
+    _sync_directory(directory)
+    _sync_directory(directory.parent)
+
+
 def _announce(directory: Path, episode_id: str) -> None:
     """Append the id to the index, durable, BEFORE its record is written.
 
     A record that is missing later is then a visible doubt and not silence.
     """
-    directory.mkdir(parents=True, exist_ok=True)
-    fd = os.open(directory / INDEX_NAME, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_CLOEXEC", 0), 0o600)
+    fd = os.open(directory / INDEX_NAME, os.O_WRONLY | os.O_APPEND | getattr(os, "O_CLOEXEC", 0))
     try:
         os.write(fd, f"{episode_id}\n".encode("ascii"))
         os.fsync(fd)
@@ -203,12 +234,16 @@ def open_record(pid: int, episode_id: str) -> dict:
     return record
 
 
-def end_record(record: dict | None) -> None:
-    """Make ``record`` durable with ``state=ended``; never raises.
+def end_record(record: dict | None, *, ended_by_itself: bool = True, unclean: bool = False) -> None:
+    """Close ``record``, durable; never raises.
 
-    A write failure is logged only and leaves the record ``open`` (the safe
-    side): a later settle treats an open record as possibly still live rather
-    than forgetting it.
+    ``ended_by_itself``: the command finished; a child it left in the background
+    on purpose is not this record's business.  Otherwise the group was killed,
+    and the record is closed only when a fresh look finds nobody left; it stays
+    ``open`` for a later settle when somebody is, or when nobody can say.
+    ``unclean``: the sweep of the isolated executor user failed; no later look
+    at the group can take that back.  A write failure is logged and leaves the
+    record open, which is the safe side.
     """
     if record is None:
         return
@@ -217,9 +252,18 @@ def end_record(record: dict | None) -> None:
             directory = _directory
         if directory is None:
             raise OSError("the episode registry is no longer configured")
-        ended = dict(record)
-        ended["state"] = "ended"
-        durable_write_json(directory / f"{ended['episode_id']}.json", ended)
+        state = "ended"
+        if unclean:
+            state = "unclean"
+        elif not ended_by_itself:
+            try:
+                left = _survey(record)[0] != "gone"
+            except _ScanError:
+                left = True
+            if left:
+                logger.error("a killed episode still has processes; its record stays open")
+                return
+        durable_write_json(directory / f"{record['episode_id']}.json", {**record, "state": state})
     except Exception as exc:  # noqa: BLE001 - logged by contract, never raised
         logger.error("episode record could not be marked ended: %s", exc)
 
@@ -255,30 +299,31 @@ class _Process:
     pgid: int
     sid: int
     start_ticks: str
+    zombie: bool
+
+
+def _read_process(pid: int | str) -> _Process | None:
+    """One process as it is now; None when it is gone."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    except OSError as exc:
+        raise _ScanError(f"a process is not readable ({type(exc).__name__})") from None
+    fields = raw[raw.rfind(")") + 2 :].split()
+    if len(fields) < 20:
+        raise _ScanError("a process entry is incomplete")
+    return _Process(int(pid), int(fields[1]), int(fields[2]), int(fields[3]), fields[19], fields[0] in ("Z", "X"))
 
 
 def _scan() -> dict[int, _Process]:
-    """Every process that is not a zombie, from one reading of ``/proc``."""
+    """Every process, zombies included.  NOT one moment: it is read one by one."""
     try:
         names = os.listdir("/proc")
     except OSError as exc:
         raise _ScanError(f"/proc is not listable ({type(exc).__name__})") from None
-    found: dict[int, _Process] = {}
-    for name in names:
-        if not name.isdigit():
-            continue
-        try:
-            raw = Path(f"/proc/{name}/stat").read_text(encoding="utf-8", errors="replace")
-        except (FileNotFoundError, ProcessLookupError):
-            continue  # it ended while the list was read
-        except OSError as exc:
-            raise _ScanError(f"a process is not readable ({type(exc).__name__})") from None
-        fields = raw[raw.rfind(")") + 2 :].split()
-        if len(fields) < 20:
-            raise _ScanError("a process entry is incomplete")
-        if fields[0] not in ("Z", "X"):
-            found[int(name)] = _Process(int(name), int(fields[1]), int(fields[2]), int(fields[3]), fields[19])
-    return found
+    found = {int(name): _read_process(name) for name in names if name.isdigit()}
+    return {pid: process for pid, process in found.items() if process is not None}
 
 
 def _parse(path: Path, run_id: str) -> dict[str, Any] | None:
@@ -295,7 +340,7 @@ def _parse(path: Path, run_id: str) -> dict[str, Any] | None:
         return None
     if any(not isinstance(record[key], str) or not record[key] for key in ("episode_id", "start_ticks", "boot_id", "opened_at")):
         return None
-    if record["state"] not in ("open", "ended") or not record["start_ticks"].isdigit():
+    if record["state"] not in ("open", "ended", "unclean") or not record["start_ticks"].isdigit():
         return None
     if record["run_id"] != run_id or record["episode_id"] != path.stem:
         return None
@@ -322,43 +367,97 @@ def _carries_episode(pid: int, episode_id: str) -> bool:
     return f"{EPISODE_ID_ENV}={episode_id}".encode() in block.split(b"\0")
 
 
-def _members(record: dict[str, Any], processes: Iterable[_Process]) -> list[_Process]:
-    return [p for p in processes if p.pgid == record["pgid"] or p.sid == record["sid"]]
+def _belongs(record: dict[str, Any], process: _Process) -> bool:
+    return process.pgid == record["pgid"] or process.sid == record["sid"]
 
 
-def _identify(record: dict[str, Any]) -> str:
-    """``gone``, ``refused``, ``reused``, ``unproven`` or ``proven``, from one fresh scan."""
-    pid, processes = record["pid"], _scan()
-    if os.getpid() not in processes:
-        raise _ScanError("this process is not in its own scan")
-    if pid <= 1 or record["pgid"] != pid or record["sid"] != pid or pid in _own_groups(processes):
-        return "refused"
-    leader = processes.get(pid)
-    if leader is not None and leader.start_ticks != record["start_ticks"]:
-        return "reused"
-    members = _members(record, processes.values())
-    if not members:
-        return "gone"
-    # A living leader with the recorded start time is the recorded shell, and its
-    # number names one group and one session.  Without the leader every member
-    # has to show the episode's own variable.
-    if leader is None and not all(_carries_episode(p.pid, record["episode_id"]) for p in members):
-        return "unproven"
-    return "proven"
+def _group_exists(pgid: int) -> bool:
+    """The kernel's own answer, in one moment, zombies included."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _survey(record: dict[str, Any]) -> tuple[str, list[_Process]]:
+    """``gone``, ``refused``, ``reused``, ``unproven`` or ``proven``, and the living members.
+
+    ``/proc`` is read one process after the other, so a member can fork behind
+    the reader and end before it is read.  ``gone`` therefore needs more than
+    one empty reading: the kernel says the group does not exist, or only
+    zombies are in it, and a SECOND reading finds nobody either.
+    """
+    pid, empty = record["pid"], 0
+    for _ in range(20):
+        processes = _scan()
+        if os.getpid() not in processes:
+            raise _ScanError("this process is not in its own scan")
+        if pid <= 1 or record["pgid"] != pid or record["sid"] != pid or pid in _own_groups(processes):
+            return "refused", []
+        leader = processes.get(pid)
+        if leader is not None and leader.start_ticks != record["start_ticks"]:
+            return "reused", []
+        every = [p for p in processes.values() if _belongs(record, p)]
+        members = [p for p in every if not p.zombie]
+        if members:
+            # A living leader with the recorded start time is the recorded shell,
+            # and its number names one group and one session.  Without it every
+            # member has to show the episode's own variable.
+            living = leader is not None and not leader.zombie
+            if not living and not all(_carries_episode(p.pid, record["episode_id"]) for p in members):
+                return "unproven", members
+            return "proven", members
+        # An existing group without anybody seen in it was read too late.
+        empty = empty + 1 if every or not _group_exists(record["pgid"]) else 0
+        if empty >= 2:
+            return "gone", []
+        time.sleep(0.01)
+    raise _ScanError("the group exists but nobody could be read in it")
+
+
+def _signal(record: dict[str, Any], members: Iterable[_Process], number: int) -> None:
+    """Signal exactly these processes; a refused signal is a doubt."""
+    for member in members:
+        try:
+            handle = os.pidfd_open(member.pid)
+        except ProcessLookupError:
+            continue
+        except OSError as exc:
+            raise _ScanError(f"a process could not be held ({type(exc).__name__})") from None
+        try:
+            # The number is only now fixed to one process: compare AFTER that.
+            now = _read_process(member.pid)
+            if now is None or now.start_ticks != member.start_ticks or not _belongs(record, now):
+                continue
+            signal.pidfd_send_signal(handle, number)
+        except ProcessLookupError:
+            continue
+        except OSError as exc:
+            raise _ScanError(f"a signal was refused ({type(exc).__name__})") from None
+        finally:
+            os.close(handle)
 
 
 def _end(record: dict[str, Any], grace_seconds: float, timeout_seconds: float) -> str:
     """End a proven group and read back; ``ended`` only when nobody is left."""
-    deadline = time.monotonic() + timeout_seconds
-    outcome = _identify(record)
-    while outcome == "proven":
-        kill_process_group(record["pgid"], grace_seconds=grace_seconds)
-        time.sleep(0.05)
-        outcome = _identify(record)
-        if outcome == "proven" and time.monotonic() >= deadline:
+    start = time.monotonic()
+    number = signal.SIGTERM
+    while True:
+        outcome, members = _survey(record)
+        if outcome == "gone":
+            return "ended"
+        elapsed = time.monotonic() - start
+        if outcome != "proven" or elapsed >= timeout_seconds:
             return "survived"
-    # The first call said "proven", so a later doubt means somebody is still there.
-    return "ended" if outcome == "gone" else "survived"
+        if number == signal.SIGTERM:
+            _signal(record, members, number)
+            number = 0
+        elif elapsed >= grace_seconds:
+            _signal(record, members, signal.SIGKILL)
+        time.sleep(0.02)
 
 
 def _settle_one(path: Path, run_id: str, boot_id: str | None, grace_seconds: float, timeout_seconds: float) -> dict[str, Any] | None:
@@ -367,6 +466,8 @@ def _settle_one(path: Path, run_id: str, boot_id: str | None, grace_seconds: flo
         return {"episode_id": path.stem, "pid": None, "pgid": None, "outcome": "invalid"}
     if record["state"] == "ended":
         return None
+    if record["state"] == "unclean":
+        return {"episode_id": record["episode_id"], "pid": record["pid"], "pgid": record["pgid"], "outcome": "unclean"}
     entry = {"episode_id": record["episode_id"], "pid": record["pid"], "pgid": record["pgid"]}
     try:
         if boot_id is None:
@@ -374,7 +475,7 @@ def _settle_one(path: Path, run_id: str, boot_id: str | None, grace_seconds: flo
         if record["boot_id"] != boot_id:
             outcome = "rebooted"
         else:
-            outcome = _identify(record)
+            outcome = _survey(record)[0]
             if outcome == "proven":
                 outcome = _end(record, grace_seconds, timeout_seconds)
     except _ScanError as exc:
@@ -394,8 +495,8 @@ def settle_lost_episodes(
 ) -> SettleReport:
     """Account for every episode of ``run_id`` that no worker closed; never raises for a bad record.
 
-    ``ok`` is False when one record is missing, invalid, refused, reused,
-    unproven, unreadable or survived: then the caller moves no record, asks no question
+    ``ok`` is False when the index is missing or one record is missing, invalid,
+    unclean, refused, reused, unproven, unreadable or survived: then the caller moves no record, asks no question
     that can start something, and starts no successor.  A missing directory is
     ``ok`` with the reason ``no registry``; what that means is the caller's call.
     """
@@ -403,15 +504,15 @@ def settle_lost_episodes(
     try:
         paths = sorted(p for p in root.iterdir() if p.name.endswith(".json") and not p.name.startswith("."))
     except FileNotFoundError:
-        return SettleReport(True, (), "no registry")
+        return SettleReport(True, (), NO_REGISTRY)
     except OSError as exc:
         return SettleReport(False, (), f"the registry is not readable ({type(exc).__name__})")
     try:
-        announced = (root / INDEX_NAME).read_text(encoding="ascii", errors="replace").split("\n")
-    except FileNotFoundError:
-        announced = []
+        header, *announced = (root / INDEX_NAME).read_text(encoding="ascii", errors="replace").split("\n")
     except OSError as exc:
         return SettleReport(False, (), f"the registry index is not readable ({type(exc).__name__})")
+    if header != INDEX_HEADER:
+        return SettleReport(False, (), "the registry index is not one")
     boot_id, present = _boot_id(), {path.stem for path in paths}
     settled = [_settle_one(path, run_id, boot_id, grace_seconds, timeout_seconds) for path in paths]
     settled += [
