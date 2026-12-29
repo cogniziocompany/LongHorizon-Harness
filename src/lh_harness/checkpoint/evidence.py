@@ -22,7 +22,7 @@ must hand out the wrapper only.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from typing import Any
 
 from .collection import AckReceipt, CollectionError, OccurrenceJournal
@@ -44,7 +44,9 @@ def _well_formed(deltas: Any) -> list[Any]:
     wrongly typed one has to be refused here.  An absent field still means
     unchanged, as T4.1 defines it.
     """
-    if isinstance(deltas, (str, bytes, Mapping)) or not isinstance(deltas, Iterable):
+    # A closed list, not a list of exclusions: any other iterable that happens
+    # to be empty (bytearray, a spent iterator) would read as a zero-delta chain.
+    if not isinstance(deltas, (list, tuple)):
         raise TypeError("deltas")
     items = list(deltas)
     for item in items:

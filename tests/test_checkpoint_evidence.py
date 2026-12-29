@@ -371,7 +371,8 @@ def test_i_wrong_shape_is_never_no_change(tmp_path, field, value):
     assert _snapshot(root) == before
 
 
-@pytest.mark.parametrize("deltas", ["", {}, b"", None, 0, False, [None], ["d"], [[]]])
+@pytest.mark.parametrize("deltas", ["", {}, b"", bytearray(), memoryview(b""), set(), frozenset(), range(0),
+                                    iter(()), {}.keys(), None, 0, False, [None], ["d"], [[]]])
 def test_j_wrong_container_is_never_an_empty_chain(tmp_path, deltas):
     base, journal, root = _base(), *_journal(tmp_path)
     journal.append(occ := _occ(base.digest))
