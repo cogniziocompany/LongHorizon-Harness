@@ -315,6 +315,9 @@ _NON_RETRYABLE_CAUSE_SIGNATURES = (
     "worker_cancelled",
     # per-task wall-clock limit (fc-H2): the run was stopped on purpose
     "time_limit",
+    # easybutt0n-493: a killed worker left a process behind that could not be
+    # proven or ended.  A successor would work beside it in the same workspace.
+    "lost_episode_unsettled",
     # pre-spawn agent refusal (easybutt0n-238 B): a role's agent has no
     # worker installed on this node.  A successor entry would hit the exact
     # same refusal on the same node, so the entry stays failed instead of

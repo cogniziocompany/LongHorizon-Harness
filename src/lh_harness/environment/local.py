@@ -21,6 +21,15 @@ from ..role_isolation import (
 )
 from ..supervisor.control_bus import _ensure_dir_fd_nofollow, _open_private_regular_at
 from ..trajectory_artifacts import StreamingTrajectoryArtifactWriter
+from ..utils.episode_registry import (
+    EPISODE_ID_ENV,
+    GATE_LINE,
+    EpisodeRegistryError,
+    end_record,
+    is_configured,
+    new_episode_id,
+    open_record,
+)
 from ..utils.process_group import (
     kill_process_group,
     signal_process_group,
@@ -103,6 +112,10 @@ def _open_trajectory_file(path: Path):
 
 
 class LocalEnvironment:
+    #: ``exec`` records every process durably when the episode registry is on
+    #: (easybutt0n-493); an environment without this can not be settled.
+    records_episodes = True
+
     def __init__(self, tmp_dir: str | None = None) -> None:
         # Library usage falls back to user-scoped scratch storage.
         self._tmp_dir = Path(tmp_dir).expanduser() if tmp_dir else Path(DEFAULT_TMP_DIR)
@@ -169,6 +182,11 @@ class LocalEnvironment:
         # Set when the watchdog's cleanup of the executor user failed, so the
         # stall result can carry it instead of reading as a clean kill.
         stall_cleanup_error: list[ExecutorIsolationCleanupError] = []
+        # easybutt0n-493 slice C: the episode record, made durable before the
+        # gate line is released and marked ended at every exit below.  When
+        # the registry is off (the default) it stays None and exec behaves
+        # byte for byte as before.
+        episode_record: dict | None = None
         try:
             # The Web bearer token protects the supervisor control plane.  An
             # embedded ``run --dashboard`` executes agent CLIs directly from
@@ -179,6 +197,7 @@ class LocalEnvironment:
             # the child then sees exactly the variables it was given, so an
             # environment built from scratch (the auditor's) cannot be
             # diluted by the parent's.
+            registry_on = is_configured()
             if child_env is None:
                 # Without an executor user the child used to inherit every
                 # control-plane credential but this token; a run printed the
@@ -187,10 +206,21 @@ class LocalEnvironment:
             else:
                 child_env = dict(child_env)
                 child_env.pop("LH_HARNESS_WEB_TOKEN", None)
+            # easybutt0n-493 slice C: with the registry on every role carries
+            # the episode id, and ONLY then -- the last change to child_env --
+            # so the settling function can prove a found member belongs to the
+            # record.  Registry off, child_env and the spawn are as before.
+            if registry_on:
+                child_env[EPISODE_ID_ENV] = new_episode_id()
+            # The gate line waits for the release newline on stdin before
+            # anything of the command runs, so the durable record always
+            # exists first.  Registry off, there is no stdin argument at all.
+            stdin_kwargs = {"stdin": asyncio.subprocess.PIPE} if registry_on else {}
             proc = await asyncio.create_subprocess_shell(
-                command,
+                command if not registry_on else f"{GATE_LINE}\n{command}",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **stdin_kwargs,
                 # Own session, so one killpg reaps the agent CLI and everything
                 # it spawned. It also detaches the child from our terminal, so
                 # Ctrl+C never reaches it, so every exit path below must kill it.
@@ -204,6 +234,32 @@ class LocalEnvironment:
                 **user_kwargs,
             )
             track_process_group(proc.pid)
+            if registry_on:
+                # The record must be durable BEFORE the gate opens: until the
+                # newline is written, nothing of the command has run.
+                try:
+                    episode_record = open_record(proc.pid, child_env[EPISODE_ID_ENV])
+                except EpisodeRegistryError:
+                    # Hold the gate closed WITHOUT the newline: the shell reads
+                    # end of file and exits 97 without running anything.
+                    with contextlib.suppress(OSError):
+                        proc.stdin.close()
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=5)
+                    except asyncio.TimeoutError:
+                        signal_process_group(proc.pid, signal.SIGTERM)
+                        await asyncio.wait_for(proc.wait(), timeout=5)
+                    raise
+                try:
+                    proc.stdin.write(b"\n")
+                    await proc.stdin.drain()
+                    proc.stdin.close()
+                except (ConnectionResetError, BrokenPipeError):
+                    # The shell exited before reading the release (exit 97):
+                    # the gate held, nothing of the command ran.
+                    raise EpisodeRegistryError(
+                        "the gated shell ended before the record could be released"
+                    ) from None
             # Always drain incrementally. Besides powering the live dashboard,
             # this leaves the bytes already received available if a timeout or
             # cancellation happens before the child exits normally.
@@ -261,6 +317,7 @@ class LocalEnvironment:
                 # The watchdog killed the child; _communicate_streaming saw EOF
                 # and is draining the tail.  Collect it before reporting.
                 await self._finish_io(io_task)
+                end_record(episode_record)  # slice C: the episode is ended, durable
                 # easybutt0n-415: stderr is persisted as the episode's error /
                 # stderr_tail; mask the assembled text (chunk-wise masking
                 # could split a value across a read boundary).
@@ -281,6 +338,7 @@ class LocalEnvironment:
                     duration_ms=int((time.monotonic() - start) * 1000),
                     termination_reason="stall",
                 )
+            end_record(episode_record)  # slice C: the episode is ended, durable
             return ExecResult(
                 stdout=bytes(stdout_chunks).decode("utf-8", errors="replace"),
                 stderr=mask_credentials(bytes(stderr_chunks).decode("utf-8", errors="replace")),
@@ -290,6 +348,7 @@ class LocalEnvironment:
         except asyncio.TimeoutError:
             cleanup_note = await self._terminate_note(proc, run_as)
             await self._finish_io(io_task)
+            end_record(episode_record)  # slice C: the episode is ended, durable
             captured_stderr = mask_credentials(
                 bytes(stderr_chunks).decode("utf-8", errors="replace")
             )
@@ -320,6 +379,7 @@ class LocalEnvironment:
                     exc.__context__ = exc.__context__ or cleanup_error
                     exc.add_note(f"{_ISOLATION_CLEANUP_MARKER}: {cleanup_error}")
             await self._finish_io(io_task)
+            end_record(episode_record)  # slice C: the episode is ended, durable
             raise
         finally:
             if proc is not None:

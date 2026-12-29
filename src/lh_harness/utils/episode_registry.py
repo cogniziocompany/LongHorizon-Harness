@@ -1,0 +1,424 @@
+"""Durable identity of role processes (easybutt0n-493, slice C, part 1).
+
+``LocalEnvironment.exec`` writes one JSON record per episode BEFORE any of the
+command may run, so the identity of a ``start_new_session=True`` shell
+survives the worker dying.  It carries pid/pgid/sid, start ticks (field 22 of
+``/proc/<pid>/stat``, read behind the last closing bracket as
+``supervisor/service.py`` does) and the boot id -- never command text,
+environment, or a path of a secret.
+
+``settle_lost_episodes`` is the other half: a resume calls it BEFORE it moves a
+record, asks a question or starts a successor.  It ends an open episode's group
+only when the group is PROVEN to be the recorded one, always through
+``kill_process_group`` in ``utils/process_group.py``, and reads back that no
+member is left.  Any doubt is ``ok=False`` and no signal.
+
+What this can NOT do: a process that left its group AND its session is not
+found; an effect that was already sent out can not be taken back; and it is no
+exactly-once guarantee for a free shell command.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+import time
+import uuid
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .process_group import kill_process_group
+
+logger = logging.getLogger(__name__)
+
+EPISODE_ID_ENV = "LH_HARNESS_EPISODE_ID"
+
+#: The gate prepended to a gated command: nothing runs before the release line
+#: arrives on the child's stdin; end of file without it ends the shell with
+#: exit 97 without running anything.
+GATE_LINE = "IFS= read -r _ || exit 97; exec </dev/null"
+
+
+#: One episode id per line, append-only, in the registry directory.
+INDEX_NAME = "index.txt"
+
+
+class EpisodeRegistryError(Exception):
+    """The episode record could not be made durable before the gate opened."""
+
+
+_lock = threading.Lock()
+_directory: Path | None = None
+_run_id: str | None = None
+
+
+def configure_episode_registry(directory: Path | None, run_id: str | None) -> None:
+    """Set this process's ONE registry setting; ``None`` switches it off.
+
+    Off is the default.  A string directory is accepted and stored as a
+    :class:`~pathlib.Path`; ``run_id`` is recorded verbatim, since a settle
+    matches records against it.
+    """
+    global _directory, _run_id
+    with _lock:
+        if directory is None:
+            _directory = None
+            _run_id = None
+        else:
+            _directory = Path(directory)
+            _run_id = run_id
+
+
+def is_configured() -> bool:
+    """True when the registry is on in this process."""
+    with _lock:
+        return _directory is not None
+
+
+def new_episode_id() -> str:
+    return uuid.uuid4().hex
+
+
+def _start_ticks(pid: int) -> str | None:
+    """Field 22 of ``/proc/<pid>/stat`` as text, or None when unreadable.
+
+    Read behind the LAST closing bracket, as ``service.py::_pid_start_identity``
+    does: the executable name may hold spaces and parentheses.  Field 22 is
+    index 19 of the fields after it.
+    """
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    closing = raw.rfind(")")
+    if closing < 0:
+        return None
+    fields = raw[closing + 2 :].split()
+    if len(fields) > 19 and fields[19]:
+        return fields[19]
+    return None
+
+
+def _boot_id() -> str | None:
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return None
+
+
+def durable_write_json(path: object, payload: dict) -> None:
+    """Make ``payload`` durable at ``path``; the seam the tests patch.
+
+    The control-bus atomic-write form: a temporary sibling in the target
+    directory is written and fsynced, moved over the destination with
+    ``os.replace``, and the directory is fsynced -- a killed writer leaves the
+    old record or nothing, never a partial one.
+    """
+    path = Path(path)
+    payload_bytes = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    fd = os.open(temporary, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            fd = None
+            handle.write(payload_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        temporary = None
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if temporary is not None:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+
+
+def _announce(directory: Path, episode_id: str) -> None:
+    """Append the id to the index, durable, BEFORE its record is written.
+
+    A record that is missing later is then a visible doubt and not silence.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    fd = os.open(directory / INDEX_NAME, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        os.write(fd, f"{episode_id}\n".encode("ascii"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def open_record(pid: int, episode_id: str) -> dict:
+    """Build the ``state=open`` record for ``pid`` and make it durable.
+
+    Durability IS the contract: the caller releases the gate only after this
+    returns.  A write that cannot become durable raises
+    :class:`EpisodeRegistryError`, which keeps the gate closed so nothing of
+    the command runs.
+    """
+    with _lock:
+        directory, run_id = _directory, _run_id
+    if directory is None:
+        raise RuntimeError("the episode registry is not configured")
+    try:
+        pgid, sid = os.getpgid(pid), os.getsid(pid)
+    except OSError as exc:
+        raise EpisodeRegistryError(f"cannot durably identify pid {pid}: it is gone") from exc
+    record = {
+        "version": 1,
+        "run_id": run_id,
+        "episode_id": episode_id,
+        "pid": pid,
+        "pgid": pgid,
+        "sid": sid,
+        "start_ticks": _start_ticks(pid),
+        "boot_id": _boot_id(),
+        "state": "open",
+        "opened_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if record["start_ticks"] is None or record["boot_id"] is None:
+        raise EpisodeRegistryError(
+            f"cannot durably identify pid {pid}: start ticks or boot id unreadable"
+        )
+    try:
+        _announce(directory, episode_id)
+        durable_write_json(directory / f"{episode_id}.json", record)
+    except Exception as exc:
+        raise EpisodeRegistryError(
+            f"the episode record for pid {pid} could not be made durable"
+        ) from exc
+    return record
+
+
+def end_record(record: dict | None) -> None:
+    """Make ``record`` durable with ``state=ended``; never raises.
+
+    A write failure is logged only and leaves the record ``open`` (the safe
+    side): a later settle treats an open record as possibly still live rather
+    than forgetting it.
+    """
+    if record is None:
+        return
+    try:
+        with _lock:
+            directory = _directory
+        if directory is None:
+            raise OSError("the episode registry is no longer configured")
+        ended = dict(record)
+        ended["state"] = "ended"
+        durable_write_json(directory / f"{ended['episode_id']}.json", ended)
+    except Exception as exc:  # noqa: BLE001 - logged by contract, never raised
+        logger.error("episode record could not be marked ended: %s", exc)
+
+
+# --------------------------------------------------------------------------
+# Settling what a killed worker left behind
+# --------------------------------------------------------------------------
+
+_RECORD_KEYS = frozenset(
+    {"version", "run_id", "episode_id", "pid", "pgid", "sid", "start_ticks", "boot_id", "state", "opened_at"}
+)
+#: Outcomes after which a successor may start.  Everything else is a doubt.
+_SETTLED = frozenset({"gone", "rebooted", "ended"})
+
+
+class _ScanError(Exception):
+    """``/proc`` could not be read completely; never the same as nobody there."""
+
+
+@dataclass(frozen=True)
+class SettleReport:
+    """``ok`` is True only when every open episode is settled."""
+
+    ok: bool
+    entries: tuple[dict[str, Any], ...]
+    reason: str
+
+
+@dataclass(frozen=True)
+class _Process:
+    pid: int
+    ppid: int
+    pgid: int
+    sid: int
+    start_ticks: str
+
+
+def _scan() -> dict[int, _Process]:
+    """Every process that is not a zombie, from one reading of ``/proc``."""
+    try:
+        names = os.listdir("/proc")
+    except OSError as exc:
+        raise _ScanError(f"/proc is not listable ({type(exc).__name__})") from None
+    found: dict[int, _Process] = {}
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            raw = Path(f"/proc/{name}/stat").read_text(encoding="utf-8", errors="replace")
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # it ended while the list was read
+        except OSError as exc:
+            raise _ScanError(f"a process is not readable ({type(exc).__name__})") from None
+        fields = raw[raw.rfind(")") + 2 :].split()
+        if len(fields) < 20:
+            raise _ScanError("a process entry is incomplete")
+        if fields[0] not in ("Z", "X"):
+            found[int(name)] = _Process(int(name), int(fields[1]), int(fields[2]), int(fields[3]), fields[19])
+    return found
+
+
+def _parse(path: Path, run_id: str) -> dict[str, Any] | None:
+    """The record, or None when anything at all about it is not as written."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(record, dict) or set(record) != _RECORD_KEYS:
+        return None
+    if type(record["version"]) is not int or record["version"] != 1:
+        return None
+    if any(type(record[key]) is not int for key in ("pid", "pgid", "sid")):
+        return None
+    if any(not isinstance(record[key], str) or not record[key] for key in ("episode_id", "start_ticks", "boot_id", "opened_at")):
+        return None
+    if record["state"] not in ("open", "ended") or not record["start_ticks"].isdigit():
+        return None
+    if record["run_id"] != run_id or record["episode_id"] != path.stem:
+        return None
+    return record
+
+
+def _own_groups(processes: dict[int, _Process]) -> set[int]:
+    """Groups and sessions of this process and of every ancestor."""
+    own, pid = {0, 1}, os.getpid()
+    while pid in processes:
+        own.update((processes[pid].pgid, processes[pid].sid))
+        if processes[pid].ppid == pid:
+            break
+        pid = processes[pid].ppid
+    return own
+
+
+def _carries_episode(pid: int, episode_id: str) -> bool:
+    """Whether ``pid`` holds exactly this episode's variable; unreadable is no."""
+    try:
+        block = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return False
+    return f"{EPISODE_ID_ENV}={episode_id}".encode() in block.split(b"\0")
+
+
+def _members(record: dict[str, Any], processes: Iterable[_Process]) -> list[_Process]:
+    return [p for p in processes if p.pgid == record["pgid"] or p.sid == record["sid"]]
+
+
+def _identify(record: dict[str, Any]) -> str:
+    """``gone``, ``refused``, ``reused``, ``unproven`` or ``proven``, from one fresh scan."""
+    pid, processes = record["pid"], _scan()
+    if os.getpid() not in processes:
+        raise _ScanError("this process is not in its own scan")
+    if pid <= 1 or record["pgid"] != pid or record["sid"] != pid or pid in _own_groups(processes):
+        return "refused"
+    leader = processes.get(pid)
+    if leader is not None and leader.start_ticks != record["start_ticks"]:
+        return "reused"
+    members = _members(record, processes.values())
+    if not members:
+        return "gone"
+    # A living leader with the recorded start time is the recorded shell, and its
+    # number names one group and one session.  Without the leader every member
+    # has to show the episode's own variable.
+    if leader is None and not all(_carries_episode(p.pid, record["episode_id"]) for p in members):
+        return "unproven"
+    return "proven"
+
+
+def _end(record: dict[str, Any], grace_seconds: float, timeout_seconds: float) -> str:
+    """End a proven group and read back; ``ended`` only when nobody is left."""
+    deadline = time.monotonic() + timeout_seconds
+    outcome = _identify(record)
+    while outcome == "proven":
+        kill_process_group(record["pgid"], grace_seconds=grace_seconds)
+        time.sleep(0.05)
+        outcome = _identify(record)
+        if outcome == "proven" and time.monotonic() >= deadline:
+            return "survived"
+    # The first call said "proven", so a later doubt means somebody is still there.
+    return "ended" if outcome == "gone" else "survived"
+
+
+def _settle_one(path: Path, run_id: str, boot_id: str | None, grace_seconds: float, timeout_seconds: float) -> dict[str, Any] | None:
+    record = _parse(path, run_id)
+    if record is None:
+        return {"episode_id": path.stem, "pid": None, "pgid": None, "outcome": "invalid"}
+    if record["state"] == "ended":
+        return None
+    entry = {"episode_id": record["episode_id"], "pid": record["pid"], "pgid": record["pgid"]}
+    try:
+        if boot_id is None:
+            raise _ScanError("the boot id is not readable")
+        if record["boot_id"] != boot_id:
+            outcome = "rebooted"
+        else:
+            outcome = _identify(record)
+            if outcome == "proven":
+                outcome = _end(record, grace_seconds, timeout_seconds)
+    except _ScanError as exc:
+        return {**entry, "outcome": "unreadable", "detail": str(exc)}
+    if outcome in _SETTLED:
+        try:
+            durable_write_json(path, {**record, "state": "ended"})
+        except OSError as exc:
+            # The group is gone, only the note of it is not durable: the next
+            # settle finds nobody and writes it again.
+            logger.error("a settled episode record could not be marked ended: %s", type(exc).__name__)
+    return {**entry, "outcome": outcome}
+
+
+def settle_lost_episodes(
+    directory: Path | str, run_id: str, *, grace_seconds: float = 2.0, timeout_seconds: float = 10.0
+) -> SettleReport:
+    """Account for every episode of ``run_id`` that no worker closed; never raises for a bad record.
+
+    ``ok`` is False when one record is missing, invalid, refused, reused,
+    unproven, unreadable or survived: then the caller moves no record, asks no question
+    that can start something, and starts no successor.  A missing directory is
+    ``ok`` with the reason ``no registry``; what that means is the caller's call.
+    """
+    root = Path(directory)
+    try:
+        paths = sorted(p for p in root.iterdir() if p.name.endswith(".json") and not p.name.startswith("."))
+    except FileNotFoundError:
+        return SettleReport(True, (), "no registry")
+    except OSError as exc:
+        return SettleReport(False, (), f"the registry is not readable ({type(exc).__name__})")
+    try:
+        announced = (root / INDEX_NAME).read_text(encoding="ascii", errors="replace").split("\n")
+    except FileNotFoundError:
+        announced = []
+    except OSError as exc:
+        return SettleReport(False, (), f"the registry index is not readable ({type(exc).__name__})")
+    boot_id, present = _boot_id(), {path.stem for path in paths}
+    settled = [_settle_one(path, run_id, boot_id, grace_seconds, timeout_seconds) for path in paths]
+    settled += [
+        {"episode_id": name[:64], "pid": None, "pgid": None, "outcome": "missing"}
+        for name in dict.fromkeys(announced) if name and name not in present
+    ]
+    entries = tuple(entry for entry in settled if entry is not None)
+    doubts = [entry for entry in entries if entry["outcome"] not in _SETTLED]
+    reason = "; ".join(f"{entry['episode_id']} {entry['outcome']}" for entry in doubts)
+    return SettleReport(not doubts, entries, reason or "settled")
