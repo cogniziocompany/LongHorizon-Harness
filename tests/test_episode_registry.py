@@ -389,7 +389,8 @@ def _write_records(directory: Path, records: list) -> list[str]:
     """Write one JSON record per episode id into a fresh directory."""
     directory.mkdir()
     lines = [reg.INDEX_HEADER, *(record["episode_id"] for record in records), ""]
-    (directory / reg.INDEX_NAME).write_text("\n".join(lines))
+    for path in reg._indexes(directory):
+        path.write_text("\n".join(lines))
     for record in records:
         (directory / f"{record['episode_id']}.json").write_text(json.dumps(record))
     return [record["episode_id"] for record in records]
@@ -616,6 +617,28 @@ def test_l2_births_during_the_reading_are_never_gone(tmp_path: Path, monkeypatch
         report = _settle(tmp_path / "l2", "r")
         assert not hidden and _find_entry(report, episode)["outcome"] == "unproven" and not report.ok
         assert _proc_state(child) not in (None, "Z")
+
+
+@pytest.mark.parametrize("copy", [0, 1])
+@pytest.mark.parametrize("loss", ["gone", "header only", "empty"])
+def test_l4_one_lost_copy_of_the_index_is_seen(tmp_path: Path, copy: int, loss: str) -> None:
+    directory = tmp_path / "l4"
+    with _group("sleep 30") as proc:
+        [episode] = _write_records(directory, [_record("a" * 32, "r", proc.pid, proc.pid, proc.pid, _ticks(proc.pid))])
+        (directory / f"{episode}.json").unlink()
+        path = reg._indexes(directory)[copy]
+        if loss == "gone":
+            path.unlink()
+        else:
+            path.write_text(reg.INDEX_HEADER + "\n" if loss == "header only" else "")
+        assert not _settle(directory, "r").ok and proc.poll() is None
+
+
+def test_l5_nothing_announced_is_settled(tmp_path: Path) -> None:
+    """The worker died before its first command: the gate never opened."""
+    reg.configure_episode_registry(tmp_path / "l5", "r")
+    reg.configure_episode_registry(None, None)
+    assert _settle(tmp_path / "l5", "r").ok
 
 
 def test_l3_a_group_of_zombies_only_is_gone_and_endless_births_are_a_doubt(monkeypatch) -> None:

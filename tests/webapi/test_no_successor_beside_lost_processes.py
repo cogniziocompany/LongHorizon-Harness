@@ -129,6 +129,20 @@ def test_a_living_or_unknown_worker_keeps_its_processes(tmp_path: Path, lost_she
     assert lost_shell.alive()
 
 
+@pytest.mark.parametrize("error, doubt", [(PermissionError, True), (FileNotFoundError, False), (ProcessLookupError, False)])
+def test_an_unreadable_process_is_a_doubt_and_an_ended_one_is_not(tmp_path: Path, lost_shell, monkeypatch, error, doubt: bool) -> None:
+    lost_shell(tmp_path, "run", proven=True)
+    real = Path.read_bytes
+
+    def read_bytes(self):
+        if self.name == "cmdline":
+            raise error("no")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    assert bool(successor_doubt(tmp_path, "run")) is doubt and lost_shell.alive() is doubt
+
+
 def test_an_owed_retry_waits_when_nobody_knows_whether_the_worker_lives(env, lost_shell, monkeypatch) -> None:  # noqa: F811
     root, store, supervisor_, launcher, launched = _failed(env)
     lost_shell(root, launched.run_id, proven=True)

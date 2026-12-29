@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from .utils.episode_registry import NO_REGISTRY, opened_since, settle_lost_episodes
+from .utils.episode_registry import NO_REGISTRY, settle_lost_episodes
 
 #: The one word of the refusal.  The launcher's non-retryable list carries it.
 LOST_EPISODE_UNSETTLED = "lost_episode_unsettled"
@@ -45,14 +45,12 @@ def settle_lost_processes(role_dir: Path, run_id: str) -> tuple[list[dict[str, A
     registry, so a missing one is a doubt.  ``False``: an environment without
     local processes, nothing to end.  No answer at all: an older build, and
     then an executor that never reported its end is a doubt, because nothing
-    can prove that its process is gone.  And with a registry, an executor that
-    never reported its end needs a record opened after it started: an index
-    without one was rebuilt, or the worker died before the first announcement.
+    can prove that its process is gone.  With a registry, an executor without
+    any announcement is no doubt: its gate never opened, so nothing ran.
     """
 
     kept: Any = None
     executor_open = False
-    executor_since: Any = None
     try:
         events = _events(role_dir / "events.jsonl")
     except OSError as exc:
@@ -62,7 +60,7 @@ def settle_lost_processes(role_dir: Path, run_id: str) -> tuple[list[dict[str, A
         if name == "role_harness_start":
             kept, executor_open = event.get("episode_registry"), False
         elif name in ("executor_role_start", "executor_role_done"):
-            executor_open, executor_since = name == "executor_role_start", event.get("ts")
+            executor_open = name == "executor_role_start"
     report = settle_lost_episodes(role_dir / REGISTRY_DIR, run_id)
     entries = [dict(entry) for entry in report.entries]
     if not report.ok:
@@ -71,21 +69,20 @@ def settle_lost_processes(role_dir: Path, run_id: str) -> tuple[list[dict[str, A
         return entries, "the registry of the lost worker is missing"
     if report.reason == NO_REGISTRY and kept is not False and executor_open:
         return entries, "the lost worker ran an older build that kept no registry of its processes"
-    if kept is True and executor_open:
-        known = isinstance(executor_since, (int, float)) and not isinstance(executor_since, bool)
-        if not known or not opened_since(role_dir / REGISTRY_DIR, run_id, executor_since):
-            return entries, "the lost executor has no record in the registry"
     return entries, ""
 
 
 def _worker_process_seen(run_id: str) -> bool:
-    """Whether some process was started as the worker of exactly this run."""
+    """Whether some process was started as the worker of exactly this run.
+
+    A process that ended meanwhile is no worker; one that can not be read raises.
+    """
     wanted = f"--run-id={run_id}".encode()
     for name in os.listdir("/proc"):
         if name.isdigit():
             try:
                 arguments = Path(f"/proc/{name}/cmdline").read_bytes().split(b"\0")
-            except OSError:
+            except (FileNotFoundError, ProcessLookupError):
                 continue
             if wanted in arguments:
                 return True

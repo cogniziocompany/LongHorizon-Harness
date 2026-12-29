@@ -161,35 +161,59 @@ def _sync_directory(directory: Path) -> None:
         os.close(fd)
 
 
+def _indexes(directory: Path) -> tuple[Path, Path]:
+    """The two copies of the index: beside the registry, and in it.
+
+    One of them lost, cut or rebuilt is seen by the other.
+    """
+    return directory.with_name(f"{directory.name}.index"), directory / INDEX_NAME
+
+
 def _start_index(directory: Path) -> None:
-    """Create directory and index, durable; an existing index is left alone."""
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / INDEX_NAME
-    if path.exists():
-        return
-    temporary = directory / f".{INDEX_NAME}.{uuid.uuid4().hex}.tmp"
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), 0o600)
-    try:
-        os.write(fd, f"{INDEX_HEADER}\n".encode("ascii"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(temporary, path)
-    _sync_directory(directory)
+    """Create directory and both indexes, durable; an existing index is left alone."""
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    for path in _indexes(directory):
+        path.parent.mkdir(exist_ok=True)
+        if path.exists():
+            continue
+        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), 0o600)
+        try:
+            os.write(fd, f"{INDEX_HEADER}\n".encode("ascii"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temporary, path)
+        _sync_directory(path.parent)
     _sync_directory(directory.parent)
 
 
 def _announce(directory: Path, episode_id: str) -> None:
-    """Append the id to the index, durable, BEFORE its record is written.
+    """Append the id to both indexes, durable, BEFORE its record is written.
 
     A record that is missing later is then a visible doubt and not silence.
     """
-    fd = os.open(directory / INDEX_NAME, os.O_WRONLY | os.O_APPEND | getattr(os, "O_CLOEXEC", 0))
-    try:
-        os.write(fd, f"{episode_id}\n".encode("ascii"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    for path in _indexes(directory):
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | getattr(os, "O_CLOEXEC", 0))
+        try:
+            os.write(fd, f"{episode_id}\n".encode("ascii"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _announced(directory: Path) -> list[str]:
+    """Every id either copy names; a copy that is not one raises ``_ScanError``."""
+    names: dict[str, None] = {}
+    for path in _indexes(directory):
+        try:
+            header, *lines = path.read_text(encoding="ascii", errors="replace").split("\n")
+        except OSError as exc:
+            raise _ScanError(f"the registry index is not readable ({type(exc).__name__})") from None
+        if header != INDEX_HEADER:
+            raise _ScanError("the registry index is not one")
+        names.update(dict.fromkeys(line for line in lines if line))
+    return list(names)
 
 
 def open_record(pid: int, episode_id: str) -> dict:
@@ -516,7 +540,7 @@ def settle_lost_episodes(
 ) -> SettleReport:
     """Account for every episode of ``run_id`` that no worker closed; never raises for a bad record.
 
-    ``ok`` is False when the index is missing or one record is missing, invalid,
+    ``ok`` is False when a copy of the index is missing or one record is missing, invalid,
     unclean, refused, reused, unproven, unreadable or survived: then the caller moves no record, asks no question
     that can start something, and starts no successor.  A missing directory is
     ``ok`` with the reason ``no registry``; what that means is the caller's call.
@@ -525,34 +549,22 @@ def settle_lost_episodes(
     try:
         paths = sorted(p for p in root.iterdir() if p.name.endswith(".json") and not p.name.startswith("."))
     except FileNotFoundError:
+        if _indexes(root)[0].exists():
+            return SettleReport(False, (), "the registry is gone, its index beside it is not")
         return SettleReport(True, (), NO_REGISTRY)
     except OSError as exc:
         return SettleReport(False, (), f"the registry is not readable ({type(exc).__name__})")
     try:
-        header, *announced = (root / INDEX_NAME).read_text(encoding="ascii", errors="replace").split("\n")
-    except OSError as exc:
-        return SettleReport(False, (), f"the registry index is not readable ({type(exc).__name__})")
-    if header != INDEX_HEADER:
-        return SettleReport(False, (), "the registry index is not one")
+        announced = _announced(root)
+    except _ScanError as exc:
+        return SettleReport(False, (), str(exc))
     boot_id, present = _boot_id(), {path.stem for path in paths}
     settled = [_settle_one(path, run_id, boot_id, grace_seconds, timeout_seconds) for path in paths]
     settled += [
         {"episode_id": name[:64], "pid": None, "pgid": None, "outcome": "missing"}
-        for name in dict.fromkeys(announced) if name and name not in present
+        for name in announced if name not in present
     ]
     entries = tuple(entry for entry in settled if entry is not None)
     doubts = [entry for entry in entries if entry["outcome"] not in _SETTLED]
     reason = "; ".join(f"{entry['episode_id']} {entry['outcome']}" for entry in doubts)
     return SettleReport(not doubts, entries, reason or "settled")
-
-
-def opened_since(directory: Path | str, run_id: str, moment: float) -> bool:
-    """Whether a valid record of ``run_id`` was opened at ``moment`` (epoch seconds) or later."""
-    for path in Path(directory).glob("*.json"):
-        record = _parse(path, run_id)
-        try:
-            if record is not None and datetime.fromisoformat(record["opened_at"]).timestamp() >= moment:
-                return True
-        except ValueError:
-            continue
-    return False
