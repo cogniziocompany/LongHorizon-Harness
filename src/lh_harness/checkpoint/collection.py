@@ -17,6 +17,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..supervisor.control_bus import _append_jsonl
+from .manifest import document_digest
+
 __all__ = ["AckReceipt", "CollectionError", "CollectionReceipt", "OccurrenceJournal"]
 
 
@@ -217,7 +220,11 @@ class OccurrenceJournal:
             digest = record["digest"]
             if not isinstance(digest, str) or _DIGEST.fullmatch(digest) is None:
                 raise CollectionError("occurrence record digest is malformed")
-            # The self-digest is recomputed and compared in the next F1 slice.
+            recomputed = document_digest(validated)
+            if recomputed != digest:
+                raise CollectionError(
+                    "stored occurrence record digest does not match its content"
+                )
             validated["digest"] = digest
             if validated["occurrence_id"] in seen_ids:
                 raise CollectionError("duplicate occurrence_id in journal")
@@ -241,16 +248,70 @@ class OccurrenceJournal:
         return [{field: record[field] for field in fields} for record in ordered]
 
     def append(self, occurrence: Mapping[str, Any]) -> CollectionReceipt:
-        """Validate one occurrence before any write.
+        """Validate one occurrence, then durably journal it.
 
-        The durable write (the canonical self-digested record under
-        ``occurrences.jsonl``) lands in the next F1 slice; until then a
-        fully valid occurrence is refused rather than dropped.
+        The stored record is the five reference fields plus its self
+        ``digest`` (``document_digest`` over the fields, so the digest
+        excludes itself).  A retry of an already stored record with the
+        identical digest is ``existing`` and changes no file; reusing an
+        id or sequence with different content is a ``conflict`` that
+        quarantines the offered record and never overwrites the original;
+        a new record at the ``max_pending`` capacity is ``backpressure``
+        and writes nothing.  The journal stores references only: it never
+        inlines content and never claims a reference was fetched.
         """
         validated = _validate_occurrence(occurrence)
-        raise CollectionError(
-            f"occurrence {validated['occurrence_id']!r} cannot be written yet: "
-            "the F1 durable write path lands in the next slice"
+        record_digest = document_digest(validated)
+        records = self._read_records()
+        by_id = {record["occurrence_id"]: record for record in records}
+        by_sequence = {record["sequence"]: record for record in records}
+        stored_by_id = by_id.get(validated["occurrence_id"])
+        stored_by_seq = by_sequence.get(validated["sequence"])
+        if stored_by_id is not None or stored_by_seq is not None:
+            stored = stored_by_id if stored_by_id is not None else stored_by_seq
+            if stored["digest"] == record_digest:
+                return CollectionReceipt(
+                    "existing",
+                    validated["occurrence_id"],
+                    record_digest,
+                    self.cursor,
+                )
+            reason = (
+                "occurrence_id reuse with different content"
+                if stored_by_id is not None
+                else "sequence reuse with different content"
+            )
+            _append_jsonl(
+                self.root / "quarantine.jsonl",
+                {
+                    "reason": reason,
+                    "occurrence_id": validated["occurrence_id"],
+                    "stored_digest": stored["digest"],
+                    "offered": {**validated, "digest": record_digest},
+                },
+            )
+            return CollectionReceipt(
+                "conflict",
+                validated["occurrence_id"],
+                record_digest,
+                self.cursor,
+            )
+        unacknowledged = sum(
+            1 for record in records if record["sequence"] > self.cursor
+        )
+        if unacknowledged >= self.max_pending:
+            return CollectionReceipt(
+                "backpressure",
+                validated["occurrence_id"],
+                record_digest,
+                self.cursor,
+            )
+        _append_jsonl(
+            self.root / "occurrences.jsonl",
+            {**validated, "digest": record_digest},
+        )
+        return CollectionReceipt(
+            "appended", validated["occurrence_id"], record_digest, self.cursor
         )
 
     def acknowledge(self, occurrence_id: str, record_digest: str) -> AckReceipt:
