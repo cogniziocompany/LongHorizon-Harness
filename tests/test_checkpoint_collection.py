@@ -644,6 +644,27 @@ def test_n_non_regular_journal_component_refused(tmp_path, name, kind):
         _OJ(tmp_path)  # refused before any content is read
 
 
+@pytest.mark.parametrize("kind", ["symlink", "dangling", "folder"])
+def test_n_ack_component_swapped_before_acknowledge_refused(tmp_path, kind):
+    _AR, CollectionError, _CR, OccurrenceJournal = _api()
+    root = tmp_path / "root"
+    root.mkdir()
+    journal = OccurrenceJournal(root)
+    digest = journal.append(_occ()).record_digest
+    ack, target = root / "ack.json", tmp_path / "outside"
+    if kind == "folder":
+        ack.mkdir()
+    else:
+        if kind == "symlink":
+            target.write_bytes(b"not yours")
+        ack.symlink_to(target)
+    with pytest.raises(CollectionError):
+        journal.acknowledge(_occ()["occurrence_id"], digest)
+    assert journal.cursor == 0
+    assert ack.is_dir() if kind == "folder" else ack.is_symlink()
+    assert _raw(target) == (b"not yours" if kind == "symlink" else None)
+
+
 # --------------------------------------------------------------------------
 # (o) mapping keys: anything but a string key is CollectionError
 # --------------------------------------------------------------------------

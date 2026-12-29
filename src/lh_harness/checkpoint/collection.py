@@ -361,6 +361,7 @@ class OccurrenceJournal:
         is replaced atomically on every forward acknowledgement, file first,
         then the cursor; an exact repeat is idempotent with ``repeated=True``.
         """
+        self._guard_component("ack.json")
         records = self._read_records()
         conflict_ids, conflict_sequences = self._conflict_marks()
         target_sequence = self.cursor + 1
