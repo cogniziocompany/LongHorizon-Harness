@@ -156,6 +156,9 @@ class OccurrenceJournal:
             raise CollectionError("max_pending must be an int from 1 to 10000")
         self.max_pending = max_pending
         self.cursor = self._load_cursor()
+        # Construction is a reload: a corrupted journal must fail closed
+        # here, before any caller can trust the cursor or append on top.
+        self._read_records()
 
     def _load_cursor(self) -> int:
         """Reload the durable cursor; fail closed on anything malformed."""
@@ -253,12 +256,13 @@ class OccurrenceJournal:
         The stored record is the five reference fields plus its self
         ``digest`` (``document_digest`` over the fields, so the digest
         excludes itself).  A retry of an already stored record with the
-        identical digest is ``existing`` and changes no file; reusing an
-        id or sequence with different content is a ``conflict`` that
-        quarantines the offered record and never overwrites the original;
-        a new record at the ``max_pending`` capacity is ``backpressure``
-        and writes nothing.  The journal stores references only: it never
-        inlines content and never claims a reference was fetched.
+        identical ``content_digest`` is ``existing`` and changes no file;
+        reusing an id or sequence with different content is a ``conflict``
+        that quarantines the offered record and never overwrites the
+        original; a new record at the ``max_pending`` capacity is
+        ``backpressure`` and writes nothing.  The journal stores
+        references only: it never inlines content and never claims a
+        reference was fetched or restored.
         """
         validated = _validate_occurrence(occurrence)
         record_digest = document_digest(validated)
@@ -269,11 +273,11 @@ class OccurrenceJournal:
         stored_by_seq = by_sequence.get(validated["sequence"])
         if stored_by_id is not None or stored_by_seq is not None:
             stored = stored_by_id if stored_by_id is not None else stored_by_seq
-            if stored["digest"] == record_digest:
+            if stored["content_digest"] == validated["content_digest"]:
                 return CollectionReceipt(
                     "existing",
                     validated["occurrence_id"],
-                    record_digest,
+                    validated["content_digest"],
                     self.cursor,
                 )
             reason = (
@@ -286,14 +290,14 @@ class OccurrenceJournal:
                 {
                     "reason": reason,
                     "occurrence_id": validated["occurrence_id"],
-                    "stored_digest": stored["digest"],
+                    "stored_digest": stored["content_digest"],
                     "offered": {**validated, "digest": record_digest},
                 },
             )
             return CollectionReceipt(
                 "conflict",
                 validated["occurrence_id"],
-                record_digest,
+                validated["content_digest"],
                 self.cursor,
             )
         unacknowledged = sum(
@@ -303,7 +307,7 @@ class OccurrenceJournal:
             return CollectionReceipt(
                 "backpressure",
                 validated["occurrence_id"],
-                record_digest,
+                validated["content_digest"],
                 self.cursor,
             )
         _append_jsonl(
@@ -311,7 +315,10 @@ class OccurrenceJournal:
             {**validated, "digest": record_digest},
         )
         return CollectionReceipt(
-            "appended", validated["occurrence_id"], record_digest, self.cursor
+            "appended",
+            validated["occurrence_id"],
+            validated["content_digest"],
+            self.cursor,
         )
 
     def acknowledge(self, occurrence_id: str, record_digest: str) -> AckReceipt:
