@@ -5,7 +5,12 @@ green once points 1-19 land in ``src/lh_harness/effect_lease.py``:
 
 * case a pins the four defects measured on main (D1-D4) of
   ``record_action``;
-* cases b and c pin the argument-digest replay / conflict contract.
+* cases b and c pin the argument-digest replay / conflict contract;
+* case e pins every refused value of point 5 of the build, as
+  arguments and as a receipt, with no marker in the error chain and no
+  database change;
+* case f pins the depth bound (64 allowed, 65 refused), the flat long
+  list, and six distinct digests for None/False/0/""/[]/{}.
 
 On the base, ``record_action`` has no ``arguments`` keyword and
 ``effect_lease`` exposes neither ``ActionConflict`` nor
@@ -20,6 +25,7 @@ used.
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import threading
 import uuid
@@ -299,3 +305,143 @@ def test_c_tuple_and_list_share_one_digest(tmp_path: Path) -> None:
     )
     assert second == first
     assert _count(store, aid) == 1
+
+
+# ============================================================== case e --
+# Every value the point-5 walk refuses, exercised both as arguments (via
+# ``argument_digest``) and as a receipt (via the shared walk/check
+# ``_check_receipt`` that point 10 will wire into ``record_action`` in
+# round 3).  Each refusal must raise ``UnreadableArguments`` (reason
+# unreadable_arguments, code 400); the marker text appears neither in str
+# nor anywhere in the whole error chain; the database file keeps exactly
+# the same bytes because the refusal precedes the store being opened.
+# Where a value can carry a payload, the marker rides inside the value;
+# where it cannot (a lock, a generator, NaN, ...) the case name is the
+# marker, which proves no repr of the value is echoed either.
+
+
+def _nested(depth: int, leaf: str = "L") -> dict[str, object]:
+    """``depth`` nested mappings; the outermost mapping is depth 1."""
+    value: object = {"leaf": leaf}
+    for _ in range(depth - 1):
+        value = {"next": value}
+    return value  # type: ignore[return-value]
+
+
+def _raising_mapping() -> dict[str, object]:
+    class _RM(dict):
+        def items(self):  # type: ignore[no-untyped-def]
+            raise KeyError("E_RAISE")
+
+    m: dict[str, object] = _RM()
+    m["k"] = 1
+    return m
+
+
+def _cycle() -> dict[str, object]:
+    holder: dict[str, object] = {}
+    holder["E_CYCLE"] = holder
+    return holder
+
+
+def _spent_iterator() -> Any:
+    it = iter([1])
+    next(it)
+    return it
+
+
+# name -> (marker, factory).  The marker is embedded in the value when the
+# value can hold a string payload; otherwise it is the case name.
+_REFUSED_CASES: dict[str, tuple[str, Any]] = {
+    "lock": ("E_LOCK", threading.Lock),
+    "generator": ("E_GENERATOR", lambda: (x for x in [1])),
+    "spent-iterator": ("E_SPENT", _spent_iterator),
+    "set": ("E_SET", lambda: {"E_SET"}),
+    "bytes": ("E_BYTES", lambda: b"E_BYTES"),
+    "cycle": ("E_CYCLE", _cycle),
+    "depth-65": ("E_DEEP", lambda: _nested(65, leaf="E_DEEP")),
+    "non-str-key": ("E_KEY", lambda: {1: "E_KEY"}),
+    "nan": ("E_NAN", lambda: float("nan")),
+    "infinity": ("E_INFINITY", lambda: float("inf")),
+    "raising-mapping": ("E_RAISE", _raising_mapping),
+    "lone-surrogate": ("E_SURR", lambda: "E_SURR-\ud800"),
+}
+
+
+def _error_chain(exc: BaseException) -> list[BaseException]:
+    """The exception plus everything reachable through __cause__ and
+    __context__, without revisiting."""
+    seen: set[int] = set()
+    chain: list[BaseException] = []
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(cur)
+        cur = cur.__cause__ or cur.__context__
+    return chain
+
+
+def _assert_refused(fn: Any, value: Any, marker: str) -> None:
+    try:
+        fn(value)
+    except effect_lease.UnreadableArguments as exc:
+        assert exc.reason == "unreadable_arguments"
+        assert exc.code == 400
+        # The message names no value and nothing of the caller rides
+        # along: the marker appears neither in str nor in the whole chain,
+        # and no __cause__/__context__ may be set at all.
+        assert exc.__cause__ is None
+        assert exc.__context__ is None
+        for member in _error_chain(exc):
+            assert marker not in str(member)
+    else:
+        pytest.fail(f"{fn.__name__} accepted a refused value")
+
+
+@pytest.mark.parametrize("name", sorted(_REFUSED_CASES))
+def test_e_refused_value(tmp_path: Path, name: str) -> None:
+    marker, make = _REFUSED_CASES[name]
+    store = _store(tmp_path)
+    before = Path(store.path).read_bytes()
+
+    value = make()
+    # As arguments, through the public entry point.
+    _assert_refused(effect_lease.argument_digest, value, marker)
+    # As a receipt, at the shared walk/check level that point 10 will wire
+    # into record_action in round 3 (record_action itself is unchanged).
+    _assert_refused(effect_lease._check_receipt, value, marker)
+
+    # Both refusals precede the store being opened: no byte changes.
+    assert Path(store.path).read_bytes() == before
+
+
+# ============================================================== case f --
+# The depth bound, the flat long list, and six distinct scalar digests.
+
+
+def test_f_depth_64_allowed_65_refused() -> None:
+    assert len(effect_lease.argument_digest(_nested(64))) == 64
+    with pytest.raises(effect_lease.UnreadableArguments):
+        effect_lease.argument_digest(_nested(65))
+
+
+def test_f_flat_long_list_allowed() -> None:
+    assert len(effect_lease.argument_digest(list(range(100000)))) == 64
+
+
+def test_f_six_scalars_six_digests() -> None:
+    values = [None, False, 0, "", [], {}]
+    digests = [effect_lease.argument_digest(v) for v in values]
+    assert len(set(digests)) == 6
+    assert all(len(d) == 64 and d == d.lower() for d in digests)
+    # 1 / 1.0 / True stay three different digests, too (point 4).
+    trio = [effect_lease.argument_digest(v) for v in (1, 1.0, True)]
+    assert len(set(trio)) == 3
+
+
+def test_f_finite_floats_allowed_non_finite_refused() -> None:
+    assert len(effect_lease.argument_digest(1.5)) == 64
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        assert math.isnan(bad) or math.isinf(bad)
+        with pytest.raises(effect_lease.UnreadableArguments):
+            effect_lease.argument_digest(bad)

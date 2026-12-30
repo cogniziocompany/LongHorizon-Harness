@@ -25,14 +25,17 @@ JSON-RPC, or HTTP.  Tests inject a path; the wire layer injects a
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Mapping as _MappingABC
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
@@ -59,6 +62,11 @@ _REASON_MAX = 128
 OUTCOMES: frozenset[str] = frozenset({"done", "failed"})
 OUTCOME_UNKNOWN = "unknown"
 _OUTCOME_REASON_MAX = 200  # the short reason, kept on the same row
+
+# Nesting bound for argument digests: the outermost value is depth 1 and
+# every contained mapping, list or tuple adds one.  64 nested containers
+# are allowed; a 65th is refused before the store is opened.
+_ARGUMENT_DEPTH_MAX = 64
 
 LEASE_DB_SUFFIX = ".lease.db"
 
@@ -196,6 +204,34 @@ class EvidenceRequired(LeaseError):
             f"takeover of family {family!r} for reason {reason!r} requires evidence",
             family=family,
             reason=reason,
+        )
+
+
+class ActionConflict(LeaseError):
+    """An action id was recorded before with a DIFFERENT argument digest.
+    The first receipt stands; nothing is written on the conflict."""
+
+    code = 409
+
+    def __init__(self, action_id: str) -> None:
+        super().__init__(
+            "action_conflict",
+            "this action_id was already accepted with different arguments",
+            action_id=action_id,
+        )
+
+
+class UnreadableArguments(LeaseError):
+    """The arguments (or a receipt) are not a value the digest walk
+    accepts.  The message names no value and the exception carries no
+    chain back into the caller's data."""
+
+    code = 400
+
+    def __init__(self) -> None:
+        super().__init__(
+            "unreadable_arguments",
+            "arguments are not a JSON-safe value",
         )
 
 
@@ -917,6 +953,108 @@ def _validate_reason(reason: str) -> None:
         raise ValueError(f"reason must be 1..{_REASON_MAX} characters on one line")
 
 
+# ------------------------------------------------------- argument digest --
+
+
+def _check_argument(value: Any, depth: int, on_path: set[int]) -> None:
+    """Walk one value and prove it is digestable, or raise.
+
+    Allowed: None, str, bool, int, a finite float, a mapping whose keys
+    are all str, a list, a tuple.  The scalars are checked by EXACT type
+    (``type(value) is str`` and friends, never ``isinstance``) because a
+    subclass may lie when it is compared or encoded.  The outermost value
+    is depth 1; each contained mapping, list or tuple adds one, and a
+    container found deeper than ``_ARGUMENT_DEPTH_MAX`` refuses.  A
+    container whose ``id`` is already on the path is a cycle.  Every
+    refusal is a plain ``ValueError``; ``argument_digest`` turns EVERY
+    error of this walk into one ``UnreadableArguments``.
+    """
+    if value is None:
+        return
+    t = type(value)
+    if t is str:
+        # A lone surrogate would make json.dumps raise a raw error;
+        # refuse it in the walk instead.
+        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+            raise ValueError("string contains a lone surrogate")
+        return
+    if t is bool or t is int:
+        return
+    if t is float:
+        if not math.isfinite(value):
+            raise ValueError("float is not finite")
+        return
+    if t in (list, tuple) or isinstance(value, _MappingABC):
+        if depth > _ARGUMENT_DEPTH_MAX:
+            raise ValueError("nesting is too deep")
+        ident = id(value)
+        if ident in on_path:
+            raise ValueError("value contains a cycle")
+        on_path.add(ident)
+        try:
+            if t in (list, tuple):
+                for item in value:
+                    _check_argument(item, depth + 1, on_path)
+            else:
+                for key, item in value.items():
+                    if type(key) is not str:
+                        raise ValueError("mapping key is not a str")
+                    _check_argument(item, depth + 1, on_path)
+        finally:
+            on_path.discard(ident)
+        return
+    raise ValueError(f"type {t.__name__} is not allowed")
+
+
+def argument_digest(arguments: Any) -> str:
+    """64 lowercase hex: the sha256 of the canonical JSON of a checked
+    value.
+
+    The value is checked first (``_check_argument``) and then dumped with
+    ``sort_keys=True, separators=(",", ":"), allow_nan=False``: a list and
+    a tuple with the same items share one digest, key order does not
+    matter, and 1 / 1.0 / True have three different digests.  A single
+    outer place turns EVERY error of the check or of the dump into
+    ``UnreadableArguments`` -- a lock, a generator, a spent iterator, a
+    set, bytes, a cycle, nesting deeper than 64, a non-str key, NaN,
+    infinity, a mapping whose methods raise, a lone surrogate.  The
+    error is noted in one place and the ``UnreadableArguments`` is
+    raised AFTER the except block, so neither ``__cause__`` nor
+    ``__context__`` carries anything of the caller and the message
+    names no value.
+    """
+    unreadable = False
+    try:
+        _check_argument(arguments, 1, set())
+        canonical = json.dumps(
+            arguments, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+    except Exception:
+        unreadable = True
+    if unreadable:
+        raise UnreadableArguments()
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _check_receipt(receipt: Any) -> None:
+    """Check a receipt with the same walk as the arguments: it must be a
+    mapping and its contents must be digestable.  Like
+    ``argument_digest``, one outer place turns every error into
+    ``UnreadableArguments``, raised AFTER the except block so neither
+    ``__cause__`` nor ``__context__`` carries anything of the caller.
+    """
+    unreadable = False
+    try:
+        if not isinstance(receipt, _MappingABC):
+            raise ValueError("receipt is not a mapping")
+        _check_argument(receipt, 1, set())
+        json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except Exception:
+        unreadable = True
+    if unreadable:
+        raise UnreadableArguments()
+
+
 __all__ = [
     "FAMILIES",
     "DEFAULT_TTL_SECONDS",
@@ -932,11 +1070,14 @@ __all__ = [
     "LeaseTaken",
     "PairOnly",
     "EvidenceRequired",
+    "ActionConflict",
+    "UnreadableArguments",
     "LeaseRecord",
     "LeaseStore",
     "LeaseGate",
     "CheckResult",
     "OUTCOMES",
     "OUTCOME_UNKNOWN",
+    "argument_digest",
     "is_enabled",
 ]
