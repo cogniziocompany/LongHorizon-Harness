@@ -1,16 +1,10 @@
 """T4.1 overlap: the chain check refuses changes that contain each other.
 
-A delta whose ``changes`` carry two keys where one is a prefix of the other in
-whole path parts (``a`` and ``a.b``) is ambiguous: the digest sorts the keys,
-so one digest would stand for two states -- the order in which ``a`` and
-``a.b`` were written is lost.  ``restore_checkpoint`` already refuses such a
-delta (``restore.py`` lines 234-237); the chain check must refuse it too, so a
-chain that validates but cannot be restored is found at the link, not at the
-restore.  Whole path parts count: ``a`` and ``ab`` do not contain each other.
-
-Red proof (test a, base commit): the same chain validates under
-``validate_chain`` today -- the refusal is missing from the manifest plane.
-The raw base-commit failure is preserved in the run record.
+Two ``changes`` keys where one prefixes the other in whole path parts
+(``a``/``a.b``) make one sorted digest stand for two states; ``restore_checkpoint``
+refuses such a delta (``restore.py`` lines 234-237), now the chain check does
+too.  Whole path parts count: ``a`` and ``ab`` contain nothing.  Test a is red
+on the base commit; the raw failure stays in the run record.
 """
 
 from __future__ import annotations
@@ -27,6 +21,7 @@ from lh_harness.checkpoint import (  # noqa: E402
     IncompleteContext,
     TrustedHandoff,
     document_digest,
+    restore_checkpoint,
     validate_chain,
 )
 
@@ -37,9 +32,7 @@ EPOCH = 7
 SCHEMAS = {"instructions": {"type": "string", "min_length": 1}}
 
 
-# --------------------------------------------------------------------------
-# fresh raw-document helpers (never shared mutable objects)
-# --------------------------------------------------------------------------
+# --- helpers: fresh raw documents (never shared mutable objects) ----
 
 
 def _state():
@@ -56,16 +49,12 @@ def _state():
     }
 
 
-def _cursor():
-    return {"scope": "dest-1", "position": 0, "epoch": EPOCH}
-
-
 def _base_doc():
     doc = {
         "checkpoint_id": "cp-base",
         "sequence": 0,
         "state": _state(),
-        "cursor": _cursor(),
+        "cursor": {"scope": "dest-1", "position": 0, "epoch": EPOCH},
         **SCOPE,
     }
     doc["digest"] = document_digest(doc)
@@ -89,20 +78,15 @@ def _delta_doc(delta_id, seq, prev_id, prev_digest, changes=None, removals=None)
 
 
 def _handoff_doc(base, terminal):
+    """The raw trusted-handoff/v2 mapping binding base and terminal."""
+    expected_base = {k: base[k] for k in ("checkpoint_id", "sequence", "digest")}
+    expected_terminal = {k: terminal[k] for k in ("delta_id", "sequence", "digest")}
     return {
         "schema": "trusted-handoff/v2",
         "scope": dict(SCOPE),
         "required_state_schemas": {k: dict(v) for k, v in SCHEMAS.items()},
-        "expected_base": {
-            "checkpoint_id": base["checkpoint_id"],
-            "sequence": base["sequence"],
-            "digest": base["digest"],
-        },
-        "expected_terminal": {
-            "delta_id": terminal["delta_id"],
-            "sequence": terminal["sequence"],
-            "digest": terminal["digest"],
-        },
+        "expected_base": expected_base,
+        "expected_terminal": expected_terminal,
         "config_in_force": dict(CONFIG),
         "accepted_schema_versions": list(ACCEPTED),
         "epoch_in_force": EPOCH,
@@ -116,29 +100,8 @@ def _chain(d1_changes):
     return base, [d1], _handoff_doc(base, d1)
 
 
-# --------------------------------------------------------------------------
-# (a) red on the base: an overlapping-changes chain validates today
-# --------------------------------------------------------------------------
-
-
-def test_a_overlapping_changes_are_refused_by_the_chain_check():
-    """A delta whose changes carry both ``a`` and ``a.b`` must be refused.
-
-    Red on the base commit: ``validate_chain`` accepts the chain (the raw
-    failure is preserved in the run record); green once the manifest plane
-    refuses it at the link with the rule named and no path in the message.
-    """
-    base, deltas, handoff = _chain(d1_changes={"a": {}, "a.b": 1})
-    with pytest.raises(IncompleteContext):
-        validate_chain(base, deltas, handoff=TrustedHandoff.from_document(handoff))
-
-
 def _link(base, specs):
-    """Link ``specs`` ((delta_id, changes-or-None), ...) after ``base``.
-
-    The terminal handoff is the last delta, so a refusal anywhere in the
-    chain raises before the terminal comparison ever runs.
-    """
+    """Link ``specs`` ((delta_id, changes-or-None), ...) after ``base``."""
     base = dict(base)
     documents, previous_id, previous_digest = [], "cp-base", base["digest"]
     for delta_id, changes in specs:
@@ -150,9 +113,17 @@ def _link(base, specs):
     return base, documents, _handoff_doc(base, documents[-1])
 
 
-# --------------------------------------------------------------------------
-# (b) refused: both orders, three levels, in the first/middle/last delta
-# --------------------------------------------------------------------------
+# --- (a) red on the base: an overlapping-changes chain validates today ---
+
+
+def test_a_overlapping_changes_are_refused_by_the_chain_check():
+    """Red on the base commit: the chain validated; raw failure preserved."""
+    base, deltas, handoff = _chain(d1_changes={"a": {}, "a.b": 1})
+    with pytest.raises(IncompleteContext):
+        validate_chain(base, deltas, handoff=TrustedHandoff.from_document(handoff))
+
+
+# --- (b) refused: both orders, three levels, first/middle/last delta ---
 
 
 @pytest.mark.parametrize(
@@ -183,9 +154,7 @@ def test_b_overlap_in_the_first_middle_and_last_delta(specs):
         validate_chain(base, deltas, handoff=TrustedHandoff.from_document(handoff))
 
 
-# --------------------------------------------------------------------------
-# (c) still accepted: prefix letters, siblings, repeated paths, removals
-# --------------------------------------------------------------------------
+# --- (c) still accepted: prefix letters, siblings, paths, removals ----
 
 
 @pytest.mark.parametrize(
@@ -214,17 +183,53 @@ def test_c_overlapping_removals_stay_accepted_like_restore():
     validate_chain(base, deltas, handoff=TrustedHandoff.from_document(handoff))
 
 
-# --------------------------------------------------------------------------
-# (e) the refusal names the rule only -- never a path or a value
-# --------------------------------------------------------------------------
+# --- (d) agreement: ten chains, check and restore agree on every one ---
+
+# (name, delta specs, expected verdict): good accepts, bad (overlap) refuses.
+TEN = [
+    ("g1", (("d-1", {"b": 1}),), True),
+    ("g2", (("d-1", {"a": {}, "ab": 1}),), True),
+    ("g3", (("d-1", {"a.b": 1, "a.c": 2}),), True),
+    ("g4", (("d-1", {"a": {}}), ("d-2", {"a": 1})), True),
+    ("g5", (("d-1", None),), True),
+    # Middle delta empty; the terminal one rewrites a base leaf.
+    ("g6", (("d-1", None), ("d-2", {"a.b": 7})), True),
+    ("g7", (("d-1", {"a.y": 3}), ("d-2", {"a.z": 4})), True),
+    ("b1", (("d-1", {"a": {}, "a.b": 1}),), False),  # overlap first
+    ("b2", (("d-1", {"b": 1}), ("d-2", {"a": {}, "a.b": 1})), False),  # middle
+    ("b3", (("d-1", {"b": 1}), ("d-2", {"c": 1}), ("d-3", {"a": {}, "a.b": 1})), False),
+]
+
+
+def _outcomes(base, deltas, handoff):
+    try:
+        validate_chain(base, deltas, handoff=TrustedHandoff.from_document(handoff))
+        chain_verdict = "accept"
+    except IncompleteContext:
+        chain_verdict = "refuse"
+    try:
+        restore_checkpoint(base, deltas, trusted_handoff=handoff)
+        restore_verdict = "accept"
+    except IncompleteContext:
+        restore_verdict = "refuse"
+    return chain_verdict, restore_verdict
+
+
+@pytest.mark.parametrize(("name", "specs", "good"), TEN)
+def test_d_chain_check_and_restore_agree_on_every_one(name, specs, good):
+    base, deltas, handoff = _link(_base_doc(), specs)
+    chain_verdict, restore_verdict = _outcomes(base, deltas, handoff)
+    assert chain_verdict == restore_verdict
+    assert chain_verdict == ("accept" if good else "refuse")
+
+
+# --- (e) the refusal names the rule only -- never a path or value ----
 
 
 def test_e_no_path_or_value_appears_in_the_error_or_its_chain():
     base, deltas, handoff = _chain({"a": {}, "a.b": 1})
     with pytest.raises(IncompleteContext) as caught:
         validate_chain(base, deltas, handoff=TrustedHandoff.from_document(handoff))
-    # The message names the rule (the ``changes`` keys); it must carry none
-    # of the delta's own paths or values -- only the rule, as restore does.
     text = str(caught.value)
     assert "a.b" not in text
     assert "cp-" not in text  # no checkpoint/delta id either
