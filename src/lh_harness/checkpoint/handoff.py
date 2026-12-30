@@ -1,0 +1,300 @@
+"""H1: handoff packet, receiver acknowledgement, source release decision.
+
+The packet (``handoff-packet/v1``) is what the sender hands over; the
+acknowledgement (``handoff-ack/v1``) is the receiver's own statement for
+every outstanding effect; ``decide_release`` (a later slice of this module)
+decides whether a source may be released -- this module itself releases and
+deletes nothing.  A digest is always recomputed with ``document_digest``,
+never trusted; identity comparisons run on canonical bytes, so ``1``,
+``1.0`` and ``True`` stay three different values.  Every public entry copies
+its inputs first -- the ``deepcopy`` sits inside the one outer handler
+because it itself can raise on a hostile input -- and works on the copies:
+an input is never mutated and a returned document shares nothing with an
+input.  That handler converts every error (a lock, a generator, a cycle,
+deep nesting, a subclass method that raises) into ``HandoffError`` raised
+outside the ``except`` block, so neither ``__cause__`` nor ``__context__``
+carries a value of the caller; refusals name the field, never a value from
+a document.  Pure: no I/O, network, clock, cache, global state or logging.
+"""
+
+from __future__ import annotations
+
+import copy
+import re
+from collections.abc import Mapping
+from typing import Any
+
+from .manifest import document_digest
+
+__all__ = ["HandoffError", "build_ack", "build_packet"]
+
+
+class HandoffError(ValueError):
+    """A handoff document or argument was refused.
+
+    The message names the field that failed and never carries a value from
+    a document, so a hostile document cannot smuggle its content in here.
+    """
+
+
+class _Refusal(Exception):
+    """An internal refusal carrying a fixed-vocabulary field name only."""
+
+    def __init__(self, field: str) -> None:
+        super().__init__(field)
+        self.field = field
+
+
+#: The exact schema id of each closed document.
+PACKET_SCHEMA = "handoff-packet/v1"
+ACK_SCHEMA = "handoff-ack/v1"
+#: The closed top-level field sets; a missing or unlisted field is refused.
+PACKET_FIELDS = frozenset(
+    {"schema", "packet_id", "scope", "sender", "receiver", "checkpoint",
+     "outstanding_effects", "open_work", "next_action", "digest"})
+ACK_FIELDS = frozenset(
+    {"schema", "packet_id", "packet_digest", "receiver", "checkpoint_digest",
+     "effects", "next_action_id", "decision", "digest"})
+SCOPE_FIELDS = frozenset({"tenant_id", "task_id", "policy_revision"})
+RUNTIME_FIELDS = frozenset({"runtime_id", "epoch"})
+CHECKPOINT_FIELDS = frozenset({"terminal_id", "sequence", "digest"})
+EFFECT_FIELDS = frozenset({"effect_id", "state", "evidence_digest"})
+ACK_EFFECT_FIELDS = frozenset({"effect_id", "state"})
+NEXT_ACTION_FIELDS = frozenset({"action_id", "kind"})
+#: The only effect states a packet may state and an ack may confirm.
+EFFECT_STATES = ("done", "not_started", "unknown")
+#: The only decisions an acknowledgement may carry.
+DECISIONS = ("accept", "decline")
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def _nonempty_string(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise _Refusal(field)
+    return value
+
+
+def _epoch(value: Any, field: str) -> int:
+    # An int that is not a bool, not a float and not negative.
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise _Refusal(field)
+    return value
+
+
+def _digest_string(value: Any, field: str) -> str:
+    if not isinstance(value, str) or _DIGEST.fullmatch(value) is None:
+        raise _Refusal(field)
+    return value
+
+
+def _closed_mapping(value: Any, fields: frozenset[str], field: str) -> dict[str, Any]:
+    # A mapping carrying exactly ``fields``: a missing or unlisted key refuses.
+    if not isinstance(value, Mapping) or set(value) != fields:
+        raise _Refusal(field)
+    return value
+
+
+def _scope(value: Any) -> dict[str, Any]:
+    value = _closed_mapping(value, SCOPE_FIELDS, "scope")
+    return {"tenant_id": _nonempty_string(value["tenant_id"], "scope.tenant_id"),
+            "task_id": _nonempty_string(value["task_id"], "scope.task_id"),
+            "policy_revision": _nonempty_string(value["policy_revision"], "scope.policy_revision")}
+
+
+def _runtime(value: Any, field: str) -> dict[str, Any]:
+    value = _closed_mapping(value, RUNTIME_FIELDS, field)
+    return {"runtime_id": _nonempty_string(value["runtime_id"], f"{field}.runtime_id"),
+            "epoch": _epoch(value["epoch"], f"{field}.epoch")}
+
+
+def _checkpoint(value: Any) -> dict[str, Any]:
+    value = _closed_mapping(value, CHECKPOINT_FIELDS, "checkpoint")
+    return {"terminal_id": _nonempty_string(value["terminal_id"], "checkpoint.terminal_id"),
+            "sequence": _epoch(value["sequence"], "checkpoint.sequence"),
+            "digest": _digest_string(value["digest"], "checkpoint.digest")}
+
+
+def _next_action(value: Any) -> dict[str, Any]:
+    value = _closed_mapping(value, NEXT_ACTION_FIELDS, "next_action")
+    return {"action_id": _nonempty_string(value["action_id"], "next_action.action_id"),
+            "kind": _nonempty_string(value["kind"], "next_action.kind")}
+
+
+def _packet_effects(value: Any) -> list[dict[str, Any]]:
+    """The packet's effect list: may be empty; effect_ids unique."""
+    if not isinstance(value, (list, tuple)):
+        raise _Refusal("outstanding_effects")
+    seen: set[str] = set()
+    effects: list[dict[str, Any]] = []
+    for entry in value:
+        entry = _closed_mapping(entry, EFFECT_FIELDS, "outstanding_effects")
+        effect_id = _nonempty_string(entry["effect_id"], "outstanding_effects.effect_id")
+        state = entry["state"]
+        if not isinstance(state, str) or state not in EFFECT_STATES:
+            raise _Refusal("outstanding_effects.state")
+        evidence = entry["evidence_digest"]
+        if state == "done":
+            evidence = _digest_string(evidence, "outstanding_effects.evidence_digest")
+        elif evidence is not None:
+            raise _Refusal("outstanding_effects.evidence_digest")
+        if effect_id in seen:
+            raise _Refusal("outstanding_effects.effect_id")
+        seen.add(effect_id)
+        effects.append({"effect_id": effect_id, "state": state, "evidence_digest": evidence})
+    return effects
+
+
+def _open_work(value: Any) -> list[str]:
+    """The packet's open work: unique nonempty strings; may be empty."""
+    if not isinstance(value, (list, tuple)):
+        raise _Refusal("open_work")
+    seen: set[str] = set()
+    work: list[str] = []
+    for entry in value:
+        entry = _nonempty_string(entry, "open_work")
+        if entry in seen:
+            raise _Refusal("open_work")
+        seen.add(entry)
+        work.append(entry)
+    return work
+
+
+def _ack_effects(value: Any, packet_effects: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The receiver's statement: every packet effect exactly once, any order."""
+    if not isinstance(value, (list, tuple)):
+        raise _Refusal("effects")
+    packet_ids = [entry["effect_id"] for entry in packet_effects]
+    seen: list[str] = []
+    effects: list[dict[str, Any]] = []
+    for entry in value:
+        entry = _closed_mapping(entry, ACK_EFFECT_FIELDS, "effects")
+        effect_id = _nonempty_string(entry["effect_id"], "effects.effect_id")
+        state = entry["state"]
+        if not isinstance(state, str) or state not in EFFECT_STATES:
+            raise _Refusal("effects.state")
+        seen.append(effect_id)
+        effects.append({"effect_id": effect_id, "state": state})
+    # Packet ids are unique, so length plus set equality is multiset
+    # equality: no more, no fewer, no duplicates.
+    if len(seen) != len(packet_ids) or set(seen) != set(packet_ids):
+        raise _Refusal("effects")
+    return effects
+
+
+def _decision(value: Any) -> str:
+    if not isinstance(value, str) or value not in DECISIONS:
+        raise _Refusal("decision")
+    return value
+
+
+def _packet_document(packet_id: Any, scope: Any, sender: Any, receiver: Any,
+                     checkpoint: Any, outstanding_effects: Any, open_work: Any,
+                     next_action: Any) -> dict[str, Any]:
+    """The closed packet document from eight parts, with its recomputed digest."""
+    packet: dict[str, Any] = {
+        "schema": PACKET_SCHEMA,
+        "packet_id": _nonempty_string(packet_id, "packet_id"),
+        "scope": _scope(scope),
+        "sender": _runtime(sender, "sender"),
+        "receiver": _runtime(receiver, "receiver"),
+        "checkpoint": _checkpoint(checkpoint),
+        "outstanding_effects": _packet_effects(outstanding_effects),
+        "open_work": _open_work(open_work),
+        "next_action": _next_action(next_action),
+    }
+    packet["digest"] = document_digest(packet)
+    return packet
+
+
+def _validate_packet(document: Any) -> dict[str, Any]:
+    """Validate a whole packet document; its digest is recomputed, never trusted."""
+    document = _closed_mapping(document, PACKET_FIELDS, "packet")
+    if document["schema"] != PACKET_SCHEMA:
+        raise _Refusal("schema")
+    packet = _packet_document(document["packet_id"], document["scope"],
+                              document["sender"], document["receiver"],
+                              document["checkpoint"],
+                              document["outstanding_effects"], document["open_work"],
+                              document["next_action"])
+    digest = _digest_string(document["digest"], "digest")
+    if packet["digest"] != digest:
+        raise _Refusal("digest")
+    packet["digest"] = digest
+    return packet
+
+
+def _ack_document(packet: Any, receiver: Any, effects: Any, decision: Any) -> dict[str, Any]:
+    """The closed ack document; its identity comes from the packet alone."""
+    packet = _validate_packet(packet)
+    ack: dict[str, Any] = {
+        "schema": ACK_SCHEMA,
+        "packet_id": packet["packet_id"],
+        "packet_digest": packet["digest"],
+        "receiver": _runtime(receiver, "receiver"),
+        "checkpoint_digest": packet["checkpoint"]["digest"],
+        "effects": _ack_effects(effects, packet["outstanding_effects"]),
+        "next_action_id": packet["next_action"]["action_id"],
+        "decision": _decision(decision),
+    }
+    ack["digest"] = document_digest(ack)
+    return ack
+
+
+def build_packet(*, packet_id: Any, scope: Any, sender: Any, receiver: Any,
+                 checkpoint: Any, outstanding_effects: Any, open_work: Any,
+                 next_action: Any) -> dict[str, Any]:
+    """Build a validated ``handoff-packet/v1`` document with its digest.
+
+    Every argument is deep-copied before it is read; the returned document
+    shares nothing with the arguments and carries a digest recomputed from
+    its own content.  A refusal raises ``HandoffError`` naming the field.
+    """
+    reason: str | None = None
+    packet: dict[str, Any] | None = None
+    try:
+        # The copy sits inside the handler on purpose: ``deepcopy`` itself
+        # can raise on a hostile input and must be converted like any error.
+        packet_id, scope, sender, receiver, checkpoint, outstanding_effects, \
+            open_work, next_action = copy.deepcopy(
+                [packet_id, scope, sender, receiver, checkpoint,
+                 outstanding_effects, open_work, next_action])
+        packet = _packet_document(packet_id, scope, sender, receiver, checkpoint,
+                                  outstanding_effects, open_work, next_action)
+    except _Refusal as exc:
+        reason = exc.field
+    except Exception as exc:  # a lock, a generator, a cycle, depth, a subclass
+        reason = type(exc).__name__
+    if reason is not None:
+        # Raised outside the handler: neither ``__cause__`` nor ``__context__``
+        # carries the original error or any value of the caller.
+        raise HandoffError(reason)
+    return packet
+
+
+def build_ack(packet: Any, *, receiver: Any, effects: Any,
+              decision: Any) -> dict[str, Any]:
+    """Build a validated ``handoff-ack/v1`` document for an already-built packet.
+
+    The packet is validated first, as if it had just been built.  The
+    acknowledgement's ``packet_id``, ``packet_digest``, ``checkpoint_digest``
+    and ``next_action_id`` are taken from the packet, never from the caller;
+    ``effects`` must state every packet effect exactly once, in any order.
+    Inputs are deep-copied inside the one outer handler, as in
+    ``build_packet``.
+    """
+    reason: str | None = None
+    ack: dict[str, Any] | None = None
+    try:
+        # The copy sits inside the handler on purpose, as in ``build_packet``.
+        packet, receiver, effects, decision = copy.deepcopy(
+            [packet, receiver, effects, decision])
+        ack = _ack_document(packet, receiver, effects, decision)
+    except _Refusal as exc:
+        reason = exc.field
+    except Exception as exc:  # a lock, a generator, a cycle, depth, a subclass
+        reason = type(exc).__name__
+    if reason is not None:
+        # Raised outside the handler: neither ``__cause__`` nor ``__context__``
+        # carries the original error or any value of the caller.
+        raise HandoffError(reason)
+    return ack
