@@ -52,6 +52,7 @@ class ReleaseDecision:
 
     ``may_release`` is ``True`` only on reason ``"accepted"`` -- the single
     value that permits a release; every other reason keeps the source.
+    It rests on the receiver's statement, not on a restored checkpoint.
     ``ack_digest`` is the digest of the one surviving acknowledgement, or
     ``None`` when there was none.
     """
@@ -459,6 +460,10 @@ def _decide_release(packet: Any, acks: Any, trusted: Any) -> ReleaseDecision:
 
 def decide_release(packet: Any, acks: Any, *, trusted: Any) -> ReleaseDecision:
     """Decide whether a source may be released, applying rules a through h.
+
+    ``may_release`` True means that the receiver STATED that it holds this
+    checkpoint and that both sides agree on every effect.  It does NOT prove
+    that the checkpoint can be restored; nothing here reads or validates it.
 
     Every input is deep-copied before it is read -- the ``deepcopy`` sits
     inside the one outer handler, as in ``build_packet`` -- and the module
