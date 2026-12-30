@@ -6,9 +6,9 @@ every outstanding effect; ``decide_release`` applies rules a through h to a
 packet, its acknowledgements and the caller's own trusted facts, and returns
 the decision whether a source may be released -- it returns the decision;
 nothing in this module releases or deletes anything.  A digest is always
-recomputed with ``document_digest``, never trusted; identity comparisons run
-on canonical bytes, so ``1``, ``1.0`` and ``True`` stay three different
-values.  Every public entry copies
+recomputed with ``document_digest``, never trusted, and no derived hash
+enters a comparison: identity runs on canonical bytes alone, so ``1``,
+``1.0`` and ``True`` stay three different values.  Every public entry copies
 its inputs first -- the ``deepcopy`` sits inside the one outer handler
 because it itself can raise on a hostile input -- and works on the copies:
 an input is never mutated and a returned document shares nothing with an
@@ -334,6 +334,20 @@ def _validate_ack(document: Any, packet: dict[str, Any]) -> dict[str, Any]:
     document = _closed_mapping(document, ACK_FIELDS, "ack")
     if document["schema"] != ACK_SCHEMA:
         raise _Refusal("schema")
+    # The carried identity names this packet alone: the packet id, its
+    # digest, the checkpoint digest and the next action -- each compared as
+    # canonical documents against the packet, never trusted from the
+    # document.
+    if not _canonical_equal(document["packet_id"], packet["packet_id"]):
+        raise _Refusal("packet_id")
+    if not _canonical_equal(document["packet_digest"], packet["digest"]):
+        raise _Refusal("packet_digest")
+    if not _canonical_equal(document["checkpoint_digest"],
+                            packet["checkpoint"]["digest"]):
+        raise _Refusal("checkpoint_digest")
+    if not _canonical_equal(document["next_action_id"],
+                            packet["next_action"]["action_id"]):
+        raise _Refusal("next_action_id")
     ack = _ack_document(
         packet, document["receiver"], document["effects"], document["decision"])
     digest = _digest_string(document["digest"], "digest")
@@ -416,10 +430,14 @@ def _decide_release(packet: Any, acks: Any, trusted: Any) -> ReleaseDecision:
     if not acks:
         return ReleaseDecision(False, "no_acknowledgement", packet["digest"], None)
     # Rule e: exact repeats of one acknowledgement count once; two different
-    # ones for one packet conflict, even when both accept.
-    digests = {document_digest(ack) for ack in acks}
-    if len(digests) != 1:
-        raise _Refusal("ack")
+    # ones for one packet conflict, even when both accept.  Documents compare
+    # as canonical bytes -- never with ``==`` and never via a derived hash --
+    # so ``1``, ``1.0`` and ``True`` inside an acknowledgement stay three
+    # different acknowledgements.
+    first = canonical_bytes(acks[0])
+    for ack in acks[1:]:
+        if canonical_bytes(ack) != first:
+            raise _Refusal("ack")
     ack = acks[0]
     # Rule f: a declined handoff keeps the source.
     if ack["decision"] == "decline":
