@@ -93,21 +93,23 @@ DECISIONS = ("accept", "decline")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
 
+# Exact types below, no subclasses: a ``str`` or ``int`` subclass can answer
+# every comparison with yes, and a digest or a state that does so would pass.
 def _nonempty_string(value: Any, field: str) -> str:
-    if not isinstance(value, str) or not value:
+    if type(value) is not str or not value:
         raise _Refusal(field)
     return value
 
 
 def _epoch(value: Any, field: str) -> int:
     # An int that is not a bool, not a float and not negative.
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    if type(value) is not int or value < 0:
         raise _Refusal(field)
     return value
 
 
 def _digest_string(value: Any, field: str) -> str:
-    if not isinstance(value, str) or _DIGEST.fullmatch(value) is None:
+    if type(value) is not str or _DIGEST.fullmatch(value) is None:
         raise _Refusal(field)
     return value
 
@@ -155,7 +157,7 @@ def _packet_effects(value: Any) -> list[dict[str, Any]]:
         entry = _closed_mapping(entry, EFFECT_FIELDS, "outstanding_effects")
         effect_id = _nonempty_string(entry["effect_id"], "outstanding_effects.effect_id")
         state = entry["state"]
-        if not isinstance(state, str) or state not in EFFECT_STATES:
+        if type(state) is not str or state not in EFFECT_STATES:
             raise _Refusal("outstanding_effects.state")
         evidence = entry["evidence_digest"]
         if state == "done":
@@ -195,7 +197,7 @@ def _ack_effects(value: Any, packet_effects: list[dict[str, Any]]) -> list[dict[
         entry = _closed_mapping(entry, ACK_EFFECT_FIELDS, "effects")
         effect_id = _nonempty_string(entry["effect_id"], "effects.effect_id")
         state = entry["state"]
-        if not isinstance(state, str) or state not in EFFECT_STATES:
+        if type(state) is not str or state not in EFFECT_STATES:
             raise _Refusal("effects.state")
         seen.append(effect_id)
         effects.append({"effect_id": effect_id, "state": state})
@@ -207,7 +209,7 @@ def _ack_effects(value: Any, packet_effects: list[dict[str, Any]]) -> list[dict[
 
 
 def _decision(value: Any) -> str:
-    if not isinstance(value, str) or value not in DECISIONS:
+    if type(value) is not str or value not in DECISIONS:
         raise _Refusal("decision")
     return value
 
@@ -234,7 +236,7 @@ def _packet_document(packet_id: Any, scope: Any, sender: Any, receiver: Any,
 def _validate_packet(document: Any) -> dict[str, Any]:
     """Validate a whole packet document; its digest is recomputed, never trusted."""
     document = _closed_mapping(document, PACKET_FIELDS, "packet")
-    if document["schema"] != PACKET_SCHEMA:
+    if _nonempty_string(document["schema"], "schema") != PACKET_SCHEMA:
         raise _Refusal("schema")
     packet = _packet_document(document["packet_id"], document["scope"],
                               document["sender"], document["receiver"],
@@ -332,7 +334,7 @@ def _validate_ack(document: Any, packet: dict[str, Any]) -> dict[str, Any]:
     once -- no more, no fewer, no duplicates -- and nothing else.
     """
     document = _closed_mapping(document, ACK_FIELDS, "ack")
-    if document["schema"] != ACK_SCHEMA:
+    if _nonempty_string(document["schema"], "schema") != ACK_SCHEMA:
         raise _Refusal("schema")
     # The carried identity names this packet alone: the packet id, its
     # digest, the checkpoint digest and the next action -- each compared as

@@ -1171,3 +1171,58 @@ def test_7b_inputs_unchanged_after_refusal():
     ack = _ack_doc(packet)
     check(lambda: mod.decide_release(packet, [ack], trusted=trusted),
           packet, ack, trusted)
+
+
+# --------------------------------------------------------------------------
+# correction by overseer1: values that lie when they are compared
+# --------------------------------------------------------------------------
+
+
+class _Yes(str):
+    """Equal to everything, different from nothing."""
+
+    __hash__ = str.__hash__
+
+    def __eq__(self, other):
+        return True
+
+    def __ne__(self, other):
+        return False
+
+
+class _NeverNegative(int):
+    __hash__ = int.__hash__
+
+    def __eq__(self, other):
+        return True
+
+    def __lt__(self, other):
+        return False
+
+
+def _lying_cases():
+    tampered = _packet_doc()
+    ack = _ack_doc(tampered)
+    tampered["open_work"] = ["other work"]
+    tampered["digest"] = _Yes(tampered["digest"])
+    yield "a tampered packet", tampered, ack, _trusted()
+    packet = _packet_doc()
+    ack = _ack_doc(packet, decision="decline")
+    ack["decision"], ack["digest"] = "accept", _Yes("sha256:" + "0" * 64)
+    yield "a decline turned into an accept", packet, ack, _trusted()
+    packet = _packet_doc()
+    ack = _ack_doc(packet)
+    ack["schema"] = _Yes("something else")
+    ack["digest"] = _digest(ack)
+    yield "another schema", packet, ack, _trusted()
+    packet = _packet_doc()
+    packet["sender"]["epoch"] = _NeverNegative(-5)
+    packet["digest"] = _digest(packet)
+    yield "a negative epoch", packet, _ack_doc(packet), _trusted(packet)
+
+
+@pytest.mark.parametrize("name, packet, ack, trusted", list(_lying_cases()), ids=lambda v: v if isinstance(v, str) else "")
+def test_a_value_that_equals_everything_never_releases(name, packet, ack, trusted):
+    mod = _mod()
+    with pytest.raises(mod.HandoffError):
+        mod.decide_release(packet, [ack], trusted=trusted)
