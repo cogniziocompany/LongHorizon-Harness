@@ -14,11 +14,15 @@ This package owns the *manifest* half of the V1.5 checkpoint/delta plane:
    their durable acknowledgement cursor.  It is local and single-writer;
    it claims no multi-process or Fleet guarantee.
 
-Scope boundary: restoration orchestration (T4.3 -- turning a validated
-chain into a restored context for a destination scope) and Fleet/registry
-reconciliation remain deliberately absent.  The manifest validation never
-materializes or mutates restored state; it proves that the manifest chain
-is complete and trusted, which is the prerequisite T4.3 consumes.
+Scope boundary: the R1 slice (eb174-restore-20261229) adds
+``restore.py`` -- the local, pure, single-attempt ``restore_checkpoint`` /
+``RestoredContext`` (the T4.3 slice): it turns a validated chain into a
+restored context bound to an authenticated destination handoff, carrying no
+runtime authority, no multi-process guarantee and no Fleet guarantee.  Full
+restoration orchestration (multi-process/Fleet) and acknowledgement (T4.4)
+remain deliberately absent.  The manifest validation itself never
+materializes or mutates restored state; it proves that the manifest chain is
+complete and trusted, which is the prerequisite the restore consumes.
 
 Source of record: ``cognizioware`` ``design/factory-specs/v1.5`` at
 ``f4d8b2a9c7f4fc37b532d921ad956b33e937862b`` --
@@ -52,6 +56,7 @@ from .manifest import (
     validate_checkpoint_manifest,
     validate_delta_manifest,
 )
+from .restore import RestoredContext, restore_checkpoint
 
 __all__ = [
     "CANONICAL_JSON_VERSION",
@@ -65,9 +70,11 @@ __all__ = [
     "EvidenceBoundJournal",
     "IncompleteContext",
     "OccurrenceJournal",
+    "RestoredContext",
     "TrustedHandoff",
     "canonical_bytes",
     "document_digest",
+    "restore_checkpoint",
     "validate_chain",
     "validate_checkpoint_manifest",
     "validate_delta_manifest",
