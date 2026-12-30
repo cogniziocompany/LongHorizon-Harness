@@ -313,6 +313,7 @@ class LeaseStore:
                     outcome TEXT,
                     finished_at REAL,
                     outcome_reason TEXT,
+                    arg_digest TEXT,
                     PRIMARY KEY (family, caller, action_id)
                     );
                 CREATE INDEX IF NOT EXISTS idx_lease_action_accepted
@@ -323,10 +324,17 @@ class LeaseStore:
 
     @staticmethod
     def _upgrade_schema(conn: sqlite3.Connection) -> None:
-        """Add the outcome columns to a store file created before them.
-        ``ALTER TABLE ... ADD COLUMN`` keeps the rows (NULL = unknown)."""
+        """Add the outcome columns and ``arg_digest`` to a store file
+        created before them.  ``ALTER TABLE ... ADD COLUMN`` keeps the
+        rows (NULL = unknown; for ``arg_digest`` NULL marks a row
+        recorded before arguments were bound)."""
         present = {r["name"] for r in conn.execute("PRAGMA table_info(lease_action)")}
-        for column, decl in (("outcome", "TEXT"), ("finished_at", "REAL"), ("outcome_reason", "TEXT")):
+        for column, decl in (
+            ("outcome", "TEXT"),
+            ("finished_at", "REAL"),
+            ("outcome_reason", "TEXT"),
+            ("arg_digest", "TEXT"),
+        ):
             if column in present:
                 continue
             try:
@@ -602,32 +610,96 @@ class LeaseStore:
         action_id: str,
         receipt: dict[str, object],
         now: float | None = None,
+        arguments: Any = None,
     ) -> dict[str, object]:
-        """Record one accepted action; return the original receipt if
-        ``(family, caller, action_id)`` was previously recorded.
+        """Record one accepted action, bound to the digest of its
+        arguments, and return the ORIGINAL receipt if
+        ``(family, caller, action_id)`` was previously recorded with the
+        SAME digest.
+
+        ``arguments`` defaults to ``None``, which is a valid value: its
+        digest is the digest of ``null``.  Callers that pass nothing
+        behave as before.  The digest is computed, and the receipt is
+        checked with the same walk, BEFORE the store is opened: an
+        unreadable argument or receipt (``UnreadableArguments``) never
+        touches the database file.
+
+        Inside ONE transaction (``BEGIN IMMEDIATE``) the row is read and
+        decided:
+
+        * absent: insert it with ``arg_digest`` and return the receipt;
+        * present, same digest: return the STORED receipt, not the
+          caller's;
+        * present, another digest: ``ActionConflict`` -- nothing is
+          written, the stored receipt stands;
+        * present, ``arg_digest`` NULL (a row recorded before arguments
+          were bound): ``arguments=None`` returns the stored receipt,
+          any other ``arguments`` raises ``ActionConflict``; the old row
+          is never filled in afterwards.
+
+        A stored ``receipt_json`` that no longer parses to a JSON mapping
+        (the defects D3/D4) raises ``LeaseError``, reason
+        ``unreadable_receipt``, code 409, in every case above; the
+        caller's receipt is never returned in its place.  Digests are
+        compared as strings; arguments and receipts are never compared
+        with ``==``.
         """
         if family not in FAMILIES:
             raise UnknownFamily(family)
         if not _ACTION_ID_RE.match(action_id or ""):
             raise MalformedActionId(action_id)
+        # BEFORE the store is opened: the digest of the arguments and the
+        # same-walk check of the receipt.  ``arguments=None`` is valid and
+        # has the digest of null.
+        digest = argument_digest(arguments)
+        _check_receipt(receipt)
         cur = time.time() if now is None else now
         with self._conn() as conn:
-            existing = conn.execute(
-                "SELECT receipt_json FROM lease_action "
-                "WHERE family = ? AND caller = ? AND action_id = ?",
-                (family, caller, action_id),
-            ).fetchone()
-            if existing is not None:
-                try:
-                    return json.loads(existing["receipt_json"])
-                except (TypeError, ValueError):
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = conn.execute(
+                    "SELECT receipt_json, arg_digest FROM lease_action "
+                    "WHERE family = ? AND caller = ? AND action_id = ?",
+                    (family, caller, action_id),
+                ).fetchone()
+                if existing is None:
+                    conn.execute(
+                        "INSERT INTO lease_action"
+                        "(family, caller, action_id, accepted_at, receipt_json, arg_digest) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (
+                            family,
+                            caller,
+                            action_id,
+                            cur,
+                            json.dumps(receipt, sort_keys=True),
+                            digest,
+                        ),
+                    )
                     return receipt
-            conn.execute(
-                "INSERT INTO lease_action(family, caller, action_id, accepted_at, receipt_json) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (family, caller, action_id, cur, json.dumps(receipt, sort_keys=True)),
-            )
-        return receipt
+                try:
+                    stored = json.loads(existing["receipt_json"])
+                except (TypeError, ValueError):
+                    stored = None
+                if not isinstance(stored, dict):
+                    # D3/D4: a stored receipt that does not parse to a JSON
+                    # mapping.  The caller's receipt is never returned in
+                    # its place; the row is left alone.
+                    raise LeaseError(
+                        "unreadable_receipt",
+                        "the stored receipt is not a JSON mapping",
+                        action_id=action_id,
+                    )
+                if existing["arg_digest"] is None:
+                    # An old row, recorded before arguments were bound.
+                    if arguments is None:
+                        return stored
+                    raise ActionConflict(action_id)
+                if existing["arg_digest"] == digest:
+                    return stored
+                raise ActionConflict(action_id)
+            finally:
+                conn.execute("COMMIT")
 
     def look_up_action(
         self,

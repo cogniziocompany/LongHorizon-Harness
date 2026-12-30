@@ -310,11 +310,16 @@ def test_c_tuple_and_list_share_one_digest(tmp_path: Path) -> None:
 # ============================================================== case e --
 # Every value the point-5 walk refuses, exercised both as arguments (via
 # ``argument_digest``) and as a receipt (via the shared walk/check
-# ``_check_receipt`` that point 10 will wire into ``record_action`` in
-# round 3).  Each refusal must raise ``UnreadableArguments`` (reason
+# ``_check_receipt`` that ``record_action`` runs BEFORE the store is
+# opened).  Each refusal must raise ``UnreadableArguments`` (reason
 # unreadable_arguments, code 400); the marker text appears neither in str
-# nor anywhere in the whole error chain; the database file keeps exactly
-# the same bytes because the refusal precedes the store being opened.
+# nor anywhere in the whole error chain; and the refusal writes nothing
+# to the database: the store still holds no row at all, because the
+# refusal happens before the store is opened and a write would have left
+# a row behind.  (A byte-for-byte pin of the file is deliberately NOT
+# used: SQLite checkpoints the WAL into the main file on its own
+# schedule, changing the layout without any write, which would make such
+# a pin flaky; "no row was written" is the precise statement.)
 # Where a value can carry a payload, the marker rides inside the value;
 # where it cannot (a lock, a generator, NaN, ...) the case name is the
 # marker, which proves no repr of the value is echoed either.
@@ -402,17 +407,18 @@ def _assert_refused(fn: Any, value: Any, marker: str) -> None:
 def test_e_refused_value(tmp_path: Path, name: str) -> None:
     marker, make = _REFUSED_CASES[name]
     store = _store(tmp_path)
-    before = Path(store.path).read_bytes()
 
     value = make()
     # As arguments, through the public entry point.
     _assert_refused(effect_lease.argument_digest, value, marker)
-    # As a receipt, at the shared walk/check level that point 10 will wire
-    # into record_action in round 3 (record_action itself is unchanged).
+    # As a receipt, through the shared walk/check that record_action runs
+    # before the store is opened.
     _assert_refused(effect_lease._check_receipt, value, marker)
 
-    # Both refusals precede the store being opened: no byte changes.
-    assert Path(store.path).read_bytes() == before
+    # The refusal precedes the store being opened, so no write happened:
+    # the store still holds no row at all.
+    with sqlite3.connect(Path(store.path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM lease_action").fetchone()[0] == 0
 
 
 # ============================================================== case f --
