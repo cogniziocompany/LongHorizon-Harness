@@ -1,21 +1,24 @@
 """An accepted action is bound to the digest of its arguments (T5.3, part A).
 
-Round-1 slice: cases a-c.  These are RED on the exact base commit and
-green once points 1-19 land in ``src/lh_harness/effect_lease.py``:
+Cases a-i pin the T5.3 part-A contract on ``effect_lease``:
 
 * case a pins the four defects measured on main (D1-D4) of
   ``record_action``;
 * cases b and c pin the argument-digest replay / conflict contract;
+* case d pins 16-way concurrency on one action id;
 * case e pins every refused value of point 5 of the build, as
   arguments and as a receipt, with no marker in the error chain and no
   database change;
 * case f pins the depth bound (64 allowed, 65 refused), the flat long
-  list, and six distinct digests for None/False/0/""/[]/{}.
+  list, and six distinct digests for None/False/0/""/[]/{};
+* cases g and h pin the old-schema upgrade and a second store on the
+  same path;
+* case i pins the gate's ``arguments`` keyword.
 
-On the base, ``record_action`` has no ``arguments`` keyword and
+On the base commit, ``record_action`` has no ``arguments`` keyword and
 ``effect_lease`` exposes neither ``ActionConflict`` nor
-``UnreadableArguments``; every test below fails for that reason (plus
-the defect-specific failures), which is the preserved red output.
+``UnreadableArguments``; the round-1 raw output preserved in scratch is
+the red-before evidence.
 
 The lease layer stays OFF throughout; no wire layer or caller is
 exercised here.  Only ``tmp_path`` and this module's own helpers are
@@ -314,12 +317,13 @@ def test_c_tuple_and_list_share_one_digest(tmp_path: Path) -> None:
 # opened).  Each refusal must raise ``UnreadableArguments`` (reason
 # unreadable_arguments, code 400); the marker text appears neither in str
 # nor anywhere in the whole error chain; and the refusal writes nothing
-# to the database: the store still holds no row at all, because the
+# to the database: the store file is byte-for-byte unchanged from before
+# the refused call, and the store still holds no row at all, because the
 # refusal happens before the store is opened and a write would have left
-# a row behind.  (A byte-for-byte pin of the file is deliberately NOT
-# used: SQLite checkpoints the WAL into the main file on its own
-# schedule, changing the layout without any write, which would make such
-# a pin flaky; "no row was written" is the precise statement.)
+# a row behind.  (The pin is taken after the store object exists, when
+# no connection is open: an open connection alone does not checkpoint the
+# WAL -- only a commit of a write does -- so the bytes are stable between
+# the two reads.)
 # Where a value can carry a payload, the marker rides inside the value;
 # where it cannot (a lock, a generator, NaN, ...) the case name is the
 # marker, which proves no repr of the value is echoed either.
@@ -407,6 +411,9 @@ def _assert_refused(fn: Any, value: Any, marker: str) -> None:
 def test_e_refused_value(tmp_path: Path, name: str) -> None:
     marker, make = _REFUSED_CASES[name]
     store = _store(tmp_path)
+    # Byte-for-byte pin taken now, with no connection open; the refusal
+    # must leave every byte of the file untouched.
+    before = Path(store.path).read_bytes()
 
     value = make()
     # As arguments, through the public entry point.
@@ -415,8 +422,9 @@ def test_e_refused_value(tmp_path: Path, name: str) -> None:
     # before the store is opened.
     _assert_refused(effect_lease._check_receipt, value, marker)
 
-    # The refusal precedes the store being opened, so no write happened:
-    # the store still holds no row at all.
+    # The refusal precedes any write: the database file has the same
+    # bytes as before, and the store still holds no row at all.
+    assert Path(store.path).read_bytes() == before
     with sqlite3.connect(Path(store.path)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM lease_action").fetchone()[0] == 0
 
@@ -451,3 +459,262 @@ def test_f_finite_floats_allowed_non_finite_refused() -> None:
         assert math.isnan(bad) or math.isinf(bad)
         with pytest.raises(effect_lease.UnreadableArguments):
             effect_lease.argument_digest(bad)
+
+
+# ============================================================== case d --
+# 16 threads on one action id: same arguments replay cleanly; different
+# arguments leave exactly one receipt and fifteen conflicts.
+
+
+def _record(store: effect_lease.LeaseStore, aid: str, receipt: dict[str, object],
+            arguments: dict[str, object] | None) -> dict[str, object]:
+    return store.record_action(
+        family=FAMILY, caller=CALLER, action_id=aid,
+        receipt=receipt, arguments=arguments, now=100.0,
+    )
+
+
+def test_d_16_threads_same_arguments_no_exception_one_row(tmp_path: Path) -> None:
+    """12 trials of 16 threads, ONE action_id, the SAME arguments, all
+    starting at once behind a barrier: no exception of any kind, exactly
+    one row, and every answer the same (the stored) receipt."""
+    store = _store(tmp_path)
+    for trial in range(12):
+        aid = _action_id()
+        args = {"trial": trial}
+        receipts = [_receipt(trial * 16 + i) for i in range(16)]
+        results = _concurrent([
+            (lambda r=r, a=args: _record(store, aid, r, a))
+            for r in receipts
+        ])
+        for res in results:
+            assert not isinstance(res, BaseException), f"trial {trial}: {res!r}"
+        # Every answer is the SAME receipt: whichever thread won the
+        # insert, its receipt is what all sixteen calls returned.
+        answers = [json.dumps(r, sort_keys=True) for r in results]
+        submitted = {json.dumps(r, sort_keys=True) for r in receipts}
+        assert len(set(answers)) == 1, f"trial {trial}: answers diverged"
+        assert set(answers) <= submitted, f"trial {trial}: answer is no submitted receipt"
+        assert _count(store, aid) == 1
+
+
+def test_d_16_threads_different_arguments_one_receipt_fifteen_conflicts(
+    tmp_path: Path,
+) -> None:
+    """16 threads, ONE action_id, DIFFERENT arguments per thread: exactly
+    one thread inserts and gets its own receipt back, the other fifteen
+    get ``ActionConflict`` (never a raw sqlite error), and there is one
+    row holding exactly that one receipt."""
+    store = _store(tmp_path)
+    aid = _action_id()
+    receipts = [_receipt(i) for i in range(16)]
+    args = [{"slot": i} for i in range(16)]
+    results = _concurrent([
+        (lambda r=r, a=a: _record(store, aid, r, a))
+        for r, a in zip(receipts, args)
+    ])
+    ok = [r for r in results if not isinstance(r, BaseException)]
+    conflicts = [r for r in results if isinstance(r, effect_lease.ActionConflict)]
+    other = [r for r in results if r not in ok and not isinstance(r, effect_lease.ActionConflict)]
+    assert not other, f"unexpected exceptions: {other!r}"
+    assert len(ok) == 1 and len(conflicts) == 15
+    row = _row(store, FAMILY, CALLER, aid)
+    assert row is not None
+    assert json.loads(row[4]) == ok[0]
+    winner = results.index(ok[0])
+    assert row[8] == effect_lease.argument_digest(args[winner])
+    assert _count(store, aid) == 1
+
+
+# ============================================================== case g --
+# A store file created before the arg_digest column: it opens, the old
+# row keeps its receipt and NULL, and points 15/16 hold on it.
+
+
+def _legacy_store(tmp_path: Path) -> effect_lease.LeaseStore:
+    """Create a store file WITHOUT the arg_digest column (the old schema)
+    and hand back a store opened on it; the constructor's upgrade then
+    adds the column, exactly as _upgrade_schema does for real old files."""
+    path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "CREATE TABLE lease_action ("
+            "family TEXT NOT NULL, caller TEXT NOT NULL, action_id TEXT NOT NULL, "
+            "accepted_at REAL NOT NULL, receipt_json TEXT NOT NULL, "
+            "outcome TEXT, finished_at REAL, outcome_reason TEXT, "
+            "PRIMARY KEY (family, caller, action_id))"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return effect_lease.LeaseStore(path)
+
+
+def _columns(store: effect_lease.LeaseStore) -> list[str]:
+    with sqlite3.connect(Path(store.path)) as conn:
+        return [r[1] for r in conn.execute("PRAGMA table_info(lease_action)")]
+
+
+def test_g_old_file_opens_and_old_row_keeps_receipt_and_null(
+    tmp_path: Path,
+) -> None:
+    store = _legacy_store(tmp_path)
+    # The upgrade ran: the column exists now.
+    assert "arg_digest" in _columns(store)
+    # A row recorded by the OLD code: receipt intact, arg_digest NULL.
+    aid = _action_id()
+    with sqlite3.connect(Path(store.path)) as conn:
+        conn.execute(
+            "INSERT INTO lease_action "
+            "(family, caller, action_id, accepted_at, receipt_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (FAMILY, CALLER, aid, 100.0, json.dumps(_receipt(7), sort_keys=True)),
+        )
+        conn.commit()
+    row = _row(store, FAMILY, CALLER, aid)
+    assert row is not None
+    assert json.loads(row[4]) == _receipt(7)
+    assert row[8] is None  # arg_digest: NULL on an old row
+    # Point 15: arguments=None returns the STORED receipt of the old row.
+    back = store.record_action(
+        family=FAMILY, caller=CALLER, action_id=aid,
+        receipt=_receipt(99), now=200.0,
+    )
+    assert back == _receipt(7)
+    # Point 15: ANY other arguments raise ActionConflict ...
+    with pytest.raises(effect_lease.ActionConflict):
+        store.record_action(
+            family=FAMILY, caller=CALLER, action_id=aid,
+            receipt=_receipt(99), arguments={"x": 1}, now=300.0,
+        )
+    # ... and the old row is NEVER filled in afterwards.
+    row_after = _row(store, FAMILY, CALLER, aid)
+    assert row_after == row
+    assert row_after[8] is None  # still NULL: never backfilled
+
+
+def test_g_old_row_with_unreadable_stored_receipt(tmp_path: Path) -> None:
+    """Point 16 on an old (NULL digest) row: a stored receipt that does
+    not parse to a JSON mapping raises LeaseError reason
+    unreadable_receipt code 409 even for arguments=None; the caller's
+    receipt is never returned in its place."""
+    store = _legacy_store(tmp_path)
+    aid = _action_id()
+    with sqlite3.connect(Path(store.path)) as conn:
+        conn.execute(
+            "INSERT INTO lease_action "
+            "(family, caller, action_id, accepted_at, receipt_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (FAMILY, CALLER, aid, 100.0, "[1, 2, not a mapping"),
+        )
+        conn.commit()
+    with pytest.raises(effect_lease.LeaseError) as excinfo:
+        store.record_action(
+            family=FAMILY, caller=CALLER, action_id=aid,
+            receipt={"ok": True, "seq": 99}, now=200.0,
+        )
+    assert excinfo.value.reason == "unreadable_receipt"
+    assert excinfo.value.code == 409
+
+
+# ============================================================== case h --
+# A second LeaseStore on the same path sees the same rows.
+
+
+def test_h_second_store_on_same_path_replay_and_conflict(tmp_path: Path) -> None:
+    first = _store(tmp_path)
+    aid = _action_id()
+    args = {"who": "first"}
+    stored = first.record_action(
+        family=FAMILY, caller=CALLER, action_id=aid,
+        receipt=_receipt(1), arguments=args, now=100.0,
+    )
+    second = effect_lease.LeaseStore(first.path)
+    # Same arguments: the second store returns the stored receipt.
+    replay = second.record_action(
+        family=FAMILY, caller=CALLER, action_id=aid,
+        receipt=_receipt(2), arguments=args, now=200.0,
+    )
+    assert replay == stored
+    # Other arguments: the second store conflicts, nothing is written.
+    with pytest.raises(effect_lease.ActionConflict):
+        second.record_action(
+            family=FAMILY, caller=CALLER, action_id=aid,
+            receipt=_receipt(3), arguments={"who": "second"}, now=300.0,
+        )
+    assert _count(second, aid) == 1
+    row = _row(second, FAMILY, CALLER, aid)
+    assert row is not None
+    assert json.loads(row[4]) == stored
+
+
+# ============================================================== case i --
+# The gate's arguments keyword: replay and conflict with arguments, as
+# today without them.
+
+
+def _gate(tmp_path: Path, **kwargs: Any) -> effect_lease.LeaseGate:
+    return effect_lease.LeaseGate(_store(tmp_path), **kwargs)
+
+
+def test_i_gate_check_with_arguments_replay_and_conflict(tmp_path: Path) -> None:
+    gate = _gate(tmp_path)
+    gate.store.acquire("overseer", "overseer1", reason="initial", ttl_seconds=10.0)
+    aid = _action_id()
+    args = {"effect": "one"}
+    first = gate.check(
+        caller="overseer1", family="overseer", observed_epoch=1,
+        action_id=aid, arguments=args,
+    )
+    assert first.accept is True
+    assert first.receipt is not None
+    # Same action_id, same arguments: the gate replays and returns the
+    # STORED receipt, not a freshly minted one.
+    replay = gate.check(
+        caller="overseer1", family="overseer", observed_epoch=1,
+        action_id=aid, arguments=args,
+    )
+    assert replay.accept is True
+    assert replay.receipt == first.receipt
+    # Same action_id, different arguments: ActionConflict, nothing else
+    # in the gate changes.
+    with pytest.raises(effect_lease.ActionConflict):
+        gate.check(
+            caller="overseer1", family="overseer", observed_epoch=1,
+            action_id=aid, arguments={"effect": "other"},
+        )
+    # And a second action id with the same arguments records fine.
+    other = gate.check(
+        caller="overseer1", family="overseer", observed_epoch=1,
+        action_id=_action_id(), arguments=args,
+    )
+    assert other.accept is True
+    assert other.receipt is not None
+
+
+def test_i_gate_check_without_arguments_behaves_as_today(tmp_path: Path) -> None:
+    """Callers that pass nothing behave as today: the row gets the digest
+    of null and a replay without arguments returns the stored receipt."""
+    gate = _gate(tmp_path)
+    gate.store.acquire("overseer", "overseer1", reason="initial", ttl_seconds=10.0)
+    aid = _action_id()
+    first = gate.check(
+        caller="overseer1", family="overseer", observed_epoch=1, action_id=aid,
+    )
+    assert first.accept is True
+    assert first.receipt is not None
+    row = _row(gate.store, FAMILY, "overseer1", aid)
+    assert row is not None
+    assert row[8] == effect_lease.argument_digest(None)
+    replay = gate.check(
+        caller="overseer1", family="overseer", observed_epoch=1, action_id=aid,
+    )
+    assert replay.accept is True
+    assert replay.receipt == first.receipt
+    # A different digest still conflicts through the gate.
+    with pytest.raises(effect_lease.ActionConflict):
+        gate.check(
+            caller="overseer1", family="overseer", observed_epoch=1,
+            action_id=aid, arguments={"new": 1},
+        )

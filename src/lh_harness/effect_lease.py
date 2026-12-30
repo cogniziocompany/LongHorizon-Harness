@@ -869,6 +869,7 @@ class LeaseGate:
         family: str,
         observed_epoch: int | None,
         action_id: str | None,
+        arguments: Any = None,
         now: float | None = None,
     ) -> CheckResult:
         """Check whether ``caller`` may cause an effect in ``family``.
@@ -925,6 +926,7 @@ class LeaseGate:
             caller=caller,
             action_id=receipt_id,
             receipt=receipt,
+            arguments=arguments,
             now=cur,
         )
         return CheckResult(
