@@ -2,11 +2,13 @@
 
 The packet (``handoff-packet/v1``) is what the sender hands over; the
 acknowledgement (``handoff-ack/v1``) is the receiver's own statement for
-every outstanding effect; ``decide_release`` (a later slice of this module)
-decides whether a source may be released -- this module itself releases and
-deletes nothing.  A digest is always recomputed with ``document_digest``,
-never trusted; identity comparisons run on canonical bytes, so ``1``,
-``1.0`` and ``True`` stay three different values.  Every public entry copies
+every outstanding effect; ``decide_release`` applies rules a through h to a
+packet, its acknowledgements and the caller's own trusted facts, and returns
+the decision whether a source may be released -- it returns the decision;
+nothing in this module releases or deletes anything.  A digest is always
+recomputed with ``document_digest``, never trusted; identity comparisons run
+on canonical bytes, so ``1``, ``1.0`` and ``True`` stay three different
+values.  Every public entry copies
 its inputs first -- the ``deepcopy`` sits inside the one outer handler
 because it itself can raise on a hostile input -- and works on the copies:
 an input is never mutated and a returned document shares nothing with an
@@ -22,11 +24,18 @@ from __future__ import annotations
 import copy
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
-from .manifest import document_digest
+from .manifest import canonical_bytes, document_digest
 
-__all__ = ["HandoffError", "build_ack", "build_packet"]
+__all__ = [
+    "HandoffError",
+    "ReleaseDecision",
+    "build_ack",
+    "build_packet",
+    "decide_release",
+]
 
 
 class HandoffError(ValueError):
@@ -35,6 +44,22 @@ class HandoffError(ValueError):
     The message names the field that failed and never carries a value from
     a document, so a hostile document cannot smuggle its content in here.
     """
+
+
+@dataclass(frozen=True)
+class ReleaseDecision:
+    """The decision whether a source may be released; this module releases nothing.
+
+    ``may_release`` is ``True`` only on reason ``"accepted"`` -- the single
+    value that permits a release; every other reason keeps the source.
+    ``ack_digest`` is the digest of the one surviving acknowledgement, or
+    ``None`` when there was none.
+    """
+
+    may_release: bool
+    reason: str
+    packet_digest: str
+    ack_digest: str | None
 
 
 class _Refusal(Exception):
@@ -298,3 +323,143 @@ def build_ack(packet: Any, *, receiver: Any, effects: Any,
         # carries the original error or any value of the caller.
         raise HandoffError(reason)
     return ack
+
+
+def _validate_ack(document: Any, packet: dict[str, Any]) -> dict[str, Any]:
+    """Validate a whole ack document; its digest is recomputed, never trusted.
+
+    The receiver's statement must name every effect of ``packet`` exactly
+    once -- no more, no fewer, no duplicates -- and nothing else.
+    """
+    document = _closed_mapping(document, ACK_FIELDS, "ack")
+    if document["schema"] != ACK_SCHEMA:
+        raise _Refusal("schema")
+    ack = _ack_document(
+        packet, document["receiver"], document["effects"], document["decision"])
+    digest = _digest_string(document["digest"], "digest")
+    if ack["digest"] != digest:
+        raise _Refusal("digest")
+    ack["digest"] = digest
+    return ack
+
+
+def _trusted_facts(trusted: Any) -> dict[str, Any]:
+    """The caller's own authenticated facts: exactly scope, sender, receiver,
+    checkpoint, in the packet shapes -- never a document, never a digest."""
+    trusted = _closed_mapping(trusted, {"scope", "sender", "receiver", "checkpoint"},
+                              "trusted")
+    return {"scope": _scope(trusted["scope"]),
+            "sender": _runtime(trusted["sender"], "trusted.sender"),
+            "receiver": _runtime(trusted["receiver"], "trusted.receiver"),
+            "checkpoint": _checkpoint(trusted["checkpoint"])}
+
+
+def _canonical_equal(a: Any, b: Any) -> bool:
+    # Values compare as canonical documents: ``1``, ``1.0`` and ``True`` stay
+    # three different values, and the serialization is refused before it can
+    # leak into a comparison.
+    return canonical_bytes(a) == canonical_bytes(b)
+
+
+def _effect_states(packet: dict[str, Any], ack: dict[str, Any]) -> str:
+    """Rule g: the refusal reason on the effect statements, or ``""``."""
+    # The ack names every packet effect exactly once (rule a), so both lists
+    # cover the same ids -- only the order may differ.
+    by_packet = {entry["effect_id"]: entry["state"]
+                 for entry in packet["outstanding_effects"]}
+    for entry in ack["effects"]:
+        if entry["state"] != by_packet[entry["effect_id"]]:
+            return "effect_disagreement"
+    return ""
+
+
+def _validate_ack_list(acks: Any, packet: dict[str, Any]) -> list[dict[str, Any]]:
+    """Rule a for the acknowledgements: a list or a tuple, each entry a fully
+    validated ack document for this packet; anything else refuses."""
+    if not isinstance(acks, (list, tuple)):
+        raise _Refusal("acks")
+    return [_validate_ack(ack, packet) for ack in acks]
+
+
+def _decide_release(packet: Any, acks: Any, trusted: Any) -> ReleaseDecision:
+    """The rule bodies a through h over deep copies; the caller's one outer
+    handler converts whatever here raises into ``HandoffError``."""
+    # Rule a: the packet, every acknowledgement and the trusted facts are
+    # validated completely; anything malformed is a refusal even when an
+    # earlier rule would already hold.
+    packet = _validate_packet(packet)
+    acks = _validate_ack_list(acks, packet)
+    trusted = _trusted_facts(trusted)
+    # Rule b: the packet must restate the caller's own facts -- compared as
+    # canonical documents, never with ``==`` -- and nobody hands off to
+    # themselves, whatever the epochs.
+    for field in ("scope", "sender", "receiver", "checkpoint"):
+        if not _canonical_equal(packet[field], trusted[field]):
+            raise _Refusal(field)
+    if packet["sender"]["runtime_id"] == packet["receiver"]["runtime_id"]:
+        raise _Refusal("sender.runtime_id")
+    # Rule c: nobody but the exact trusted receiver, with its epoch, may
+    # acknowledge; the sender's identity, a third runtime, an older or newer
+    # epoch all refuse.
+    for ack in acks:
+        if ack["packet_id"] != packet["packet_id"]:
+            raise _Refusal("packet_id")
+        if ack["packet_digest"] != packet["digest"]:
+            raise _Refusal("packet_digest")
+        if ack["checkpoint_digest"] != packet["checkpoint"]["digest"]:
+            raise _Refusal("checkpoint_digest")
+        if ack["next_action_id"] != packet["next_action"]["action_id"]:
+            raise _Refusal("next_action_id")
+        if not _canonical_equal(ack["receiver"], trusted["receiver"]):
+            raise _Refusal("receiver")
+    # Rule d: without an acknowledgement the source is kept.
+    if not acks:
+        return ReleaseDecision(False, "no_acknowledgement", packet["digest"], None)
+    # Rule e: exact repeats of one acknowledgement count once; two different
+    # ones for one packet conflict, even when both accept.
+    digests = {document_digest(ack) for ack in acks}
+    if len(digests) != 1:
+        raise _Refusal("ack")
+    ack = acks[0]
+    # Rule f: a declined handoff keeps the source.
+    if ack["decision"] == "decline":
+        return ReleaseDecision(False, "declined", packet["digest"], ack["digest"])
+    # Rule g: an unknown effect anywhere is reported first; any effect whose
+    # state differs between the two statements is a disagreement.
+    if any(entry["state"] == "unknown" for entry in packet["outstanding_effects"]) \
+            or any(entry["state"] == "unknown" for entry in ack["effects"]):
+        return ReleaseDecision(False, "unknown_effect", packet["digest"], ack["digest"])
+    reason = _effect_states(packet, ack)
+    if reason:
+        return ReleaseDecision(False, reason, packet["digest"], ack["digest"])
+    # Rule h: only this path permits release, and it decides -- nothing here
+    # releases or deletes anything.
+    return ReleaseDecision(True, "accepted", packet["digest"], ack["digest"])
+
+
+def decide_release(packet: Any, acks: Any, *, trusted: Any) -> ReleaseDecision:
+    """Decide whether a source may be released, applying rules a through h.
+
+    Every input is deep-copied before it is read -- the ``deepcopy`` sits
+    inside the one outer handler, as in ``build_packet`` -- and the module
+    works on the copies: an input is never mutated and nothing returned
+    shares an object with an input.  The handler converts every error (a
+    lock, a generator, a cycle, deep nesting, a subclass method that raises)
+    into ``HandoffError`` raised outside the ``except`` block, so neither
+    ``__cause__`` nor ``__context__`` carries a value of the caller; a
+    refusal names the field, never a value from a document.
+    """
+    reason: str | None = None
+    decision: ReleaseDecision | None = None
+    try:
+        packet, acks, trusted = copy.deepcopy([packet, acks, trusted])
+        decision = _decide_release(packet, acks, trusted)
+    except _Refusal as exc:
+        reason = exc.field
+    except Exception as exc:  # a lock, a generator, a cycle, depth, a subclass
+        reason = type(exc).__name__
+    if reason is not None:
+        # Raised outside the handler: neither ``__cause__`` nor ``__context__``
+        # carries the original error or any value of the caller.
+        raise HandoffError(reason)
+    return decision
