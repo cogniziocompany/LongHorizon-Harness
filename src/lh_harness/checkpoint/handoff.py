@@ -437,7 +437,7 @@ def _decide_release(packet: Any, acks: Any, trusted: Any) -> ReleaseDecision:
     first = canonical_bytes(acks[0])
     for ack in acks[1:]:
         if canonical_bytes(ack) != first:
-            raise _Refusal("ack")
+            raise _Refusal("conflicting acknowledgements")
     ack = acks[0]
     # Rule f: a declined handoff keeps the source.
     if ack["decision"] == "decline":
