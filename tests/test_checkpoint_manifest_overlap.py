@@ -131,3 +131,101 @@ def test_a_overlapping_changes_are_refused_by_the_chain_check():
     base, deltas, handoff = _chain(d1_changes={"a": {}, "a.b": 1})
     with pytest.raises(IncompleteContext):
         validate_chain(base, deltas, handoff=TrustedHandoff.from_document(handoff))
+
+
+def _link(base, specs):
+    """Link ``specs`` ((delta_id, changes-or-None), ...) after ``base``.
+
+    The terminal handoff is the last delta, so a refusal anywhere in the
+    chain raises before the terminal comparison ever runs.
+    """
+    base = dict(base)
+    documents, previous_id, previous_digest = [], "cp-base", base["digest"]
+    for delta_id, changes in specs:
+        document = _delta_doc(
+            delta_id, len(documents) + 1, previous_id, previous_digest, changes=changes
+        )
+        documents.append(document)
+        previous_id, previous_digest = delta_id, document["digest"]
+    return base, documents, _handoff_doc(base, documents[-1])
+
+
+# --------------------------------------------------------------------------
+# (b) refused: both orders, three levels, in the first/middle/last delta
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"a": {}, "a.b": 1},  # parent before child
+        {"a.b": 1, "a": {}},  # child before parent
+        {"a": {}, "a.b": 1, "a.b.c": 2},  # three levels, every pair related
+    ],
+)
+def test_b_parent_child_and_three_levels_are_refused(changes):
+    base, deltas, handoff = _chain(changes)
+    with pytest.raises(IncompleteContext):
+        validate_chain(base, deltas, handoff=TrustedHandoff.from_document(handoff))
+
+
+@pytest.mark.parametrize(
+    "specs",
+    [
+        (("d-1", {"a": {}, "a.b": 1}), ("d-2", {"b": 1})),  # overlap first
+        (("d-1", {"b": 1}), ("d-2", {"a": {}, "a.b": 1})),  # overlap middle
+        (("d-1", {"b": 1}), ("d-2", {"c": 1}), ("d-3", {"a": {}, "a.b": 1})),  # last
+    ],
+)
+def test_b_overlap_in_the_first_middle_and_last_delta(specs):
+    base, deltas, handoff = _link(_base_doc(), specs)
+    with pytest.raises(IncompleteContext):
+        validate_chain(base, deltas, handoff=TrustedHandoff.from_document(handoff))
+
+
+# --------------------------------------------------------------------------
+# (c) still accepted: prefix letters, siblings, repeated paths, removals
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"a": {}, "ab": 1},  # whole path parts count: a is not a prefix of ab
+        {"a.b": 1, "a.c": 2},  # siblings share a prefix, contain nothing
+    ],
+)
+def test_c_prefix_letters_and_siblings_stay_accepted(changes):
+    base, deltas, handoff = _chain(changes)
+    validate_chain(base, deltas, handoff=TrustedHandoff.from_document(handoff))
+
+
+def test_c_the_same_path_in_two_different_deltas_stays_accepted():
+    base, deltas, handoff = _link(_base_doc(), (("d-1", {"a": {}}), ("d-2", {"a": 1})))
+    validate_chain(base, deltas, handoff=TrustedHandoff.from_document(handoff))
+
+
+def test_c_overlapping_removals_stay_accepted_like_restore():
+    """restore.py lines 234-237 refuse only the changes case; a chain that
+    restore can apply must keep validating, so removals overlap is accepted."""
+    base = _base_doc()
+    d1 = _delta_doc("d-1", 1, "cp-base", base["digest"], removals=["a", "a.b"])
+    base, deltas, handoff = base, [d1], _handoff_doc(base, d1)
+    validate_chain(base, deltas, handoff=TrustedHandoff.from_document(handoff))
+
+
+# --------------------------------------------------------------------------
+# (e) the refusal names the rule only -- never a path or a value
+# --------------------------------------------------------------------------
+
+
+def test_e_no_path_or_value_appears_in_the_error_or_its_chain():
+    base, deltas, handoff = _chain({"a": {}, "a.b": 1})
+    with pytest.raises(IncompleteContext) as caught:
+        validate_chain(base, deltas, handoff=TrustedHandoff.from_document(handoff))
+    # The message names the rule (the ``changes`` keys); it must carry none
+    # of the delta's own paths or values -- only the rule, as restore does.
+    text = str(caught.value)
+    assert "a.b" not in text
+    assert "cp-" not in text  # no checkpoint/delta id either
+    assert "1" not in text
