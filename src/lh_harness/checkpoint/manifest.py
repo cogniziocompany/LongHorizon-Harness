@@ -918,6 +918,20 @@ def validate_delta_manifest(
     if document.get("predecessor_digest") != previous_digest:
         raise IncompleteContext("delta predecessor content digest mismatch")
 
+    # The digest sorts the keys, so it can not tell which of ``a`` and
+    # ``a.b`` was written last: one digest would stand for two states.
+    # Whole path parts count: ``a`` and ``ab`` do not contain each other.
+    # Non-string keys are left to the canonical digest below; the refusal
+    # names the rule only, never a path or a value.  restore.py lines
+    # 234-237 refuse exactly this case; both removals cases it accepts.
+    changes = document.get("changes")
+    if isinstance(changes, Mapping):
+        keys = [key for key in changes if isinstance(key, str)]
+        for first in keys:
+            for second in keys:
+                if first != second and _path_relation(first, second) != "unrelated":
+                    raise IncompleteContext("delta changes keys contain each other")
+
     computed = document_digest(document)
     if document.get("digest") != computed:
         raise IncompleteContext("delta self-digest mismatch")

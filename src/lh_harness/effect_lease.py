@@ -25,14 +25,17 @@ JSON-RPC, or HTTP.  Tests inject a path; the wire layer injects a
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Mapping as _MappingABC
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
@@ -59,6 +62,11 @@ _REASON_MAX = 128
 OUTCOMES: frozenset[str] = frozenset({"done", "failed"})
 OUTCOME_UNKNOWN = "unknown"
 _OUTCOME_REASON_MAX = 200  # the short reason, kept on the same row
+
+# Nesting bound for argument digests: the outermost value is depth 1 and
+# every contained mapping, list or tuple adds one.  64 nested containers
+# are allowed; a 65th is refused before the store is opened.
+_ARGUMENT_DEPTH_MAX = 64
 
 LEASE_DB_SUFFIX = ".lease.db"
 
@@ -199,6 +207,34 @@ class EvidenceRequired(LeaseError):
         )
 
 
+class ActionConflict(LeaseError):
+    """An action id was recorded before with a DIFFERENT argument digest.
+    The first receipt stands; nothing is written on the conflict."""
+
+    code = 409
+
+    def __init__(self, action_id: str) -> None:
+        super().__init__(
+            "action_conflict",
+            "this action_id was already accepted with different arguments",
+            action_id=action_id,
+        )
+
+
+class UnreadableArguments(LeaseError):
+    """The arguments (or a receipt) are not a value the digest walk
+    accepts.  The message names no value and the exception carries no
+    chain back into the caller's data."""
+
+    code = 400
+
+    def __init__(self) -> None:
+        super().__init__(
+            "unreadable_arguments",
+            "arguments are not a JSON-safe value",
+        )
+
+
 # ----------------------------------------------------------------- the record --
 
 
@@ -277,6 +313,7 @@ class LeaseStore:
                     outcome TEXT,
                     finished_at REAL,
                     outcome_reason TEXT,
+                    arg_digest TEXT,
                     PRIMARY KEY (family, caller, action_id)
                     );
                 CREATE INDEX IF NOT EXISTS idx_lease_action_accepted
@@ -287,10 +324,17 @@ class LeaseStore:
 
     @staticmethod
     def _upgrade_schema(conn: sqlite3.Connection) -> None:
-        """Add the outcome columns to a store file created before them.
-        ``ALTER TABLE ... ADD COLUMN`` keeps the rows (NULL = unknown)."""
+        """Add the outcome columns and ``arg_digest`` to a store file
+        created before them.  ``ALTER TABLE ... ADD COLUMN`` keeps the
+        rows (NULL = unknown; for ``arg_digest`` NULL marks a row
+        recorded before arguments were bound)."""
         present = {r["name"] for r in conn.execute("PRAGMA table_info(lease_action)")}
-        for column, decl in (("outcome", "TEXT"), ("finished_at", "REAL"), ("outcome_reason", "TEXT")):
+        for column, decl in (
+            ("outcome", "TEXT"),
+            ("finished_at", "REAL"),
+            ("outcome_reason", "TEXT"),
+            ("arg_digest", "TEXT"),
+        ):
             if column in present:
                 continue
             try:
@@ -566,32 +610,96 @@ class LeaseStore:
         action_id: str,
         receipt: dict[str, object],
         now: float | None = None,
+        arguments: Any = None,
     ) -> dict[str, object]:
-        """Record one accepted action; return the original receipt if
-        ``(family, caller, action_id)`` was previously recorded.
+        """Record one accepted action, bound to the digest of its
+        arguments, and return the ORIGINAL receipt if
+        ``(family, caller, action_id)`` was previously recorded with the
+        SAME digest.
+
+        ``arguments`` defaults to ``None``, which is a valid value: its
+        digest is the digest of ``null``.  Callers that pass nothing
+        behave as before.  The digest is computed, and the receipt is
+        checked with the same walk, BEFORE the store is opened: an
+        unreadable argument or receipt (``UnreadableArguments``) never
+        touches the database file.
+
+        Inside ONE transaction (``BEGIN IMMEDIATE``) the row is read and
+        decided:
+
+        * absent: insert it with ``arg_digest`` and return the receipt;
+        * present, same digest: return the STORED receipt, not the
+          caller's;
+        * present, another digest: ``ActionConflict`` -- nothing is
+          written, the stored receipt stands;
+        * present, ``arg_digest`` NULL (a row recorded before arguments
+          were bound): ``arguments=None`` returns the stored receipt,
+          any other ``arguments`` raises ``ActionConflict``; the old row
+          is never filled in afterwards.
+
+        A stored ``receipt_json`` that no longer parses to a JSON mapping
+        (the defects D3/D4) raises ``LeaseError``, reason
+        ``unreadable_receipt``, code 409, in every case above; the
+        caller's receipt is never returned in its place.  Digests are
+        compared as strings; arguments and receipts are never compared
+        with ``==``.
         """
         if family not in FAMILIES:
             raise UnknownFamily(family)
         if not _ACTION_ID_RE.match(action_id or ""):
             raise MalformedActionId(action_id)
+        # BEFORE the store is opened: the digest of the arguments and the
+        # same-walk check of the receipt.  ``arguments=None`` is valid and
+        # has the digest of null.
+        digest = argument_digest(arguments)
+        _check_receipt(receipt)
         cur = time.time() if now is None else now
         with self._conn() as conn:
-            existing = conn.execute(
-                "SELECT receipt_json FROM lease_action "
-                "WHERE family = ? AND caller = ? AND action_id = ?",
-                (family, caller, action_id),
-            ).fetchone()
-            if existing is not None:
-                try:
-                    return json.loads(existing["receipt_json"])
-                except (TypeError, ValueError):
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = conn.execute(
+                    "SELECT receipt_json, arg_digest FROM lease_action "
+                    "WHERE family = ? AND caller = ? AND action_id = ?",
+                    (family, caller, action_id),
+                ).fetchone()
+                if existing is None:
+                    conn.execute(
+                        "INSERT INTO lease_action"
+                        "(family, caller, action_id, accepted_at, receipt_json, arg_digest) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (
+                            family,
+                            caller,
+                            action_id,
+                            cur,
+                            json.dumps(receipt, sort_keys=True),
+                            digest,
+                        ),
+                    )
                     return receipt
-            conn.execute(
-                "INSERT INTO lease_action(family, caller, action_id, accepted_at, receipt_json) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (family, caller, action_id, cur, json.dumps(receipt, sort_keys=True)),
-            )
-        return receipt
+                try:
+                    stored = json.loads(existing["receipt_json"])
+                except (TypeError, ValueError):
+                    stored = None
+                if not isinstance(stored, dict):
+                    # D3/D4: a stored receipt that does not parse to a JSON
+                    # mapping.  The caller's receipt is never returned in
+                    # its place; the row is left alone.
+                    raise LeaseError(
+                        "unreadable_receipt",
+                        "the stored receipt is not a JSON mapping",
+                        action_id=action_id,
+                    )
+                if existing["arg_digest"] is None:
+                    # An old row, recorded before arguments were bound.
+                    if arguments is None:
+                        return stored
+                    raise ActionConflict(action_id)
+                if existing["arg_digest"] == digest:
+                    return stored
+                raise ActionConflict(action_id)
+            finally:
+                conn.execute("COMMIT")
 
     def look_up_action(
         self,
@@ -761,6 +869,7 @@ class LeaseGate:
         family: str,
         observed_epoch: int | None,
         action_id: str | None,
+        arguments: Any = None,
         now: float | None = None,
     ) -> CheckResult:
         """Check whether ``caller`` may cause an effect in ``family``.
@@ -817,6 +926,7 @@ class LeaseGate:
             caller=caller,
             action_id=receipt_id,
             receipt=receipt,
+            arguments=arguments,
             now=cur,
         )
         return CheckResult(
@@ -917,6 +1027,108 @@ def _validate_reason(reason: str) -> None:
         raise ValueError(f"reason must be 1..{_REASON_MAX} characters on one line")
 
 
+# ------------------------------------------------------- argument digest --
+
+
+def _check_argument(value: Any, depth: int, on_path: set[int]) -> None:
+    """Walk one value and prove it is digestable, or raise.
+
+    Allowed: None, str, bool, int, a finite float, a mapping whose keys
+    are all str, a list, a tuple.  The scalars are checked by EXACT type
+    (``type(value) is str`` and friends, never ``isinstance``) because a
+    subclass may lie when it is compared or encoded.  The outermost value
+    is depth 1; each contained mapping, list or tuple adds one, and a
+    container found deeper than ``_ARGUMENT_DEPTH_MAX`` refuses.  A
+    container whose ``id`` is already on the path is a cycle.  Every
+    refusal is a plain ``ValueError``; ``argument_digest`` turns EVERY
+    error of this walk into one ``UnreadableArguments``.
+    """
+    if value is None:
+        return
+    t = type(value)
+    if t is str:
+        # A lone surrogate would make json.dumps raise a raw error;
+        # refuse it in the walk instead.
+        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+            raise ValueError("string contains a lone surrogate")
+        return
+    if t is bool or t is int:
+        return
+    if t is float:
+        if not math.isfinite(value):
+            raise ValueError("float is not finite")
+        return
+    if t in (list, tuple) or isinstance(value, _MappingABC):
+        if depth > _ARGUMENT_DEPTH_MAX:
+            raise ValueError("nesting is too deep")
+        ident = id(value)
+        if ident in on_path:
+            raise ValueError("value contains a cycle")
+        on_path.add(ident)
+        try:
+            if t in (list, tuple):
+                for item in value:
+                    _check_argument(item, depth + 1, on_path)
+            else:
+                for key, item in value.items():
+                    if type(key) is not str:
+                        raise ValueError("mapping key is not a str")
+                    _check_argument(item, depth + 1, on_path)
+        finally:
+            on_path.discard(ident)
+        return
+    raise ValueError(f"type {t.__name__} is not allowed")
+
+
+def argument_digest(arguments: Any) -> str:
+    """64 lowercase hex: the sha256 of the canonical JSON of a checked
+    value.
+
+    The value is checked first (``_check_argument``) and then dumped with
+    ``sort_keys=True, separators=(",", ":"), allow_nan=False``: a list and
+    a tuple with the same items share one digest, key order does not
+    matter, and 1 / 1.0 / True have three different digests.  A single
+    outer place turns EVERY error of the check or of the dump into
+    ``UnreadableArguments`` -- a lock, a generator, a spent iterator, a
+    set, bytes, a cycle, nesting deeper than 64, a non-str key, NaN,
+    infinity, a mapping whose methods raise, a lone surrogate.  The
+    error is noted in one place and the ``UnreadableArguments`` is
+    raised AFTER the except block, so neither ``__cause__`` nor
+    ``__context__`` carries anything of the caller and the message
+    names no value.
+    """
+    unreadable = False
+    try:
+        _check_argument(arguments, 1, set())
+        canonical = json.dumps(
+            arguments, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+    except Exception:
+        unreadable = True
+    if unreadable:
+        raise UnreadableArguments()
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _check_receipt(receipt: Any) -> None:
+    """Check a receipt with the same walk as the arguments: it must be a
+    mapping and its contents must be digestable.  Like
+    ``argument_digest``, one outer place turns every error into
+    ``UnreadableArguments``, raised AFTER the except block so neither
+    ``__cause__`` nor ``__context__`` carries anything of the caller.
+    """
+    unreadable = False
+    try:
+        if not isinstance(receipt, _MappingABC):
+            raise ValueError("receipt is not a mapping")
+        _check_argument(receipt, 1, set())
+        json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except Exception:
+        unreadable = True
+    if unreadable:
+        raise UnreadableArguments()
+
+
 __all__ = [
     "FAMILIES",
     "DEFAULT_TTL_SECONDS",
@@ -932,11 +1144,14 @@ __all__ = [
     "LeaseTaken",
     "PairOnly",
     "EvidenceRequired",
+    "ActionConflict",
+    "UnreadableArguments",
     "LeaseRecord",
     "LeaseStore",
     "LeaseGate",
     "CheckResult",
     "OUTCOMES",
     "OUTCOME_UNKNOWN",
+    "argument_digest",
     "is_enabled",
 ]
