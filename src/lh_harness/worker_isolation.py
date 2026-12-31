@@ -564,7 +564,7 @@ def end_worker_group(
     if not cgroup_path or not cgroup_path.strip("/"):
         return GroupEnd(False, 0, 0, "no_group")
     parts = cgroup_path.strip("/").split("/")
-    if ".." in parts or "." in parts or not parts[-1].startswith("worker-"):
+    if {"", ".", ".."} & set(parts) or not parts[-1].startswith("worker-"):
         return GroupEnd(False, 0, 0, "not_a_worker_group")
     here = _cgroup_of_pid(os.getpid())
     own = (here or "").strip("/")
@@ -579,6 +579,11 @@ def end_worker_group(
     group = base / target
     if any((base / Path(*parts[: i + 1])).is_symlink() for i in range(len(parts))):
         return GroupEnd(False, 0, 0, "link_in_path")
+    # The names were compared above; this compares the folders themselves, so
+    # that no other way of writing the path leads to a group that holds us.
+    mine = [base / own, *(base / own).parents] if own else []
+    if group.is_dir() and any(p.is_dir() and p.samefile(group) for p in mine):
+        return GroupEnd(False, 0, 0, "own_group")
 
     def alive() -> int:
         count = 0

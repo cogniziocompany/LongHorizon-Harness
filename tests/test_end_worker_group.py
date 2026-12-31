@@ -210,3 +210,25 @@ def test_a_link_is_never_followed(tmp_path, own_cgroup, link, path) -> None:
     ended = end_worker_group(path, root=tmp_path)
     assert (ended.ok, ended.reason) == (False, "link_in_path")
     assert (group / "cgroup.kill").read_text(encoding="utf-8") == ""
+
+
+@pytest.mark.parametrize("path", ["/svc//worker-a", "/svc///worker-a", "//svc//worker-a"])
+@pytest.mark.parametrize("own", ["/svc/worker-a", "/svc/worker-a/main"])
+def test_no_spelling_of_the_path_reaches_the_own_group(tmp_path, monkeypatch, path, own) -> None:
+    """An empty part of the path must not hide that the group is ours."""
+    monkeypatch.setattr(worker_isolation, "_cgroup_of_pid", lambda _pid: own)
+    group = make_group(tmp_path)
+    (tmp_path / own.strip("/")).mkdir(parents=True, exist_ok=True)
+    ended = end_worker_group(path, root=tmp_path)
+    assert (ended.ok, ended.reason) == (False, "not_a_worker_group")
+    assert (group / "cgroup.kill").read_text(encoding="utf-8") == ""
+
+
+def test_the_folders_are_compared_not_only_the_names(tmp_path, monkeypatch) -> None:
+    """If /proc writes our own group in another way, the folder still tells."""
+    monkeypatch.setattr(worker_isolation, "_cgroup_of_pid", lambda _pid: "/svc//worker-a/main")
+    group = make_group(tmp_path)
+    (group / "main").mkdir()
+    ended = end_worker_group("/svc/worker-a", root=tmp_path)
+    assert (ended.ok, ended.reason) == (False, "own_group")
+    assert (group / "cgroup.kill").read_text(encoding="utf-8") == ""
