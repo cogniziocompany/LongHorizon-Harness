@@ -558,17 +558,27 @@ def end_worker_group(
     group this module made, its last name starting with ``worker-``, is ever
     touched: never the root, the service, or the group this process is in.
     Writing ``1`` to ``cgroup.kill`` ends the group and all groups below it.
+    ``ok`` is what was read at that moment, no promise: a process that somebody
+    moves into the group afterwards is not covered.
     """
     if not cgroup_path or not cgroup_path.strip("/"):
         return GroupEnd(False, 0, 0, "no_group")
     parts = cgroup_path.strip("/").split("/")
     if ".." in parts or "." in parts or not parts[-1].startswith("worker-"):
         return GroupEnd(False, 0, 0, "not_a_worker_group")
-    own = (_cgroup_of_pid(os.getpid()) or "").strip("/")
+    here = _cgroup_of_pid(os.getpid())
+    own = (here or "").strip("/")
+    if not here:
+        # Without knowing where this process lives nobody can say that the
+        # target is not its own group.
+        return GroupEnd(False, 0, 0, "own_group_unknown")
     target = "/".join(parts)
     if own == target or own.startswith(target + "/"):
         return GroupEnd(False, 0, 0, "own_group")
-    group = Path(root or CGROUP_ROOT) / target
+    base = Path(root or CGROUP_ROOT)
+    group = base / target
+    if any((base / Path(*parts[: i + 1])).is_symlink() for i in range(len(parts))):
+        return GroupEnd(False, 0, 0, "link_in_path")
 
     def alive() -> int:
         count = 0

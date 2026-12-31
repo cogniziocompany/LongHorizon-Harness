@@ -182,3 +182,31 @@ def test_unwritable_kill_file_fails_loudly(own_cgroup: str, tmp_path: Path) -> N
     result = end_worker_group("/svc/worker-a", root=tmp_path, sleep=killing_sleep(group))
     assert result.ok is False
     assert result.reason.startswith("unreadable:")
+
+
+@pytest.mark.parametrize("here", [None, ""])
+def test_an_unknown_own_group_refuses(tmp_path, monkeypatch, here) -> None:
+    """Nobody can say the target is not our own group: nothing is written."""
+    monkeypatch.setattr(worker_isolation, "_cgroup_of_pid", lambda _pid: here)
+    group = make_group(tmp_path)
+    ended = end_worker_group("/svc/worker-a", root=tmp_path)
+    assert (ended.ok, ended.reason) == (False, "own_group_unknown")
+    assert (group / "cgroup.kill").read_text(encoding="utf-8") == ""
+
+
+def test_an_own_group_at_the_top_is_known(tmp_path, monkeypatch) -> None:
+    """Inside a container the service may sit at "/": known, and not the target."""
+    monkeypatch.setattr(worker_isolation, "_cgroup_of_pid", lambda _pid: "/")
+    group = make_group(tmp_path)
+    ended = end_worker_group("/svc/worker-a", root=tmp_path, sleep=killing_sleep(group))
+    assert ended.ok
+
+
+@pytest.mark.parametrize("link,path", [("svc/worker-b", "/svc/worker-b"), ("alias", "/alias/worker-a")])
+def test_a_link_is_never_followed(tmp_path, own_cgroup, link, path) -> None:
+    """A link named like a worker, or above one, may point at any group."""
+    group = make_group(tmp_path)
+    (tmp_path / link).symlink_to(group if link.endswith("b") else group.parent)
+    ended = end_worker_group(path, root=tmp_path)
+    assert (ended.ok, ended.reason) == (False, "link_in_path")
+    assert (group / "cgroup.kill").read_text(encoding="utf-8") == ""
