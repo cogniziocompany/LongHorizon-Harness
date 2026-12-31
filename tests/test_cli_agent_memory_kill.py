@@ -1,14 +1,12 @@
 """The adapter records a cgroup OOM kill that happens INSIDE a worker.
 
-easybutt0n-516: ``classify_memory_death`` names the death of the WORKER
-itself and never sees a child the kernel killed inside a worker that lives
-on.  The evidence is the worker cgroup's own ``oom_kill`` counter RISING
-across ONE episode; "Killed", exit 137 and signal 9 are not evidence.  The
-reader takes its cgroup root as a parameter, so this drives a fake cgroup
-folder under ``tmp_path``: no real cgroup is touched.
-
-easybutt0n-516 (correction): the adapter also records whether the AGENT's OWN
-process ended by SIGKILL, under ``memory_kill["agent_killed"]``.
+easybutt0n-516: the evidence is the worker cgroup's own ``oom_kill`` counter
+RISING across ONE episode.  The reader takes its cgroup root as a parameter,
+so this drives a fake cgroup folder under ``tmp_path``: no real cgroup is
+touched.  The counter rises for EVERY process in the group, so the adapter
+also records whether the AGENT's OWN process ended by SIGKILL (exit code -9
+or 137, or the shell's line "Killed" as the END of the agent's output),
+under ``memory_kill["agent_killed"]``.
 """
 
 from __future__ import annotations
@@ -53,22 +51,34 @@ def test_the_reader_takes_its_cgroup_root_as_a_parameter(tmp_path):
     assert read_scope_oom_kills("fake.scope", cgroup_root=tmp_path) == 7
 
 
-def test_a_risen_counter_is_recorded_on_the_episode_metadata(tmp_path):
-    """(i) A real short child that bumps the counter leaves the evidence."""
+@pytest.mark.parametrize(
+    "label,tail,agent_killed,exit_code", [
+        ("agent alive", "printf 'done\\n'", False, 0),
+        ("exit -9", "kill -9 $$", True, -9),
+        ("exit 137", "( sleep 0.1 & kill -9 $!; wait ); exit 137", True, 137),
+        ("killed line", "printf 'Killed\\n' >&2; exit 0", True, 0),
+        ("killed in the middle",
+         "printf 'Killed\\nstill working\\nthe end\\n' >&2; exit 0", False, 0),
+    ],
+)
+def test_a_risen_counter_is_recorded_with_the_death_of_the_agent(
+    tmp_path, label, tail, agent_killed, exit_code
+):
+    """(a), (i) A rise leaves the evidence AND says whether the AGENT died."""
     folder = _write_cgroup(tmp_path, oom_kill=3)
     # The child raises the counter itself, as the kernel's OOM killer would.
-    child = (
-        f"printf 'started\\n'; printf 'oom_kill 5\\n' >> {folder / 'memory.events'}; "
-        f"printf 'done\\n'")
+    child = (f"printf 'started\\n'; printf 'oom_kill 5\\n' >> {folder / 'memory.events'}; "
+             f"{tail}")
     result = _run(tmp_path, child)
     memory_kill = result.metadata.get("memory_kill")
-    assert memory_kill is not None
-    assert memory_kill["kills"] == 2
-    assert memory_kill["limit_bytes"] == _TWO_GIB
-    assert memory_kill["peak_bytes"] == _TWO_GIB
-    assert memory_kill["agent_killed"] is False  # the agent ended by itself
-    assert result.status == "done"  # a healthy episode stays healthy
-    assert result.error is None
+    assert memory_kill is not None, label
+    assert memory_kill["kills"] == 2, label
+    assert memory_kill["limit_bytes"] == _TWO_GIB, label
+    assert memory_kill["peak_bytes"] == _TWO_GIB, label
+    assert memory_kill["agent_killed"] is agent_killed, label
+    assert result.metadata["exit_code"] == exit_code, label
+    # A healthy episode stays healthy; a dead one is an error.
+    assert result.status == ("error" if agent_killed else "done"), label
 
 
 @pytest.mark.parametrize(
@@ -89,17 +99,3 @@ def test_reading_the_cgroup_never_raises_on_a_broken_folder(tmp_path):
     (broken / "memory.events").write_text("not a number\n", encoding="utf-8")
     assert read_scope_oom_kills("broken.scope", cgroup_root=tmp_path) is None
     assert read_scope_oom_kills(None, cgroup_root=tmp_path) is None
-
-
-def test_a_killed_agent_is_recorded_as_the_agent_being_killed(tmp_path):
-    """The adapter says the AGENT itself was killed, not just its group."""
-    folder = _write_cgroup(tmp_path, oom_kill=3)
-    # The counter rises and then the kernel kills the agent's own process.
-    child = (f"printf 'started\\n'; printf 'oom_kill 5\\n' >> {folder / 'memory.events'}; "
-             f"kill -9 $$")
-    result = _run(tmp_path, child)
-    memory_kill = result.metadata.get("memory_kill")
-    assert memory_kill is not None
-    assert memory_kill["kills"] == 2
-    assert memory_kill["agent_killed"] is True
-    assert result.status == "error"

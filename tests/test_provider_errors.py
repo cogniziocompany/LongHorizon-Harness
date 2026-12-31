@@ -187,10 +187,9 @@ def test_rate_limit_keeps_precedence_over_499():
 # --- easybutt0n-516: a cgroup OOM kill is not a provider error -------------
 # The counter rises for EVERY process in the worker's group, also for a test
 # command the agent started.  So ``out_of_memory`` needs BOTH: the counter
-# rose during the episode AND the AGENT's own process ended by SIGKILL (exit
-# code -9 or 137, or the shell's line "Killed" as the END of the agent's
-# output).  A rise without that changes neither kind nor abort_reason; the
-# other failure's message gains ONE short sentence.
+# rose AND the AGENT's own process ended by SIGKILL (exit code -9 or 137, or
+# the shell's line "Killed" as the END of the agent's output).  A rise without
+# that changes neither kind nor abort_reason; the message gains ONE sentence.
 
 _LIMIT_BYTES = 2 * 1024 * 1024 * 1024  # 2048 MB
 _PEAK_BYTES = 3 * 1024 * 1024 * 1024  # 3072 MB
@@ -204,10 +203,9 @@ def _memory_kill(kills=2, agent_killed=False):
             "agent_killed": agent_killed}
 
 
-def _classify(status, error, metadata, actions_log=""):
+def _classify(status, error, metadata):
     """Classify one episode and fail loudly when there is no failure."""
-    result = EpisodeResult(status=status, error=error, metadata=metadata,
-                           actions_log=actions_log)
+    result = EpisodeResult(status=status, error=error, metadata=metadata)
     failure = classify_agent_runtime_failure(result)
     assert failure is not None, f"no failure for {metadata!r}"
     return failure
@@ -218,25 +216,31 @@ def _alive(kills=2):
     return {"memory_kill": _memory_kill(kills), "exit_code": 0}
 
 
-def _killed(exit_code=-9):
-    """The episode metadata of an agent that ended by SIGKILL."""
-    return {"memory_kill": _memory_kill(agent_killed=True), "exit_code": exit_code}
+def _killed(exit_code=-9, stderr_tail=None):
+    """The metadata of an agent killed by SIGKILL; ``stderr_tail`` is where
+    the agent's own output lands, not the actions log.
+    """
+    metadata = {"memory_kill": _memory_kill(agent_killed=True), "exit_code": exit_code}
+    if stderr_tail is not None:
+        metadata["stderr_tail"] = stderr_tail
+    return metadata
+
 
 @pytest.mark.parametrize(
-    "label,metadata,actions_log", [
-        ("exit -9", _killed(), ""),
-        ("exit 137", _killed(137), ""),
-        ("killed line", _killed(0), "working\nKilled"),
+    "label,metadata", [
+        ("exit -9", _killed()),
+        ("exit 137", _killed(137)),
+        ("killed line", _killed(0, stderr_tail="working\nKilled")),
     ],
 )
-def test_a_rise_with_a_killed_agent_is_out_of_memory(label, metadata, actions_log):
+def test_a_rise_with_a_killed_agent_is_out_of_memory(label, metadata):
     """(b), (c), (d) A rise AND the agent's own SIGKILL: the memory limit."""
-    failure = _classify("error", _RATE_LIMIT, metadata, actions_log)
+    failure = _classify("error", _RATE_LIMIT, metadata)
     assert failure.kind == "out_of_memory", label
     assert failure.abort_reason == "out_of_memory", label
     assert "2048" in failure.message, label  # the limit in MB
     assert "3072" in failure.user_message, label  # the peak in MB
-    assert "2" in failure.message, label  # the kill count
+    assert "2 OOM kill(s)" in failure.message, label  # the kill count
     # The same rise WITHOUT the agent's own death is NOT a memory kill.
     sibling = _classify("error", _RATE_LIMIT, _alive())
     assert sibling.kind == "rate_limit", label
@@ -244,27 +248,27 @@ def test_a_rise_with_a_killed_agent_is_out_of_memory(label, metadata, actions_lo
 
 
 @pytest.mark.parametrize(
-    "label,status,error,metadata,actions_log,kind,kills", [
-        ("rise, agent alive", "error", _RATE_LIMIT, _alive(1), "", "rate_limit", 1),
-        ("killed in the middle", "error", _RATE_LIMIT, _killed(0),
-         "Killed\nstill working\nthe end", "rate_limit", 2),
-        ("timeout", "timeout", "Episode timed out after 1800s.", _killed(-1), "",
+    "label,status,error,metadata,kind,kills", [
+        ("rise, agent alive", "error", _RATE_LIMIT, _alive(1), "rate_limit", 1),
+        ("killed in the middle", "error", _RATE_LIMIT,
+         _killed(0, stderr_tail="Killed\nstill working\nthe end"), "rate_limit", 2),
+        # (e) The harness kills the agent at the time limit with the SAME
+        # signal, so only the status tells the two apart: it stays a timeout.
+        ("timeout", "timeout", "Episode timed out after 1800s.", _killed(-9),
          "timeout", 2),
-        ("no rise", "error", _RATE_LIMIT, {"exit_code": -9}, "", "rate_limit", 0),
-        ("killed word only", "error", _FAULT_TEXT, {}, "", "provider_error", 0),
-        ("no evidence", "error", _RATE_LIMIT, {}, "", "rate_limit", 0),
-        ("unreadable", "error", _RATE_LIMIT, {"memory_kill": None}, "",
-         "rate_limit", 0),
+        ("no rise", "error", _RATE_LIMIT, {"exit_code": -9}, "rate_limit", 0),
+        ("killed word only", "error", _FAULT_TEXT, {}, "provider_error", 0),
+        ("no evidence", "error", _RATE_LIMIT, {}, "rate_limit", 0),
+        ("unreadable", "error", _RATE_LIMIT, {"memory_kill": None}, "rate_limit", 0),
         ("zero kills", "error", _RATE_LIMIT,
          {"memory_kill": {"kills": 0, "limit_bytes": None, "peak_bytes": None}},
-         "", "rate_limit", 0),
+         "rate_limit", 0),
     ],
 )
 def test_without_the_agents_own_death_the_answer_is_unchanged(
-    label, status, error, metadata, actions_log, kind, kills
-):
+    label, status, error, metadata, kind, kills):
     """(a), (d), (e), (f) No SIGKILL of the agent: today's answer, unchanged."""
-    failure = _classify(status, error, metadata, actions_log)
+    failure = _classify(status, error, metadata)
     assert failure.kind == kind, label
     assert failure.abort_reason == f"provider_{kind}", label
     if kills:
