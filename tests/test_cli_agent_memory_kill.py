@@ -56,7 +56,8 @@ def test_the_reader_takes_its_cgroup_root_as_a_parameter(tmp_path):
         ("agent alive", "printf 'done\\n'", False, 0),
         ("exit -9", "kill -9 $$", True, -9),
         ("exit 137", "( sleep 0.1 & kill -9 $!; wait ); exit 137", True, 137),
-        ("killed line", "printf 'Killed\\n' >&2; exit 0", True, 0),
+        ("killed line", "printf 'Killed\\n' >&2; exit 1", True, 1),
+        ("killed line, healthy end", "printf 'Killed\\n' >&2; exit 0", False, 0),
         ("killed in the middle",
          "printf 'Killed\\nstill working\\nthe end\\n' >&2; exit 0", False, 0),
     ],
@@ -99,3 +100,14 @@ def test_reading_the_cgroup_never_raises_on_a_broken_folder(tmp_path):
     (broken / "memory.events").write_text("not a number\n", encoding="utf-8")
     assert read_scope_oom_kills("broken.scope", cgroup_root=tmp_path) is None
     assert read_scope_oom_kills(None, cgroup_root=tmp_path) is None
+
+
+@pytest.mark.parametrize("reason", ["timeout", "stall"])
+def test_a_kill_by_the_harness_is_not_the_kernels(reason):
+    """The harness kills with the same signal; its own reason tells them apart."""
+    from types import SimpleNamespace
+
+    ended = SimpleNamespace(exit_code=-9, stdout="", stderr="Killed", termination_reason=reason)
+    assert CommandAgentAdapter._agent_was_killed(ended) is False
+    ended.termination_reason = None
+    assert CommandAgentAdapter._agent_was_killed(ended) is True

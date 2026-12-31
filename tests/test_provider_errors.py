@@ -230,7 +230,7 @@ def _killed(exit_code=-9, stderr_tail=None):
     "label,metadata", [
         ("exit -9", _killed()),
         ("exit 137", _killed(137)),
-        ("killed line", _killed(0, stderr_tail="working\nKilled")),
+        ("killed line", _killed(1, stderr_tail="working\nKilled")),
     ],
 )
 def test_a_rise_with_a_killed_agent_is_out_of_memory(label, metadata):
@@ -251,7 +251,9 @@ def test_a_rise_with_a_killed_agent_is_out_of_memory(label, metadata):
     "label,status,error,metadata,kind,kills", [
         ("rise, agent alive", "error", _RATE_LIMIT, _alive(1), "rate_limit", 1),
         ("killed in the middle", "error", _RATE_LIMIT,
-         _killed(0, stderr_tail="Killed\nstill working\nthe end"), "rate_limit", 2),
+         {**_alive(), "stderr_tail": "Killed\nstill working\nthe end"}, "rate_limit", 2),
+        ("not said who died", "error", _RATE_LIMIT,
+         {"memory_kill": {"kills": 2}, "exit_code": -9}, "rate_limit", 2),
         # (e) The harness kills the agent at the time limit with the SAME
         # signal, so only the status tells the two apart: it stays a timeout.
         ("timeout", "timeout", "Episode timed out after 1800s.", _killed(-9),

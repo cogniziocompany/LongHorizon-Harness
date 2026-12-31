@@ -188,6 +188,26 @@ class CommandAgentAdapter:
             numbers[key] = self._read_cgroup_number(cgroup, name)
         return {"kills": after - before, **numbers}
 
+    @staticmethod
+    def _agent_was_killed(result) -> bool:
+        """Whether the agent's OWN process ended by SIGKILL, not by the harness.
+
+        easybutt0n-516: the counter rises for every process of the group, also
+        for a test command.  The harness kills with the same signal at its time
+        limit and at a stall, so those two never count.
+        """
+        if result.termination_reason in {"timeout", "stall"}:
+            return False
+        if result.exit_code in {-9, 137}:
+            return True
+        if result.exit_code == 0:
+            return False
+        for text in (result.stderr, result.stdout):
+            lines = (text or "").strip().splitlines()
+            if lines and lines[-1].strip() == "Killed":
+                return True
+        return False
+
     def _read_cgroup_number(self, cgroup: str | None, name: str) -> int | None:
         """One numeric file of the cgroup, or ``None`` when it cannot be read.
 
@@ -313,10 +333,13 @@ class CommandAgentAdapter:
         worker_cgroup = self._worker_cgroup()
         oom_kill_before = self._read_oom_kills(worker_cgroup)
         result = await env.exec(command, **exec_kwargs)  # type: ignore[arg-type]
-        # easybutt0n-516: the cgroup's own ``oom_kill`` counter is the ONLY
-        # evidence: "Killed", exit 137 and signal 9 look the same for a user
-        # abort, so those are never evidence.
+        # easybutt0n-516: without a RISE of the cgroup's own ``oom_kill``
+        # counter there is no evidence at all: "Killed", exit 137 and signal 9
+        # look the same for a user abort.  With a rise, ``agent_killed`` says
+        # whether the agent itself died or only a process it had started.
         memory_kill = self._memory_kill_evidence(worker_cgroup, oom_kill_before)
+        if memory_kill is not None:
+            memory_kill["agent_killed"] = self._agent_was_killed(result)
         # easybutt0n-415: mask the child's output at the source, before any
         # field of the EpisodeResult is derived from it.  Two layers, in this
         # order on purpose:
