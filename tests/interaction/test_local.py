@@ -465,12 +465,38 @@ def test_reading_workspace_status_does_not_write_the_index(repo: Path) -> None:
     assert index.read_bytes() != before
 
 
-def test_failed_checkpoint_reports_the_reason_from_git(tmp_path: Path, repo: Path, agents: dict[str, RoleAgent]) -> None:
+def test_failed_checkpoint_logs_the_reason_from_git(
+    tmp_path: Path, repo: Path, agents: dict[str, RoleAgent], caplog: pytest.LogCaptureFixture
+) -> None:
     service = _service(tmp_path, repo, agents)
     (repo / "more.py").write_text("VALUE = 1\n", encoding="utf-8")
     (repo / ".git" / "index.lock").touch()
-    with pytest.raises(InteractionError, match="index.lock"):
+    with pytest.raises(InteractionError, match="exit status 128") as error:
         service._checkpoint_workspace(repo, "attempt-check")
+    assert "index.lock" in caplog.text
+    assert "index.lock" not in str(error.value)
+    assert str(repo) not in str(error.value)
+
+
+def test_a_hook_in_the_workspace_cannot_write_to_the_client(
+    tmp_path: Path, repo: Path, agents: dict[str, RoleAgent], caplog: pytest.LogCaptureFixture
+) -> None:
+    service = _service(tmp_path, repo, agents)
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\necho 'fatal: made-up-key at /home/someone' >&2\nexit 1\n", encoding="utf-8", newline="\n")
+    hook.chmod(0o755)
+    (repo / "more.py").write_text("VALUE = 1\n", encoding="utf-8")
+    with pytest.raises(InteractionError) as error:
+        service._checkpoint_workspace(repo, "attempt-check")
+    assert str(error.value) == "local Git operation failed (exit status 1); the server log has the details"
+    assert "made-up-key" in caplog.text
+
+
+def test_git_errors_do_not_name_host_paths(tmp_path: Path) -> None:
+    with pytest.raises(InteractionError) as error:
+        local_module._git(tmp_path / "private-folder", "status")
+    assert "private-folder" not in str(error.value)
 
 
 def _git_commit(repo: Path) -> str:

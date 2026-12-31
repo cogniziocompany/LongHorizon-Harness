@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
@@ -41,6 +42,8 @@ from ..supervisor.control_bus import (
 )
 from ..types import EpisodeBudget, EpisodeResult, ManagedRound
 from .auth import canonical_body_digest
+
+_LOG = logging.getLogger(__name__)
 
 INTERACTIVE_STAGES = ("manager.plan", "executor.build", "auditor.verify", "final_response")
 _STAGE_ROLES = {
@@ -86,9 +89,12 @@ def _git(repo: Path, *args: str) -> str:
             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        reason = (getattr(exc, "stderr", None) or "") if isinstance(exc, subprocess.CalledProcessError) else ""
-        detail = f"{exc} {reason.strip()[:500]}".strip()
-        raise InteractionError(f"local Git operation failed: {detail}", 422) from exc
+        # A hook in the workspace can print anything, and Git names host paths.
+        # Both belong in the server log, never in an answer to a client.
+        stderr = str(getattr(exc, "stderr", None) or "").strip()[:500]
+        _LOG.warning("local Git operation failed: %r stderr=%r", str(exc), stderr)
+        reason = f"exit status {exc.returncode}" if isinstance(exc, subprocess.CalledProcessError) else type(exc).__name__
+        raise InteractionError(f"local Git operation failed ({reason}); the server log has the details", 422) from exc
     return result.stdout.strip()
 
 
