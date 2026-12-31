@@ -216,7 +216,9 @@ def announce_episode() -> str:
 def withdraw_episode(episode_id: str) -> None:
     """Take an announcement back: its process never started, or was waited for behind a closed gate.
 
-    A withdrawal that can not be written leaves the doubt standing.
+    A withdrawal that can not be written leaves the doubt standing.  A
+    withdrawal that only one copy of the index carries leaves it standing too:
+    both copies must carry the withdrawal before it takes the announcement back.
     """
     with _lock:
         directory = _directory
@@ -228,8 +230,14 @@ def withdraw_episode(episode_id: str) -> None:
 
 
 def _announced(directory: Path) -> list[str]:
-    """Every id either copy names and none withdraws; a copy that is not one raises ``_ScanError``."""
+    """Every id either copy names and no copy withdraws it; a copy that is not one raises ``_ScanError``.
+
+    A withdrawal counts only when BOTH valid copies carry it: one copy that
+    withdraws may be a half finished write, so the id stays announced and the
+    doubt that its record is missing stands.
+    """
     names: dict[str, None] = {}
+    withdrawn: list[set[str]] = []
     for path in _indexes(directory):
         try:
             header, *lines = path.read_text(encoding="ascii", errors="replace").split("\n")
@@ -238,7 +246,13 @@ def _announced(directory: Path) -> list[str]:
         if header != INDEX_HEADER:
             raise _ScanError("the registry index is not one")
         names.update(dict.fromkeys(line for line in lines if line))
-    return [name for name in names if not name.startswith("-") and f"-{name}" not in names]
+        withdrawn.append({line[1:] for line in lines if line.startswith("-")})
+    every_copy_withdrew = set.intersection(*withdrawn) if withdrawn else set()
+    return [
+        name
+        for name in names
+        if not name.startswith("-") and name not in every_copy_withdrew
+    ]
 
 
 def open_record(pid: int, episode_id: str) -> dict:
@@ -449,11 +463,13 @@ def _is_process(pid: int) -> bool:
 
 
 def _complete_scan(deadline: float) -> dict[int, _Process]:
-    """A reading in which nobody who lives at its end is missing.
+    """A reading that narrows the window in which somebody can hide.
 
     Who was born before it is in the listing.  Who was born during it has one of
     the pids given out since, and each of those is read as well, until no new
-    one was given out.  So births, however many, delay it and never hide anybody.
+    one was given out.  So births, however many, delay it.  But a pid that was
+    allocated need not be visible in ``/proc`` yet, so even two readings can
+    miss it: the scans reduce that window, they do not close it.
     """
     while True:
         last = _last_pid()

@@ -724,6 +724,25 @@ async def test_l7_what_never_ran_is_withdrawn(tmp_path: Path, monkeypatch, way: 
     assert _settle(tmp_path / "l7", "r").ok is (way != "no withdrawal")
 
 
+def test_l8_withdrawal_in_only_one_copy_leaves_doubt(tmp_path: Path) -> None:
+    """A withdrawal seen in only one copy does not take the announcement back.
+
+    One copy of the index was lost, cut or rebuilt; the other still holds the
+    announcement.  A withdrawal that only one copy carries may be the work of a
+    half finished write, so the id stays announced and the doubt stands.
+    """
+    directory = tmp_path / "l8"
+    episode_id = uuid.uuid4().hex
+    outer, inner = reg._indexes(directory)
+    outer.parent.mkdir(parents=True, exist_ok=True)
+    inner.parent.mkdir(parents=True, exist_ok=True)
+    outer.write_text(f"{reg.INDEX_HEADER}\n{episode_id}\n-{episode_id}\n")
+    inner.write_text(f"{reg.INDEX_HEADER}\n{episode_id}\n")
+    report = _settle(directory, "r")
+    assert report.ok is False
+    assert report.reason == f"{episode_id} missing"
+
+
 def test_l5_nothing_announced_is_settled(tmp_path: Path) -> None:
     """The worker died before its first command: the gate never opened."""
     reg.configure_episode_registry(tmp_path / "l5", "r")
