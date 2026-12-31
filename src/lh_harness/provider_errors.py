@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from .runtime_signals import hard_signal_labels
@@ -101,6 +101,35 @@ def classify_agent_runtime_failure(result: EpisodeResult) -> AgentRuntimeFailure
     hard_signals = hard_signal_labels(metadata.get("runtime_signals"))
     if result.status not in {"error", "timeout"} and not hard_signals:
         return None
+    # easybutt0n-516: a cgroup OOM kill is NOT a provider failure.  Run
+    # 20261230T095939Z_be0f64a6 was killed by the kernel at the 2 GB run limit
+    # and reported "Stopped: provider_provider_error".  The evidence is the
+    # worker's own cgroup oom_kill counter RISING across the episode, which
+    # the adapter records in ``metadata["memory_kill"]``.  It decides BEFORE
+    # any provider pattern, but only when the agent's OWN process was killed:
+    # the counter rises for a killed test command too.  A timeout stays one.
+    record = metadata.get("memory_kill")
+    try:
+        kills = int(record.get("kills") or 0) if isinstance(record, dict) else 0
+    except (TypeError, ValueError):
+        kills = 0
+    if kills >= 1 and record.get("agent_killed") is True and result.status == "error":
+        return _out_of_memory_failure(record)
+    failure = _provider_failure(result, metadata, hard_signals)
+    if failure is None or kills < 1:
+        return failure
+    note = f" ({kills} process(es) of this run were killed for lack of memory)"
+    return replace(
+        failure,
+        message=failure.message + note,
+        user_message=failure.user_message + note,
+    )
+
+
+def _provider_failure(
+    result: Any, metadata: dict[str, Any], hard_signals: list[str]
+) -> AgentRuntimeFailure | None:
+    """The failure as the runtime and the provider describe it, memory aside."""
     candidates = _failure_messages(result, metadata)
     guard_rejected = bool(metadata.get("verifier_workspace_snapshot_errors"))
     if guard_rejected:
@@ -173,6 +202,26 @@ def classify_agent_runtime_failure(result: EpisodeResult) -> AgentRuntimeFailure
         abort_reason=f"provider_{kind}",
         message=message,
         user_message=f"{label}：{message}",
+    )
+
+
+def _out_of_memory_failure(record: dict[str, Any]) -> AgentRuntimeFailure:
+    """The failure of an episode killed for lack of memory; the message names the limit, the peak in MB and the kill count."""
+    parts = [f"the agent was killed for lack of memory ({record.get('kills')} OOM kill(s)"]
+    for label, key in (("limit", "limit_bytes"), ("peak", "peak_bytes")):
+        value = record.get(key)
+        if value is None:
+            continue
+        try:
+            parts.append(f"{label} {int(value) // (1024 * 1024)} MB")
+        except (TypeError, ValueError):
+            continue
+    message = " ".join(parts) + ")"
+    return AgentRuntimeFailure(
+        kind="out_of_memory",
+        abort_reason="out_of_memory",
+        message=message,
+        user_message=f"Agent memory limit reached: {message}",
     )
 
 

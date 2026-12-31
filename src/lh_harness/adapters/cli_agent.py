@@ -9,7 +9,7 @@ import shlex
 import time
 import uuid
 from collections.abc import Callable
-from pathlib import PurePath
+from pathlib import Path, PurePath
 
 from .. import role_isolation
 from ..credential_mask import mask_credentials
@@ -20,6 +20,7 @@ from ..environment.remote_files import write_remote_text
 from ..episode_stats import summarize_episode
 from ..runtime_signals import detect_runtime_signals
 from ..types import DEFAULT_TMP_DIR, DEFAULT_WORKSPACE_PATH, EpisodeBudget, EpisodeResult
+from ..worker_isolation import CGROUP_ROOT, _cgroup_of_pid, read_scope_oom_kills
 
 # Stalled-episode detection.  The liveness signal is OUTPUT PROGRESS: a working
 # agent CLI streams stream-json records continuously (the 09-16 fleet snapshot
@@ -134,16 +135,98 @@ class CommandAgentAdapter:
         workspace_path: str = DEFAULT_WORKSPACE_PATH,
         visible_output_parser: Callable[[str], str] | None = None,
         hidden_paths: tuple[str, ...] = (),
+        cgroup_path: str | None = None,
+        cgroup_root: str | None = None,
     ) -> None:
         self.command_template = command_template
         self.prompt_dir = prompt_dir.rstrip("/") or "."
         self.workspace_path = workspace_path.rstrip("/")
         self.visible_output_parser = visible_output_parser
         self.hidden_paths = tuple(hidden_paths)
+        # easybutt0n-516: the cgroup the WORKER runs in.  ``None`` means "ask
+        # the kernel for our own cgroup"; a named one drives a fake folder.
+        self.cgroup_path = cgroup_path
+        self.cgroup_root = cgroup_root
+
+    def _worker_cgroup(self) -> str | None:
+        """The cgroup this worker's own process runs in.
+
+        easybutt0n-516: derived HERE, so no other module learns about it.
+        """
+        if self.cgroup_path is not None:
+            return self.cgroup_path
+        try:
+            return _cgroup_of_pid(os.getpid())
+        except OSError:
+            return None
 
     async def prepare_executor_files(self, isolation) -> None:
         """Hook: copy role files the executor user must read into its directory."""
         return None
+
+    def _read_oom_kills(self, cgroup: str | None) -> int | None:
+        """The cgroup's ``oom_kill`` counter, or ``None`` when unreadable.
+
+        Reading never raises: an unreadable value means "no evidence".
+        """
+        return read_scope_oom_kills(cgroup, cgroup_root=self.cgroup_root)
+
+    def _memory_kill_evidence(
+        self, cgroup: str | None, before: int | None
+    ) -> dict[str, object] | None:
+        """The memory-kill evidence of this episode, or ``None`` when there is none.
+
+        easybutt0n-516: evidence exists only when the counter ROSE.
+        """
+        if before is None:
+            return None
+        after = self._read_oom_kills(cgroup)
+        if after is None or after <= before:
+            return None
+        numbers: dict[str, int | None] = {}
+        for key, name in (("limit_bytes", "memory.max"), ("peak_bytes", "memory.peak")):
+            numbers[key] = self._read_cgroup_number(cgroup, name)
+        return {"kills": after - before, **numbers}
+
+    @staticmethod
+    def _agent_was_killed(result) -> bool:
+        """Whether the agent's OWN process ended by SIGKILL, not by the harness.
+
+        easybutt0n-516: the counter rises for every process of the group, also
+        for a test command.  The harness kills with the same signal at its time
+        limit and at a stall, so those two never count.
+        """
+        if result.termination_reason in {"timeout", "stall"}:
+            return False
+        if result.exit_code in {-9, 137}:
+            return True
+        if result.exit_code == 0:
+            return False
+        for text in (result.stderr, result.stdout):
+            lines = (text or "").strip().splitlines()
+            if lines and lines[-1].strip() == "Killed":
+                return True
+        return False
+
+    def _read_cgroup_number(self, cgroup: str | None, name: str) -> int | None:
+        """One numeric file of the cgroup, or ``None`` when it cannot be read.
+
+        easybutt0n-516: ``memory.max`` and ``memory.peak``; ``max`` means
+        unbounded, so both are ``None``.
+        """
+        if not cgroup:
+            return None
+        path = Path(str(self.cgroup_root or CGROUP_ROOT)) / cgroup.strip("/") / name
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return None
+        if text == "max":
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            return None
 
     def episode_env(self, label: str) -> dict[str, str]:
         """Extra env for one episode's agent process, keyed off the round/role label.
@@ -246,7 +329,17 @@ class CommandAgentAdapter:
             exec_kwargs["child_env"] = scrub_foreign_gateway_keys(
                 role_isolation.without_harness_credentials(os.environ, role), role
             )
+        # easybutt0n-516: sample the oom_kill counter BEFORE the child starts.
+        worker_cgroup = self._worker_cgroup()
+        oom_kill_before = self._read_oom_kills(worker_cgroup)
         result = await env.exec(command, **exec_kwargs)  # type: ignore[arg-type]
+        # easybutt0n-516: without a RISE of the cgroup's own ``oom_kill``
+        # counter there is no evidence at all: "Killed", exit 137 and signal 9
+        # look the same for a user abort.  With a rise, ``agent_killed`` says
+        # whether the agent itself died or only a process it had started.
+        memory_kill = self._memory_kill_evidence(worker_cgroup, oom_kill_before)
+        if memory_kill is not None:
+            memory_kill["agent_killed"] = self._agent_was_killed(result)
         # easybutt0n-415: mask the child's output at the source, before any
         # field of the EpisodeResult is derived from it.  Two layers, in this
         # order on purpose:
@@ -330,6 +423,8 @@ class CommandAgentAdapter:
                 ),
                 "stderr_chars": len(result.stderr),
                 "stderr_tail": stderr_log[-2000:],
+                # easybutt0n-516: present ONLY when the counter rose.
+                **({"memory_kill": memory_kill} if memory_kill else {}),
             },
         )
 
