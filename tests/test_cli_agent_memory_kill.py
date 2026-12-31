@@ -7,10 +7,8 @@ across ONE episode; "Killed", exit 137 and signal 9 are not evidence.  The
 reader takes its cgroup root as a parameter, so this drives a fake cgroup
 folder under ``tmp_path``: no real cgroup is touched.
 
-easybutt0n-516 (correction): the counter rises for EVERY process in the
-worker's group, also for a test command the agent started.  So the adapter
-records whether the AGENT's OWN process ended by SIGKILL, under
-``memory_kill["agent_killed"]``.
+easybutt0n-516 (correction): the adapter also records whether the AGENT's OWN
+process ended by SIGKILL, under ``memory_kill["agent_killed"]``.
 """
 
 from __future__ import annotations
@@ -97,9 +95,8 @@ def test_a_killed_agent_is_recorded_as_the_agent_being_killed(tmp_path):
     """The adapter says the AGENT itself was killed, not just its group."""
     folder = _write_cgroup(tmp_path, oom_kill=3)
     # The counter rises and then the kernel kills the agent's own process.
-    child = (
-        f"printf 'started\\n'; printf 'oom_kill 5\\n' >> {folder / 'memory.events'}; "
-        f"kill -9 $$")
+    child = (f"printf 'started\\n'; printf 'oom_kill 5\\n' >> {folder / 'memory.events'}; "
+             f"kill -9 $$")
     result = _run(tmp_path, child)
     memory_kill = result.metadata.get("memory_kill")
     assert memory_kill is not None
