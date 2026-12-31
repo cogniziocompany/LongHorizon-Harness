@@ -8,6 +8,7 @@ mappings into a decision, so every case here is a plain function call.
 from __future__ import annotations
 
 import copy
+from collections.abc import Mapping
 
 import pytest
 
@@ -65,17 +66,17 @@ def live(state, **overrides):
     return base
 
 
-class Boom:
+class Boom(Mapping):
     """A mapping whose every access raises."""
 
     def __getitem__(self, key):
         raise RuntimeError("evidence accessor exploded")
 
-    def get(self, key, default=None):
-        raise RuntimeError("evidence accessor exploded")
+    def __iter__(self):
+        return iter(())
 
-    def __contains__(self, key):
-        raise RuntimeError("evidence accessor exploded")
+    def __len__(self):
+        return 0
 
 
 # --------------------------------------------------------------- the table --
@@ -139,7 +140,7 @@ def test_row13_receipt_absent_uses_the_same_rows(outcome, state):
     if outcome == "done":
         expected = ROW1 if state == "applied" else None
     else:
-        expected = {ROW2: "not_applied", ROW3: "partial"}.get(state)
+        expected = {"not_applied": ROW2, "partial": ROW3}.get(state)
     if expected is None:
         assert got == Decision(HOLD, CONFLICT)
     else:
@@ -303,11 +304,6 @@ def test_live_accessor_failure_is_invalid_evidence():
 def test_claim_accessor_failure_is_invalid_evidence():
     assert reconcile_effect(Boom(), receipt(), live("applied")) == Decision(
         HOLD, "invalid_evidence")
-
-
-def test_claim_accessor_failure_is_invalid_claim():
-    assert reconcile_effect(Boom(), receipt(), live("applied")) == Decision(
-        HOLD, "invalid_claim")
 
 
 # -------------------------------------------------------------- purity --
