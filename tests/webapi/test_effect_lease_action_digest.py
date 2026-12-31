@@ -80,6 +80,24 @@ def _count(store: effect_lease.LeaseStore, action_id: str) -> int:
         ).fetchone()[0]
 
 
+def _content(path: Path) -> tuple[Any, ...]:
+    """The logical content of a store file, read-only: the schema,
+    ``sqlite_master`` ordered by name, ``PRAGMA user_version`` and every
+    row of every table, ordered -- never the raw bytes."""
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        master = tuple(sorted(conn.execute(
+            "SELECT type, name, sql FROM sqlite_master")))
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        tables = [r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+        rows = {t: tuple(sorted((tuple(r) for r in conn.execute(
+            f'SELECT * FROM "{t}"')), key=repr)) for t in tables}
+    finally:
+        conn.close()
+    return master, version, tuple(sorted(rows.items()))
+
+
 def _concurrent(callables: list[Any]) -> list[Any]:
     """Run ``callables`` in parallel threads behind a barrier, in
     submission order.  Exceptions are recorded as the result for that
@@ -316,14 +334,8 @@ def test_c_tuple_and_list_share_one_digest(tmp_path: Path) -> None:
 # ``_check_receipt`` that ``record_action`` runs BEFORE the store is
 # opened).  Each refusal must raise ``UnreadableArguments`` (reason
 # unreadable_arguments, code 400); the marker text appears neither in str
-# nor anywhere in the whole error chain; and the refusal writes nothing
-# to the database: the store file is byte-for-byte unchanged from before
-# the refused call, and the store still holds no row at all, because the
-# refusal happens before the store is opened and a write would have left
-# a row behind.  (The pin is taken after the store object exists, when
-# no connection is open: an open connection alone does not checkpoint the
-# WAL -- only a commit of a write does -- so the bytes are stable between
-# the two reads.)
+# nor anywhere in the whole error chain; and the refusal writes nothing to
+# the database: the store's CONTENT is unchanged, and no row exists.
 # Where a value can carry a payload, the marker rides inside the value;
 # where it cannot (a lock, a generator, NaN, ...) the case name is the
 # marker, which proves no repr of the value is echoed either.
@@ -411,9 +423,7 @@ def _assert_refused(fn: Any, value: Any, marker: str) -> None:
 def test_e_refused_value(tmp_path: Path, name: str) -> None:
     marker, make = _REFUSED_CASES[name]
     store = _store(tmp_path)
-    # Byte-for-byte pin taken now, with no connection open; the refusal
-    # must leave every byte of the file untouched.
-    before = Path(store.path).read_bytes()
+    before = _content(Path(store.path))
 
     value = make()
     # As arguments, through the public entry point.
@@ -422,11 +432,33 @@ def test_e_refused_value(tmp_path: Path, name: str) -> None:
     # before the store is opened.
     _assert_refused(effect_lease._check_receipt, value, marker)
 
-    # The refusal precedes any write: the database file has the same
-    # bytes as before, and the store still holds no row at all.
-    assert Path(store.path).read_bytes() == before
+    assert _content(Path(store.path)) == before
     with sqlite3.connect(Path(store.path)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM lease_action").fetchone()[0] == 0
+
+
+def test_e_content_comparison_notices_a_written_row(tmp_path: Path) -> None:
+    """The content comparison must SEE a write and must NOT see one
+    where there is none: a written row differs, other bytes do not."""
+    path = Path(_store(tmp_path).path)
+    before = _content(path)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO lease_action (family, caller, action_id, accepted_at, "
+            "receipt_json) VALUES (?, ?, ?, ?, ?)",
+            (FAMILY, CALLER, _action_id(), 100.0, json.dumps(_receipt(1), sort_keys=True)))
+        conn.commit()
+    after = _content(path)
+    assert after != before, "a written row must be noticed"
+    # The change counter alone differs: the bytes are not the identity.
+    with sqlite3.connect(path) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    raw = bytearray(path.read_bytes())
+    raw[24:28] = (int.from_bytes(raw[24:28], "big") + 1).to_bytes(4, "big")
+    skewed = Path(tmp_path / "skewed.db")
+    skewed.write_bytes(bytes(raw))
+    assert skewed.read_bytes() != path.read_bytes(), "the bytes differ"
+    assert _content(skewed) == after, "other bytes, same content: equal"
 
 
 # ============================================================== case f --
