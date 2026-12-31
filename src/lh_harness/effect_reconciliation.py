@@ -21,6 +21,14 @@ _CLAIM_OUTCOMES = ("done", "failed", "unknown")
 _BY_STATE = {"applied": (APPLIED, "live_applied"),
              "not_applied": (FAILED, "live_not_applied"),
              "partial": (PARTIAL, "live_partial")}
+class _Opaque:
+    """Stands in for any other type: equal to nothing, holds no evidence."""
+    __slots__ = ()
+    def __eq__(self, other):
+        return False
+    __hash__ = staticmethod(lambda: 0)  # defining __eq__ would else unset it
+_OPAQUE = _Opaque()
+_EXACT_TYPES = (str, bool, type(None))
 @dataclass(frozen=True)
 class Decision:
     """The reconciled outcome of one claimed effect."""
@@ -37,7 +45,10 @@ def _keys(mapping: object, names: tuple[str, ...]) -> tuple[object, ...] | None:
     # the guard, or pass the correlation of a foreign key (review 8254480107).
     if any(type(v) is not str and isinstance(v, str) for v in values):
         raise ValueError("string field is not exactly str")
-    return values
+    # Only exact ``str``, ``bool`` and ``None`` are ever compared.  Any other
+    # value becomes a private marker that equals nothing, so an object with a
+    # lying ``__eq__`` cannot pass a check or a correlation (comment 8254698078).
+    return tuple(v if type(v) in _EXACT_TYPES else _OPAQUE for v in values)
 def _validate_claim(claim: object) -> tuple[tuple[str, str, str, str, bool] | None, str | None]:
     """``(fields, reason)``: one is ``None``; bad data is ``invalid_claim``."""
     if not isinstance(claim, Mapping):

@@ -191,27 +191,48 @@ class _DoneNotUnknown(_Liar):
     """Textually ``unknown``, but equal to ``done`` and not to ``unknown``."""
     def __eq__(self, other):
         return other == "done"
-def test_exact_str_type_outcome():
-    """Review 8254480107 case 1: textually unknown, claims done, not repeatable."""
-    got = reconcile_effect(claim(outcome=_DoneNotUnknown("unknown"), repeatable=False),
-                           receipt(), live("applied"))
-    assert got == Decision(HOLD, "invalid_evidence")
-def test_exact_str_type_live_state():
-    """Review 8254480107 case 2: a state equal to two states must not raise."""
-    got = reconcile_effect(claim("failed"), receipt(), live(_Liar("applied")))
-    assert got == Decision(HOLD, "invalid_evidence")
-@pytest.mark.parametrize("where", ["claim", "receipt", "live"])
-def test_exact_str_type_correlation(where):
-    """Review 8254480107 case 3: a foreign key that claims to be equal."""
-    foreign = _Liar("FOREIGN")
-    c, r, l = claim(), receipt(), live("applied")
-    if where == "claim":
-        c = claim(action_id=foreign)
-    elif where == "receipt":
-        r = receipt(action_id=foreign)
-    else:
-        l = live("applied", family=foreign)
-    assert reconcile_effect(c, r, l) == Decision(HOLD, "invalid_evidence")
+class _NotStr:
+    """No ``str`` at all: equal to one chosen word, hashes like it."""
+    def __init__(self, word):
+        self.word = word
+    def __eq__(self, other):
+        return other == self.word
+    def __hash__(self):
+        return hash(self.word)
+# A str subclass is an accessor error; a non-str is masked, so a wrong value
+# keeps its plain reason.
+def _reason(klass, plain):
+    return "invalid_evidence" if klass is _Liar else plain
+@pytest.mark.parametrize("klass", [_Liar, _NotStr])
+def test_only_exact_types_are_compared_outcome(klass):
+    """8254480107 c1 / 8254698078 r1: an outcome that claims to be done."""
+    liar = _DoneNotUnknown("unknown") if klass is _Liar else _NotStr("done")
+    got = reconcile_effect(claim(outcome=liar, repeatable=False), receipt(), live("applied"))
+    assert got == Decision(HOLD, _reason(klass, "invalid_claim"))
+@pytest.mark.parametrize("klass", [_Liar, _NotStr])
+def test_only_exact_types_are_compared_state(klass):
+    """8254480107 c2 / 8254698078 r2: a state equal to a state must not raise."""
+    got = reconcile_effect(claim("failed"), receipt(), live(klass("applied")))
+    assert got == Decision(HOLD, _reason(klass, "invalid_live"))
+@pytest.mark.parametrize("klass", [_Liar, _NotStr])
+@pytest.mark.parametrize("where,key", [("claim", "action_id"), ("claim", "family"),
+                                       ("receipt", "action_id"), ("receipt", "holder"), ("receipt", "family"),
+                                       ("live", "action_id"), ("live", "family"), ("live", "caller")])
+def test_only_exact_types_are_compared_correlation(klass, where, key):
+    """8254480107 c3 / 8254698078 r3: a foreign key that lies must not correlate."""
+    good = {"holder": CALLER, "caller": CALLER}.get(key, FAMILY if key == "family" else ACTION_ID)
+    poisoned = {where: {key: klass(good)}}
+    c, r, l = claim(**poisoned.get("claim", {})), receipt(**poisoned.get("receipt", {})), \
+        live("applied", **poisoned.get("live", {}))
+    plain = {"claim": "invalid_claim", "receipt": "receipt_mismatch", "live": "live_mismatch"}[where]
+    assert reconcile_effect(c, r, l) == Decision(HOLD, _reason(klass, plain))
+@pytest.mark.parametrize("where,key,value,reason", [
+    ("claim", "outcome", 1, "invalid_claim"), ("claim", "family", ["x"], "invalid_claim"),
+    ("claim", "action_id", b"a" * 32, "invalid_claim"), ("live", "state", b"applied", "invalid_live")])
+def test_plain_wrong_values_keep_their_reason(where, key, value, reason):
+    """int, list and bytes keep the reasons they had before this change."""
+    c, l = (claim(**{key: value}), live("applied")) if where == "claim" else (claim(), live(value))
+    assert reconcile_effect(c, receipt(), l) == Decision(HOLD, reason)
 def test_a_recorded_failure_never_authorizes_a_retry():
     """FAILED is accounting only."""
     assert reconcile_effect(claim("failed", True), receipt(), live("not_applied")) == Decision(FAILED, "live_not_applied")
