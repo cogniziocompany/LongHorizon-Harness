@@ -232,3 +232,14 @@ def test_the_folders_are_compared_not_only_the_names(tmp_path, monkeypatch) -> N
     ended = end_worker_group("/svc/worker-a", root=tmp_path)
     assert (ended.ok, ended.reason) == (False, "own_group")
     assert (group / "cgroup.kill").read_text(encoding="utf-8") == ""
+
+
+def test_the_own_group_under_another_name_is_still_the_own_group(tmp_path, monkeypatch) -> None:
+    """/proc names us through an alias; only the folder itself tells."""
+    group = make_group(tmp_path)
+    (group / "main").mkdir()
+    (tmp_path / "alias").symlink_to(tmp_path / "svc")
+    monkeypatch.setattr(worker_isolation, "_cgroup_of_pid", lambda _pid: "/alias/worker-a/main")
+    ended = end_worker_group("/svc/worker-a", root=tmp_path)
+    assert (ended.ok, ended.reason) == (False, "own_group")
+    assert (group / "cgroup.kill").read_text(encoding="utf-8") == ""

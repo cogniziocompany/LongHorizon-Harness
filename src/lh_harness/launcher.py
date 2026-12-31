@@ -324,6 +324,9 @@ _NON_RETRYABLE_CAUSE_SIGNATURES = (
     # same refusal on the same node, so the entry stays failed instead of
     # burning attempts on a retry that cannot succeed.
     "launch_refused:",
+    # easybutt0n-516: killed for lack of memory at the run's limit.  A
+    # successor hits the SAME limit, so requeueing pays for the same failure.
+    "out_of_memory",
     # MCP-profile refusals (easybutt0n-440, fail closed): an unknown /
     # typo'd / wrong-case profile name, or an auditor on a non-read-only
     # profile.  Both are trio configuration a retry cannot fix, and the
