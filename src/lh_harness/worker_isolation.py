@@ -533,21 +533,27 @@ def _cgroup_of_pid(pid: int) -> str | None:
     return None
 
 
-def read_scope_oom_kills(cgroup_path: str | None) -> int | None:
-    """Current ``oom_kill`` counter from a cgroup's ``memory.events``."""
+def read_scope_oom_kills(
+    cgroup_path: str | None, *, cgroup_root: Path | str | None = None
+) -> int | None:
+    """Current ``oom_kill`` counter from a cgroup's ``memory.events``.
 
+    easybutt0n-516: the cgroup root is a parameter so a test can drive a fake
+    folder; a key carried twice: the LAST value wins.
+    """
     if not cgroup_path:
         return None
-    events = Path("/sys/fs/cgroup") / cgroup_path.strip("/") / "memory.events"
+    events = Path(cgroup_root or CGROUP_ROOT) / cgroup_path.strip("/") / "memory.events"
+    value: int | None = None
     try:
         with events.open("r", encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 key, _, count = line.partition(" ")
                 if key.strip() == "oom_kill":
-                    return int(count.strip())
+                    value = int(count.strip())
     except (OSError, ValueError):
         return None
-    return None
+    return value
 
 
 def verify_pid_cgroup(pid: int, expected_cgroup: str | None) -> bool:

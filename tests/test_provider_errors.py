@@ -1,5 +1,7 @@
 """Classification boundaries for terminal agent-CLI failures."""
 
+import pytest
+
 from lh_harness.provider_errors import classify_agent_runtime_failure
 from lh_harness.types import EpisodeResult
 
@@ -180,3 +182,86 @@ def test_rate_limit_keeps_precedence_over_499():
     failure = classify_agent_runtime_failure(result)
     assert failure is not None
     assert failure.abort_reason == "provider_rate_limit"
+
+
+# --- easybutt0n-516: a cgroup OOM kill is not a provider error -------------
+#
+# Run 20261230T095939Z_be0f64a6 reported "Stopped: provider_provider_error"
+# because the kernel killed the command line agent at the 2 GB run limit.  The
+# ONLY evidence is the worker cgroup's own oom_kill counter rising; "Killed",
+# exit 137 and signal 9 are NOT evidence.
+
+_TWO_GIB = 2 * 1024 * 1024 * 1024
+_FAULT_TEXT = "unrecognized_model minimax-m3:minimax (generate_session_title) Killed"
+
+
+def _memory_kill(kills: int = 2) -> dict:
+    """The metadata the adapter records when the oom_kill counter rose."""
+    return {"kills": kills, "limit_bytes": _TWO_GIB, "peak_bytes": _TWO_GIB}
+
+
+@pytest.mark.parametrize(
+    "label,status,error,kills", [
+        ("plain", "error", "agent process died", 2),  # (a)
+        ("fault text", "error", _FAULT_TEXT, 2),  # (b)
+        ("rate limit text", "error", "429 too many requests", 1),  # (e)
+        # A timeout with a risen counter is a memory kill, not a timeout.
+        ("timed out", "timeout", "Episode timed out after 1800s.", 2),
+    ],
+)
+def test_a_risen_counter_is_reported_as_out_of_memory(label, status, error, kills):
+    """(a), (b), (e), timeout A risen oom_kill counter names the memory limit."""
+    result = EpisodeResult(
+        status=status, error=error, metadata={"memory_kill": _memory_kill(kills)})
+    failure = classify_agent_runtime_failure(result)
+    assert failure is not None, label
+    assert failure.kind == "out_of_memory", label
+    assert failure.abort_reason == "out_of_memory", label
+    assert "2048" in failure.message, label  # the limit in MB
+    assert "2048" in failure.user_message, label  # the peak in MB
+    assert str(kills) in failure.message, label  # the kill count
+    assert "provider" not in failure.abort_reason, label  # no provider blame
+
+
+@pytest.mark.parametrize(
+    "label,error,metadata,kind", [
+        # (c) The word "Killed" alone is NOT evidence: a user abort looks the
+        # same, so today's generic kind stands.
+        ("killed", _FAULT_TEXT, {}, "provider_error"),
+        # (d) A real 429 with no memory evidence keeps its provider kind.
+        ("rate limit", "429 too many requests", {}, "rate_limit"),
+        # (f) A counter that can not be read leaves the classification as today.
+        ("unreadable", "429 too many requests", {"memory_kill": None}, "rate_limit"),
+        ("zero kills", "429 too many requests",
+         {"memory_kill": {"kills": 0, "limit_bytes": None, "peak_bytes": None}},
+         "rate_limit"),
+    ],
+)
+def test_without_memory_evidence_the_classification_is_unchanged(
+    label, error, metadata, kind
+):
+    """(c), (d), (f) No memory evidence means today's answer, unchanged."""
+    result = EpisodeResult(status="error", error=error, metadata=metadata)
+    failure = classify_agent_runtime_failure(result)
+    assert failure is not None, label
+    assert failure.kind == kind, label
+    assert failure.abort_reason == f"provider_{kind}", label
+
+
+def test_a_successful_episode_with_a_rise_stays_successful():
+    """(g) A tool command killed on purpose does not fail a healthy episode."""
+    result = EpisodeResult(
+        status="done", actions_log="", error=None, metadata={"memory_kill": _memory_kill(1)})
+    assert classify_agent_runtime_failure(result) is None
+
+
+def test_out_of_memory_is_not_requeued_by_the_launcher():
+    """(h) The same job would hit the same limit, so it is never requeued."""
+    from lh_harness.launcher import (
+        _NON_RETRYABLE_CAUSE_SIGNATURES, _classify_failure_cause, _is_retryable_cause)
+
+    assert "out_of_memory" in _NON_RETRYABLE_CAUSE_SIGNATURES
+    assert _classify_failure_cause("out_of_memory") is None
+    assert not _is_retryable_cause("out_of_memory")
+    assert _classify_failure_cause("provider_rate_limit") == "provider_rate_limit"
+    assert _is_retryable_cause("provider_rate_limit")  # a rate limit stays retryable
