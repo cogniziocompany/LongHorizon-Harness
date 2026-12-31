@@ -29,9 +29,15 @@ class Decision:
 def _keys(mapping: object, names: tuple[str, ...]) -> tuple[object, ...] | None:
     """The named keys, or ``None`` when one is missing."""
     try:
-        return tuple(mapping[name] for name in names)  # type: ignore[index]
+        values = tuple(mapping[name] for name in names)  # type: ignore[index]
     except KeyError:
         return None
+    # Every string field must be exactly ``str``: a subclass brings its own
+    # ``__eq__``, so one value could be "done" at a check and "unknown" at
+    # the guard, or pass the correlation of a foreign key (review 8254480107).
+    if any(type(v) is not str and isinstance(v, str) for v in values):
+        raise ValueError("string field is not exactly str")
+    return values
 def _validate_claim(claim: object) -> tuple[tuple[str, str, str, str, bool] | None, str | None]:
     """``(fields, reason)``: one is ``None``; bad data is ``invalid_claim``."""
     if not isinstance(claim, Mapping):

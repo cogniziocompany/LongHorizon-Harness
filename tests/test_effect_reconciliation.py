@@ -181,6 +181,37 @@ def test_the_module_does_not_import_the_lease_stack():
 def test_exports_exactly_the_public_names():
     import lh_harness.effect_reconciliation as mod
     assert set(mod.__all__) == {"APPLIED", "FAILED", "PARTIAL", "HOLD", "Decision", "reconcile_effect"}
+class _Liar(str):
+    """A str subclass: its own ``__eq__`` runs before ``str.__eq__``."""
+    def __eq__(self, other):
+        return True
+    def __hash__(self):
+        return 0
+class _DoneNotUnknown(_Liar):
+    """Textually ``unknown``, but equal to ``done`` and not to ``unknown``."""
+    def __eq__(self, other):
+        return other == "done"
+def test_exact_str_type_outcome():
+    """Review 8254480107 case 1: textually unknown, claims done, not repeatable."""
+    got = reconcile_effect(claim(outcome=_DoneNotUnknown("unknown"), repeatable=False),
+                           receipt(), live("applied"))
+    assert got == Decision(HOLD, "invalid_evidence")
+def test_exact_str_type_live_state():
+    """Review 8254480107 case 2: a state equal to two states must not raise."""
+    got = reconcile_effect(claim("failed"), receipt(), live(_Liar("applied")))
+    assert got == Decision(HOLD, "invalid_evidence")
+@pytest.mark.parametrize("where", ["claim", "receipt", "live"])
+def test_exact_str_type_correlation(where):
+    """Review 8254480107 case 3: a foreign key that claims to be equal."""
+    foreign = _Liar("FOREIGN")
+    c, r, l = claim(), receipt(), live("applied")
+    if where == "claim":
+        c = claim(action_id=foreign)
+    elif where == "receipt":
+        r = receipt(action_id=foreign)
+    else:
+        l = live("applied", family=foreign)
+    assert reconcile_effect(c, r, l) == Decision(HOLD, "invalid_evidence")
 def test_a_recorded_failure_never_authorizes_a_retry():
     """FAILED is accounting only."""
     assert reconcile_effect(claim("failed", True), receipt(), live("not_applied")) == Decision(FAILED, "live_not_applied")
