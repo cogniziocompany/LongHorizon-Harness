@@ -533,6 +533,69 @@ def _cgroup_of_pid(pid: int) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class GroupEnd:
+    """What ending a worker's process group did, read back and never assumed."""
+
+    ok: bool
+    before: int
+    left: int
+    reason: str
+
+
+def end_worker_group(
+    cgroup_path: str | None,
+    *,
+    root: Path | None = None,
+    timeout: float = 5.0,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> GroupEnd:
+    """End every process of ONE ended run's group and read back that it is empty.
+
+    easybutt0n-515: a finished run left 1578 processes behind, the kernel
+    killed about 100 of them a minute and the node called itself idle.  Only a
+    group this module made, its last name starting with ``worker-``, is ever
+    touched: never the root, the service, or the group this process is in.
+    Writing ``1`` to ``cgroup.kill`` ends the group and all groups below it.
+    """
+    if not cgroup_path or not cgroup_path.strip("/"):
+        return GroupEnd(False, 0, 0, "no_group")
+    parts = cgroup_path.strip("/").split("/")
+    if ".." in parts or "." in parts or not parts[-1].startswith("worker-"):
+        return GroupEnd(False, 0, 0, "not_a_worker_group")
+    own = (_cgroup_of_pid(os.getpid()) or "").strip("/")
+    target = "/".join(parts)
+    if own == target or own.startswith(target + "/"):
+        return GroupEnd(False, 0, 0, "own_group")
+    group = Path(root or CGROUP_ROOT) / target
+
+    def alive() -> int:
+        count = 0
+        for procs in [group / "cgroup.procs", *sorted(group.glob("**/*/cgroup.procs"))]:
+            try:
+                count += len(procs.read_text(encoding="utf-8").split())
+            except FileNotFoundError:
+                continue
+        return count
+
+    if not group.is_dir():
+        return GroupEnd(True, 0, 0, "gone")
+    try:
+        before = alive()
+        if before == 0:
+            return GroupEnd(True, 0, 0, "empty")
+        (group / "cgroup.kill").write_text("1", encoding="utf-8")
+        deadline = clock() + timeout
+        left = alive()
+        while left and clock() < deadline:
+            sleep(0.05)
+            left = alive()
+    except OSError as exc:
+        return GroupEnd(False, 0, 0, f"unreadable:{type(exc).__name__}")
+    return GroupEnd(left == 0, before, left, "ended" if left == 0 else "still_alive")
+
+
 def read_scope_oom_kills(cgroup_path: str | None) -> int | None:
     """Current ``oom_kill`` counter from a cgroup's ``memory.events``."""
 
