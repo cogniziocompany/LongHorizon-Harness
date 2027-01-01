@@ -26,6 +26,7 @@ from fastapi.testclient import TestClient
 from lh_harness import effect_lease, effect_lease_wire
 from lh_harness.webapi import server as webapi_server
 from lh_harness.webapi import settings_routes
+from lh_harness.effect_reconciliation import HOLD, Decision, reconcile_effect
 
 
 # ----------------------------------------------------------------- helpers --
@@ -1165,3 +1166,113 @@ def test_outcome_upgrade_other_errors_still_raise(tmp_path):
     conn.row_factory = sqlite3.Row
     with pytest.raises(sqlite3.OperationalError):
         LeaseStore._upgrade_schema(conn)
+
+
+# =========================================== easybutt0n-177, T5.4 part B ==
+
+
+def _accepted(store: effect_lease.LeaseStore, action_id: str, **kwargs: Any) -> dict[str, object]:
+    """Record one accepted action for ``overseer1`` as the gate does."""
+    return store.record_action(
+        family="overseer", caller="overseer1", action_id=action_id,
+        receipt={"ok": True, "action_id": action_id, "family": "overseer",
+                 "holder": "overseer1", "epoch": 1, "accepted_at": 1.0},
+        **kwargs)
+
+
+def test_undecided_actions_lists_an_action_whose_outcome_was_never_written(tmp_path: Path) -> None:
+    """A crash between an effect and its outcome leaves a NULL outcome.
+    The store lists that action: every other reader needs the id first."""
+    store = _store(tmp_path)
+    decided, undecided = str(uuid.uuid4()), str(uuid.uuid4())
+    _accepted(store, decided)
+    _accepted(store, undecided)
+    store.record_outcome(family="overseer", caller="overseer1", action_id=decided, outcome="done")
+
+    rows = store.undecided_actions()
+    assert [r["action_id"] for r in rows] == [undecided]
+    assert rows[0] == {"family": "overseer", "caller": "overseer1", "action_id": undecided,
+                       "accepted_at": rows[0]["accepted_at"], "outcome": None, "repeatable": True}
+
+
+def test_undecided_actions_feeds_reconcile_effect_as_its_claim(tmp_path: Path) -> None:
+    """Each listed row IS a part A claim, with the repeatability declared.
+    A non-repeatable unknown action holds, whatever a live read says."""
+    store = _store(tmp_path)
+    action_id = str(uuid.uuid4())
+    _accepted(store, action_id)
+
+    (claim,) = store.undecided_actions(repeatable=False)
+    assert claim["outcome"] is None and claim["repeatable"] is False
+    receipt = store.look_up_action(family="overseer", caller="overseer1", action_id=action_id)
+    live = {"family": "overseer", "caller": "overseer1", "action_id": action_id, "state": "applied"}
+    assert reconcile_effect(claim, receipt, live) == Decision(HOLD, "unknown_non_idempotent")
+
+
+def test_undecided_actions_is_empty_on_a_new_store_and_after_every_outcome(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    assert store.undecided_actions() == []
+    action_id = str(uuid.uuid4())
+    _accepted(store, action_id)
+    store.record_outcome(family="overseer", caller="overseer1", action_id=action_id, outcome="failed")
+    assert store.undecided_actions() == []
+
+
+def test_undecided_actions_lists_only_its_family_and_oldest_first(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    ids = [str(uuid.uuid4()) for _ in range(4)]
+    for i, action_id in enumerate(ids):
+        _accepted(store, action_id, now=100.0 + i)
+    other = str(uuid.uuid4())  # another family's action: never listed for overseer
+    store.record_action(family="infraops", caller="infraops1", action_id=other,
+                        receipt={"ok": True}, now=1.0)
+    store.record_outcome(family="overseer", caller="overseer1", action_id=ids[1], outcome="done")
+
+    rows = store.undecided_actions(family="overseer")
+    assert [r["action_id"] for r in rows] == [ids[0], ids[2], ids[3]]
+    assert [r["action_id"] for r in store.undecided_actions(family="infraops")] == [other]
+
+
+def test_undecided_actions_refuses_an_unknown_family_and_a_bad_limit(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    with pytest.raises(effect_lease.UnknownFamily):
+        store.undecided_actions(family="nobody")
+    with pytest.raises(ValueError):
+        store.undecided_actions(limit=0)
+
+
+def test_undecided_actions_reads_the_row_a_killed_process_left(tmp_path: Path) -> None:
+    """The base's own SIGKILL case, now answered through the store API
+    and not by raw SQL: a NEW process lists what the dead one left."""
+    db_path = tmp_path / "lease.db"
+    action_id = str(uuid.uuid4())
+    child = textwrap.dedent(
+        f"""
+        import os, signal, sys
+        sys.path.insert(0, {str(Path(__file__).parent.parent.parent / "src")!r})
+        from lh_harness import effect_lease
+
+        gate = effect_lease.LeaseGate(effect_lease.LeaseStore({str(db_path)!r}))
+        gate.declare_caller("overseer1", family="overseer")
+        gate.store.acquire("overseer", "overseer1", reason="initial", ttl_seconds=300.0)
+        gate.check(caller="overseer1", family="overseer", observed_epoch=1, action_id={action_id!r})
+        open({str(tmp_path / "effect-happened.txt")!r}, "w").write("the effect ran")
+        os.kill(os.getpid(), signal.SIGKILL)
+        """
+    )
+    proc = subprocess.run([sys.executable, "-c", child], capture_output=True, timeout=120)
+    assert proc.returncode == -signal.SIGKILL
+
+    reader = textwrap.dedent(
+        f"""
+        import sys
+        sys.path.insert(0, {str(Path(__file__).parent.parent.parent / "src")!r})
+        from lh_harness import effect_lease
+
+        rows = effect_lease.LeaseStore({str(db_path)!r}).undecided_actions()
+        print([(r["action_id"], r["outcome"]) for r in rows])
+        """
+    )
+    read = subprocess.run([sys.executable, "-c", reader], capture_output=True, timeout=120, text=True)
+    assert read.returncode == 0, read.stderr
+    assert read.stdout.strip() == f"[('{action_id}', None)]"
