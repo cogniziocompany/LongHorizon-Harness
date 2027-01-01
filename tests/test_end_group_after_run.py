@@ -57,6 +57,7 @@ def _seed_run(
     cgroup: str | None = None,
     mechanism: str | None = worker_isolation.MECHANISM_CGROUP,
     memory_isolation: dict[str, Any] | None | object = "ABSENT",
+    workspace: str | None = None,
 ) -> Path:
     """One terminal run with (or without) a recorded cgroup group.
 
@@ -85,6 +86,8 @@ def _seed_run(
         "agent": "codex",
         "pid": 0,
     }
+    if workspace is not None:
+        owner["workspace"] = workspace
     if memory_isolation is not None and memory_isolation is not False:
         if isinstance(memory_isolation, dict):
             owner["memory_isolation"] = memory_isolation
@@ -175,3 +178,133 @@ class TestModeOn:
             assert again["status"] == st
         expected = [("worker-completed", 2.0), ("worker-failed", 2.0), ("worker-cancelled", 2.0)]
         assert sup.end_recorder.calls == expected
+
+
+def _install_owner_flipper(
+    monkeypatch: pytest.MonkeyPatch, *, at: int, cgroup: str
+) -> None:
+    """Make every ``read_owner`` from the ``at``-th (1-based) on report a new group.
+
+    One poll of a terminal run performs four ``read_owner`` calls:
+    the ``_refresh`` liveness probe, then the two reads of
+    ``_end_terminal_run_group`` (the FIRST recorded read and the SECOND, right
+    before the end), then ``_park_workspace``.  Flipping at the second recorded
+    read (call 3) is exactly a resumed run recording a new group between the
+    method's own two reads; the end must then not happen.  ``monkeypatch``
+    restores the original after each test.
+    """
+
+    counter = {"n": 0}
+    orig = service_mod.ControlBus.read_owner
+
+    def flipped(self) -> dict[str, Any]:
+        counter["n"] += 1
+        doc = orig(self) or {}
+        if counter["n"] >= at:
+            record = dict(doc.get("memory_isolation") or {})
+            record["cgroup"] = cgroup
+            doc["memory_isolation"] = record
+        return doc
+
+    monkeypatch.setattr(service_mod.ControlBus, "read_owner", flipped, raising=False)
+
+
+class TestAliveGate:
+    """(c) alive True or alive missing: the group is never ended, in any terminal state.
+
+    ``_refresh`` normalises ``alive`` to False before a terminal run reaches the
+    ``status()`` read-back, so the GATE is what decides for the poller's own
+    snapshot: these cases drive ``_maybe_park_terminal_workspace`` exactly the
+    way its three call sites do, with the snapshots it can hold there.
+    """
+
+    @pytest.mark.parametrize("alive", [True, None])
+    @pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
+    def test_not_called_when_alive_is_true_or_missing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alive, status
+    ) -> None:
+        sup = _supervisor(tmp_path, monkeypatch, "on")
+        _seed_run(tmp_path / RUNS, f"r{status}", status=status, alive=alive, cgroup=f"worker-{status}")
+        doc: dict[str, Any] = {"run_id": f"r{status}", "status": status}
+        if alive is not None:
+            doc["alive"] = alive
+        sup._maybe_park_terminal_workspace(f"r{status}", doc)
+        assert sup.end_recorder.calls == []
+
+
+class TestScopeGate:
+    """(d) mechanism scope, empty cgroup, no owner record: the recorder is never called."""
+
+    @pytest.mark.parametrize(
+        ("label", "kwargs"),
+        [
+            ("mechanism-not-cgroup", {"mechanism": "cgroup-subtree-legacy"}),
+            ("cgroup-empty-string", {"cgroup": ""}),
+            ("no-owner-record", {"memory_isolation": None}),
+        ],
+    )
+    def test_recorder_not_called(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, label, kwargs
+    ) -> None:
+        sup = _supervisor(tmp_path, monkeypatch, "on")
+        run_id = f"r{label.replace('-', '')}"
+        _seed_run(tmp_path / RUNS, run_id, status="failed", **kwargs)
+        assert _poll(sup, run_id)["status"] == "failed"
+        assert sup.end_recorder.calls == []
+
+
+class TestRecordChurn:
+    """(e) the recorded cgroup changes between the two reads: the end is skipped."""
+
+    def test_changed_between_the_two_reads(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        sup = _supervisor(tmp_path, monkeypatch, "on")
+        _seed_run(tmp_path / RUNS, "rflip", status="failed", cgroup="worker-old")
+        # From the 3rd read_owner call on (the method's SECOND recorded read)
+        # the record names a new group, as a resumed run would have recorded.
+        _install_owner_flipper(monkeypatch, at=3, cgroup="worker-new")
+        assert _poll(sup, "rflip")["status"] == "failed"
+        assert sup.end_recorder.calls == []
+
+
+class TestNotOkRetries:
+    """(f) a not-ok result retries: exactly three end calls across four polls."""
+
+    def test_three_calls_across_four_polls(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        sup = _supervisor(tmp_path, monkeypatch, "on")
+        sup.end_recorder.ok = False
+        sup.end_recorder.reason = "still running"
+        _seed_run(tmp_path / RUNS, "rbad", status="failed", cgroup="worker-bad")
+        for _ in range(4):
+            assert _poll(sup, "rbad")["status"] == "failed"
+        assert sup.end_recorder.calls == [("worker-bad", 2.0)] * 3
+
+
+class TestExceptionContained:
+    """(g) an exception inside the group-end path never reaches the poller.
+
+    Parking still runs and the run's status is unchanged."""
+
+    def test_exception_inside_group_end(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        sup = _supervisor(tmp_path, monkeypatch, "on")
+        sup.end_recorder.exc = RuntimeError("synthetic end failure")
+        _seed_run(
+            tmp_path / RUNS,
+            "rboom",
+            status="failed",
+            cgroup="worker-boom",
+            # a non-git directory: the park still runs through to the real
+            # ``park_workspace`` (which reports nothing to park there)
+            workspace=str(tmp_path / "ws-rboom"),
+        )
+        parked = {"called": 0}
+        orig_park = service_mod.park_workspace
+
+        def spy_park(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            parked["called"] += 1
+            return orig_park(*args, **kwargs)
+
+        monkeypatch.setattr(service_mod, "park_workspace", spy_park)
+        status = _poll(sup, "rboom")
+        assert status["status"] == "failed"
+        assert sup.end_recorder.calls == []  # the recorder never completed a call
+        assert parked["called"] == 1  # parking still ran after the exception
