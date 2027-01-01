@@ -113,6 +113,47 @@ def _boot_id() -> str | None:
         return None
 
 
+def _cgroup_of_pid(pid: int) -> str | None:
+    """The cgroup v2 path of ``pid``, from the ``0::`` line of ``/proc/<pid>/cgroup``.
+
+    Only the ``0::`` line names the unified (v2) hierarchy; the v1 lines name
+    other controllers and are not this path.  ``None`` when the file is
+    unreadable or names no unified line.
+    """
+    try:
+        raw = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in raw.splitlines():
+        if line.startswith("0::"):
+            return line[3:]
+    return None
+
+
+def _direct_child_of(base: str | None, path: str | None) -> bool:
+    """Whether ``path`` is a DIRECT CHILD of ``base``: exactly one component below.
+
+    Never the base itself, never the root, never a grandchild.  An empty or
+    absent ``base`` or ``path`` is never a match: a guess is worse than a
+    known absence.
+
+    A path component of ``..`` or ``.`` is REFUSED, and so is an empty
+    component: a path is never resolved, so ``/base/..`` would name the base
+    itself and ``/base//child`` would name something the kernel never
+    resolves.  Only a plain name is a direct child.
+    """
+    if not base or not path:
+        return False
+    base = base.rstrip("/")
+    prefix = f"{base}/"
+    if not path.startswith(prefix):
+        return False
+    remainder = path[len(prefix) :]
+    if not remainder or "/" in remainder:
+        return False
+    return remainder not in (".", "..")
+
+
 def durable_write_json(path: object, payload: dict) -> None:
     """Make ``payload`` durable at ``path``; the seam the tests patch.
 
