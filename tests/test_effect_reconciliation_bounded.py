@@ -198,3 +198,20 @@ def test_bad_caps_are_refused_before_any_store_read(tmp_path: Path) -> None:
     # finite positive seconds are accepted, int or float
     for good in (1, 0.5, 5.0):
         assert _walk(store, max_seconds=good, page_size=2).complete is True
+
+def test_every_reported_page_uses_the_existing_walk(tmp_path: Path, monkeypatch) -> None:
+    """A direct-page copy can build identical verdicts, but cannot satisfy this spy."""
+    bounded = _bounded()
+    store = _store(tmp_path)
+    ids = _rows(store, 5)
+    real_walk = bounded.reconcile_undecided
+    calls = 0
+    def spy(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_walk(*args, **kwargs)
+    monkeypatch.setattr(bounded, "reconcile_undecided", spy)
+    result = bounded.reconcile_undecided_bounded(
+        store, repeatable_of=_YES, max_pages=4, page_size=2)
+    assert calls == result.pages == 3
+    assert _ids(result) == ids
