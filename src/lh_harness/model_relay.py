@@ -86,9 +86,14 @@ REFUSED_TOOL_NAMES = frozenset({"litellm_web_search"})
 # back, a failed call, a PDF and an image read with the Read tool), plus the
 # members the API documents for that block where nothing was recorded:
 # tool_result.status, and cache_control on image and document.
+# cache_control on tool_use is RECORDED too (repair 1h): the client's own
+# auto-compaction puts it on the last tool_use of the conversation it asks
+# the model to summarise. It goes through the same fixed check as every
+# other cache_control, so it is ``{"type": "ephemeral"}`` with an optional
+# ttl or nothing.
 BLOCK_KEYS = {
     "text": frozenset({"type", "text", "cache_control"}),
-    "tool_use": frozenset({"type", "id", "name", "input"}),
+    "tool_use": frozenset({"type", "id", "name", "input", "cache_control"}),
     "tool_result": frozenset({"type", "tool_use_id", "content", "is_error",
                               "cache_control", "status"}),
     "image": frozenset({"type", "source", "cache_control"}),

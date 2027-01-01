@@ -103,10 +103,17 @@ UPSTREAM_ERROR_TEXT = "relay: the router answered with an error"
 # error answer for ONE thing, a reset time, and answers the worker with its
 # own FIXED word and that time in the form launcher.py
 # ``_parse_provider_reset`` reads (``resets at <ISO-8601 UTC>``); the router's
-# text itself never reaches the worker. The word is one the launcher's
-# classifier reads as a backoff cause, and the time it reads as the reset.
+# text itself never reaches the worker. Each word is one the launcher's
+# classifier reads as a BACKOFF CAUSE, so the worker's failure gets the
+# quota backoff and not a plain retry at once (repair 1h, point 3):
+# ``rate_limit`` is on launcher.py ``_RETRYABLE_CAUSE_SIGNATURES`` and reads
+# as provider_rate_limit; ``insufficient_quota`` is on its
+# ``_QUOTA_CAUSE_SIGNATURES``, which are tried FIRST, and reads as
+# provider_quota. The bare word ``quota`` is on none of its lists (a 402
+# that said it was never backed off), so it is not used. A test runs the
+# launcher's own classifier over both words and asserts the cause.
 QUOTA_STATUSES = frozenset({402, 429})
-QUOTA_WORDS = {429: "rate_limit", 402: "quota"}
+QUOTA_WORDS = {429: "rate_limit", 402: "insufficient_quota"}
 # A reset further out than this is treated as garbage and left out (the
 # launcher's own horizon).
 MAX_QUOTA_RESET_SECONDS = 7 * 24 * 3600
@@ -188,8 +195,10 @@ def _parse_reset(text: str, now: float) -> float | None:
 def quota_answer_text(status: int, reset: float | None) -> str:
     """The relay's answer to the worker on a used-up quota: its fixed word
     for the status, and the reset time it parsed itself, in the form
-    ``resets at <ISO-8601 UTC>``, which ``_parse_provider_reset`` reads."""
-    word = QUOTA_WORDS.get(status, "quota")
+    ``resets at <ISO-8601 UTC>``, which ``_parse_provider_reset`` reads.
+    Called for a status of QUOTA_STATUSES only, so every status has its
+    word; any other is a KeyError here, not a word nobody chose."""
+    word = QUOTA_WORDS[status]
     if reset is None:
         return "relay: %s" % word
     return "relay: %s, resets at %s" % (word, datetime.fromtimestamp(reset, tz=timezone.utc)
@@ -208,10 +217,24 @@ class RelaySettings:
                        THE CLIENT DOES NOT STOP SENDING BETAS: Claude Code 2.1.251 with
                        CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1 (how the worker runs,
                        slice 2) still sends ``claude-code-20250219,interleaved-thinking-2025-05-14,
-                       mid-conversation-system-2026-04-07,effort-2025-11-24`` on every call, and
-                       posts to ``/v1/messages?beta=true``; with the variable unset it sends
+                       mid-conversation-system-2026-04-07,effort-2025-11-24`` on every call,
+                       and posts to ``/v1/messages?beta=true``; with the variable unset it sends
                        three more and a ``context_management`` key the relay refuses. So the
                        four values go on this list, and the client that sends them passes.
+                       THREE MORE VALUES ARE RECORDED, and each belongs on this list or that
+                       real call is refused ``beta refused`` (repair 1h, one long session):
+                       ``token-counting-2024-11-01`` on EVERY /v1/messages/count_tokens call
+                       (the client's /context command made 14, and it asks for the count
+                       whenever its context is large); ``context-1m-2025-08-07`` and
+                       ``fallback-credit-2026-06-01`` on the call of a SUB-AGENT the
+                       client starts (the Task tool). The beta list is one list for the
+                       whole worker: the relay keeps the values a call sent and drops
+                       the rest, so a value for one kind of call refuses no other.
+    ``models``         must hold every model name the client may name: a sub-agent
+                       (the Explore type, started with the Task tool) was RECORDED naming
+                       ANOTHER model than the session's - chosen by the client for that
+                       type, not configured by the worker - and a model not on the
+                       list is refused before anything reaches the router.
     ``attribution``    headers the relay adds to every call (cost attribution), from this
                        file; absent = none added. The names must be on ATTRIBUTION_HEADERS
     ``answer_timeout`` seconds the relay waits for the router's WHOLE answer, head and

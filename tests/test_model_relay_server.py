@@ -1027,7 +1027,10 @@ def test_settings_refuse_a_malformed_beta_list(tmp_path: Path) -> None:
 # ---------------------------------------------------------------- repair 1d: six points of the delta review
 
 def _start_relay(tmp_path: Path, base_url: str, ca_file: str, **over: Any) -> tuple[Any, str]:
-    """The relay in its own process with the given settings; (proc, socket)."""
+    """The relay in its own process with the given settings; (proc, socket).
+    A second relay of one test gets its own folder (``tmp_path / "b"``),
+    created here, so its settings, log and socket are its own."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
     settings = _settings_file(tmp_path, base_url, ca_file, **over)
     sock = str(tmp_path / "relay.sock"
                ) if "sock" not in over else str(tmp_path / over.pop("sock"))
@@ -1644,12 +1647,27 @@ def _launcher_parse(text: str, now: float):
     return launcher._parse_provider_reset(text, now)
 
 
-@pytest.mark.parametrize("status,word", [(429, "rate_limit"), (402, "quota")])
-def test_a_used_up_quota_answers_the_fixed_word_and_a_reset_the_relay_parsed(running, router, status: int, word: str) -> None:
+def _launcher_classify(text: str):
+    """launcher.py's own failure classifier, imported from the package (never a copy)."""
+    from lh_harness import launcher
+    return launcher._classify_failure_cause(text)
+
+
+# The word of each quota status and the cause the launcher's classifier reads
+# it as. Both are asserted TOGETHER on the relay's real answer (repair 1h,
+# point 3): a word the classifier does not know gives no backoff, however
+# right the reset time beside it is.
+QUOTA_CASES = [(429, "rate_limit", "provider_rate_limit"), (402, "insufficient_quota", "provider_quota")]
+
+
+@pytest.mark.parametrize("status,word,cause", QUOTA_CASES)
+def test_a_used_up_quota_answers_the_fixed_word_and_a_reset_the_relay_parsed(running, router, status: int,
+                                                                            word: str, cause: str) -> None:
     """Point 5: the relay reads the router's error body for a reset time IT
     parses, and answers its own fixed word plus that time in the form
     launcher._parse_provider_reset reads. The router's text never reaches the
-    worker, and Retry-After does not either."""
+    worker, and Retry-After does not either. Point 3 (repair 1h): the word is
+    one launcher._classify_failure_cause reads as a BACKOFF cause."""
     proc, sock, log = running
     stub = router[0]
     soon = int(time.time()) + 3600
@@ -1664,9 +1682,32 @@ def test_a_used_up_quota_answers_the_fixed_word_and_a_reset_the_relay_parsed(run
     assert message == "relay: %s, resets at %s" % (
         word, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(soon)))
     assert "SECRET-ROUTER-TEXT" not in message and "usage limit" not in message
-    # the time in the relay's answer is one the launcher's OWN parser reads, to the second
+    # the time in the relay's answer is one the launcher's OWN parser reads, to the second ...
     assert _launcher_parse(message, now=time.time()) == float(soon)
+    # ... and the word is one the launcher's OWN classifier reads as the backoff cause
+    assert _launcher_classify(message) == cause
     assert KEY not in log_text(log)
+
+
+def test_the_quota_words_are_backoff_causes_the_launcher_knows() -> None:
+    """The launcher's rule, read from ITS lists (source: launcher.py
+    ``_QUOTA_CAUSE_SIGNATURES``, tried before ``_RETRYABLE_CAUSE_SIGNATURES``
+    in ``_classify_failure_cause``): each word of QUOTA_WORDS, with a reset
+    and without one, is a backoff cause, and the two statuses read as the two
+    DIFFERENT causes. The bare word ``quota`` is on none of its lists: that
+    was the 1g defect, so it is refused here by name."""
+    from lh_harness import launcher
+    assert set(relay.QUOTA_WORDS) == set(relay.QUOTA_STATUSES)
+    for status, word, cause in QUOTA_CASES:
+        assert relay.QUOTA_WORDS[status] == word
+        assert _launcher_classify("relay: %s" % word) == cause
+        assert _launcher_classify("relay: %s, resets at 2030-01-01T00:00:00Z" % word) == cause
+        assert cause in launcher._BACKOFF_CAUSES and launcher._is_quota_cause("relay: %s" % word)
+    assert _launcher_classify("relay: quota") is None and "quota" not in relay.QUOTA_WORDS.values()
+    # the 402 word is on the QUOTA list, which the classifier tries first, so a
+    # 402 is a quota and not a rate limit even beside a rate-limit wording
+    assert "insufficient_quota" in launcher._QUOTA_CAUSE_SIGNATURES
+    assert _launcher_classify("relay: insufficient_quota, rate_limit") == "provider_quota"
 
 
 def test_a_quota_reset_is_read_from_each_shape_the_launcher_reads(running, router) -> None:
@@ -1707,15 +1748,10 @@ def test_a_quota_reset_out_of_bounds_is_left_out_and_no_text_becomes_one(running
         stub.reply = json.dumps({"message": text}).encode()
         _, _, payload = call(sock, "POST", "/v1/messages", body_ok())
         assert json.loads(payload)["error"]["message"] == "relay: rate_limit", text
-    # the words alone: rate_limit is a backoff cause the launcher's classifier reads
-    # as it stands (``rate_limit`` is on its retryable list); the bare word
-    # ``quota`` is NOT on any of its lists today (it reads provider_quota,
-    # insufficient_quota, "quota exceeded", "usage limit"). Said in the record
-    # as a finding for the launcher, which this repair does not touch.
-    from lh_harness import launcher
-    assert launcher._classify_failure_cause("relay: rate_limit") == "provider_rate_limit"
-    assert launcher._classify_failure_cause("relay: quota") is None
-    assert launcher._classify_failure_cause("relay: quota, resets at 2030-01-01T00:00:00Z") is None
+    # the words alone are backoff causes the launcher's classifier reads
+    # (repair 1h: the bare ``quota`` of 1g was on none of its lists)
+    for _status, word, cause in QUOTA_CASES:
+        assert _launcher_classify("relay: %s" % word) == cause
 
 
 def test_a_non_quota_error_still_gets_the_fixed_text_and_no_reset_is_parsed(running, router) -> None:
@@ -1887,20 +1923,257 @@ def test_the_compiled_entry_point_ends_in_the_fixed_word_with_no_traceback(tmp_p
     assert "Traceback" not in err
 
 
-def test_a_compacted_context_request_from_the_api_documentation_passes() -> None:
-    """FROM THE API DOCUMENTATION, NOT RECORDED: compaction could not be
-    produced with the loopback stand-in (the client blocks on its cumulative
-    token usage before it compacts). After a compaction the client sends an
-    ordinary /v1/messages request whose messages start with a user message
-    holding the summary as text blocks; no new block type or key appears. The
-    summarisation call itself is an ordinary request with its own system
-    prompt. Both are the shapes the relay already passes."""
-    fix = recorded()
-    after = [{"role": "user", "content": [
-        {"type": "text", "text": "made-up summary of the earlier conversation", "cache_control": {"type": "ephemeral"}},
-        {"type": "text", "text": "made-up continuation"}]}]
-    body = dict(fix["body_variable_set"], messages=after)
-    assert relay.check_messages_body(body, ("made-up-model",)) is None
+# ---------------------------------------------------------------- repair 1h: one long session, every request
+
+LONG_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "claude_code_2_1_251_long_session.json"
+# The settings the worker needs for that session: the four message betas of 1g,
+# the count-tokens beta (the client's /context made 14 count_tokens calls),
+# the two betas of a sub-agent's call, and the sub-agent's own model name.
+LONG_SESSION_BETAS = ["claude-code-20250219", "interleaved-thinking-2025-05-14",
+                      "mid-conversation-system-2026-04-07", "effort-2025-11-24"]
+LONG_SESSION_MODELS = ["made-up-model", "made-up-sub-model"]
+
+
+def long_session() -> list[dict[str, Any]]:
+    """EVERY request of ONE long session of Claude Code 2.1.251, in order:
+    method, target, header list, body - the SHAPE as recorded, every text a
+    made-up word. 49 requests: a tool conversation (an image, a PDF, a
+    missing file, a failing command, Glob and Grep lists, Edit and Write, a
+    sub-agent on the Task tool), 14 count_tokens calls (/context), three
+    real auto-compactions and the turns after them."""
+    return json.loads(LONG_FIXTURE.read_text(encoding="utf-8"))["requests"]
+
+
+# The worker's recorded headers that carry a VALUE the relay reads: the rest
+# of the recorded lines (the client's own bookkeeping) is dropped by the relay.
+_WORKER_HEADER_NAMES = frozenset({"content-type", "accept", "anthropic-version", "anthropic-beta",
+                                  "authorization", "x-api-key"})
+
+
+def _recorded_call(sock: str, request: dict[str, Any]) -> tuple[int, dict[str, str], bytes]:
+    """Send ONE recorded request through the relay as the worker's loopback
+    listener would: the exact target, every recorded header of the worker's
+    own, the body bytes (the relay's own serialisation of the fixture)."""
+    headers = {name: value for name, value in request["headers"] if name.lower() in _WORKER_HEADER_NAMES}
+    body = json.dumps(request["body"], separators=(",", ":")).encode("utf-8") if request["body"] is not None else b""
+    return call(sock, request["method"], request["target"], raw=body, headers=headers)
+
+
+def _refusal(status: int, payload: bytes) -> str:
+    try:
+        return json.loads(payload)["error"]["message"]
+    except (ValueError, KeyError, TypeError):
+        return payload[:120].decode("utf-8", "replace")
+
+
+def test_every_request_of_one_long_session_of_the_real_client_passes(tmp_path: Path, router) -> None:
+    """THE TEST OF REPAIR 1h (the ordered method): every request of ONE
+    recorded long session of Claude Code 2.1.251 - headers and body, through
+    the relay, not only the body checker - passes, and the count of refused
+    requests of that recording is ZERO. The session does what an RFP run
+    does: tools, failed tools, lists, an image, a PDF, thinking sent back,
+    count_tokens, three auto-compactions and a sub-agent. Each refused
+    request is named in the failure."""
+    stub, base_url, ca_file = router
+    betas = LONG_SESSION_BETAS + ["token-counting-2024-11-01", "context-1m-2025-08-07",
+                                  "fallback-credit-2026-06-01"]
+    proc, sock = _start_relay(tmp_path, base_url, ca_file, beta_values=betas, models=LONG_SESSION_MODELS)
+    try:
+        refused = []
+        for index, request in enumerate(long_session()):
+            status, _, payload = _recorded_call(sock, request)
+            if status != 200:
+                refused.append((index, status, _refusal(status, payload), request["target"]))
+        assert refused == [], refused
+        # every one reached the router, as the checked value of its own body
+        assert len(stub.requests) == len(long_session()) == 49
+        assert sum(r["path"] == "/v1/messages/count_tokens" for r in stub.requests) == 14
+    finally:
+        _stop(proc)
+
+
+def test_the_recorded_count_tokens_request_passes_through_the_relay(tmp_path: Path, router) -> None:
+    """Point 1 (repair 1h): a WHOLE recorded count_tokens request, headers
+    too. The client sends the beta ``token-counting-2024-11-01`` on every
+    count_tokens call; that value goes into the worker settings, and with
+    it the request passes. With the 1g settings (the four message betas only)
+    the SAME request is refused ``beta refused`` before anything reaches the
+    router: that was the defect (15 of 15 in the reviewer's recording)."""
+    stub, base_url, ca_file = router
+    counts = [r for r in long_session() if r["target"].startswith("/v1/messages/count_tokens")]
+    assert len(counts) == 14
+    request = counts[0]
+    beta = ",".join(v for n, v in request["headers"] if n.lower() == "anthropic-beta")
+    assert beta == "claude-code-20250219,interleaved-thinking-2025-05-14,token-counting-2024-11-01"
+    # the 1g settings: the body passes its rule, the header refuses the request
+    proc, sock = _start_relay_with_betas(tmp_path, base_url, ca_file, LONG_SESSION_BETAS, models=LONG_SESSION_MODELS)
+    try:
+        status, _, payload = _recorded_call(sock, request)
+        assert status == 403 and _refusal(status, payload) == "beta refused"
+        assert stub.requests == []
+    finally:
+        _stop(proc)
+    # the worker settings with the count-tokens beta: the WHOLE request passes
+    proc, sock = _start_relay_with_betas(tmp_path / "b", base_url, ca_file,
+                                         LONG_SESSION_BETAS + ["token-counting-2024-11-01"], models=LONG_SESSION_MODELS)
+    try:
+        status, _, _ = _recorded_call(sock, request)
+        assert status == 200
+        sent = stub.requests[-1]
+        assert sent["path"] == "/v1/messages/count_tokens"             # the query is not forwarded
+        assert sent["headers"]["anthropic-beta"] == beta                 # only the values the call sent
+        assert set(json.loads(sent["body"])) == {"model", "messages", "tools"}
+        assert sent["headers"]["authorization"] == "Bearer " + KEY
+        # and the whole recorded set of them, in order, passes too
+        for other in counts[1:]:
+            assert _recorded_call(sock, other)[0] == 200
+    finally:
+        _stop(proc)
+
+
+COMPACTION_INSTRUCTION = "made-up-compaction-instruction"     # the client's own compaction prompt, made up
+
+
+def _is_compaction(request: dict[str, Any]) -> bool:
+    """A recorded auto-compaction request: its LAST user message holds the
+    client's compaction instruction as a text block (the fixture's one
+    made-up word for that fixed prompt), beside the tool result or after
+    the answer of the turn before it; a ``system`` message follows it."""
+    messages = request["body"].get("messages", [])
+    for message in reversed(messages):
+        if message.get("role") != "user":
+            continue
+        return any(block.get("type") == "text" and block.get("text") == COMPACTION_INSTRUCTION
+                   for block in message.get("content", []) if isinstance(block, dict))
+    return False
+
+
+def _tool_use_with_cache_control(request: dict[str, Any]) -> list[dict[str, Any]]:
+    out = []
+    for message in request["body"].get("messages", []):
+        for block in message.get("content", []) if isinstance(message.get("content"), list) else []:
+            if block.get("type") == "tool_use" and "cache_control" in block:
+                out.append(block)
+    return out
+
+
+def test_the_recorded_auto_compaction_request_passes_through_the_relay(tmp_path: Path, router) -> None:
+    """Point 2 (repair 1h): RECORDED auto-compactions, not a shape from the
+    documentation. The client's own compaction puts ``cache_control`` on the
+    LAST tool_use of the conversation it asks the model to summarise: on the
+    two recorded whose turn before ended in a tool call; the third follows a
+    turn that answered in text, so it has no tool_use to carry it and is an
+    ordinary request for the checker. With that key refused (the 1g
+    BLOCK_KEYS) the request is ``body refused: shape:messages`` and never
+    reaches the router; with it on the list, under the same fixed check as
+    every other cache_control, each whole recorded request passes."""
+    stub, base_url, ca_file = router
+    compactions = [r for r in long_session() if _is_compaction(r)]
+    assert len(compactions) == 3                            # three real auto-compactions, recorded
+    marked = {i: _tool_use_with_cache_control(r) for i, r in enumerate(compactions)}
+    with_key = [i for i, blocks in marked.items() if blocks]
+    assert len(with_key) == 2                               # the two after a turn that called a tool
+    for i in with_key:
+        # the LAST tool_use of the conversation carries it, once
+        blocks = marked[i]
+        assert len(blocks) == 1 and blocks[0]["cache_control"] == {"type": "ephemeral"}
+        tool_uses = [b for m in compactions[i]["body"]["messages"] for b in
+                     (m["content"] if isinstance(m["content"], list) else [])
+                     if isinstance(b, dict) and b.get("type") == "tool_use"]
+        assert blocks[0] is tool_uses[-1]
+    # the third follows a turn that answered in text: no tool_use, so no key
+    third = [i for i in marked if not marked[i]]
+    assert len(third) == 1
+    assert not any(b.get("type") == "tool_use" for m in compactions[third[0]]["body"]["messages"][-3:]
+                   for b in (m["content"] if isinstance(m["content"], list) else []))
+    request = compactions[with_key[0]]
+    body = json.loads(json.dumps(request["body"]))
+    # the shape of the key is checked: every other value is refused, as everywhere
+    for bad in ({"type": "made-up"}, "ephemeral", {"type": "ephemeral", "ttl": "made-up"}, 3, []):
+        changed = json.loads(json.dumps(body))
+        _tool_use_with_cache_control({"body": changed})[0]["cache_control"] = bad
+        assert relay.check_messages_body(changed, tuple(LONG_SESSION_MODELS)) == "shape:messages", bad
+    assert relay.check_messages_body(body, tuple(LONG_SESSION_MODELS)) is None
+    # through the relay: each whole recorded compaction request passes
+    proc, sock = _start_relay_with_betas(tmp_path, base_url, ca_file, LONG_SESSION_BETAS, models=LONG_SESSION_MODELS)
+    try:
+        for compaction in compactions:
+            status, _, payload = _recorded_call(sock, compaction)
+            assert status == 200, _refusal(status, payload)
+        assert len(stub.requests) == 3
+        # the router got the checked value: the key is there, with its fixed value
+        sent = json.loads(stub.requests[0]["body"])
+        assert _tool_use_with_cache_control({"body": sent})
+        # and the turn AFTER a compaction passes too (the post-compaction shape:
+        # the summary as text blocks, the kept tail, an ordinary request)
+        after = [r for r in long_session() if not _is_compaction(r) and r["target"].startswith("/v1/messages?")]
+        index = long_session().index(compactions[0])
+        status, _, payload = _recorded_call(sock, long_session()[index + 1])
+        assert status == 200, _refusal(status, payload)
+        assert len(after) == 32
+    finally:
+        _stop(proc)
+
+
+def test_the_recorded_sub_agent_call_passes_with_its_own_model_and_betas(tmp_path: Path, router) -> None:
+    """RECORDED in the long session (new in repair 1h): the call of a
+    SUB-AGENT the client starts on the Task tool names ANOTHER model than the
+    session's and sends two beta values the session never sends. So the
+    worker settings must hold that model name and those two values, or the
+    sub-agent's call is refused: for its model, or for its betas."""
+    stub, base_url, ca_file = router
+    calls = [r for r in long_session()
+             if any(n.lower() == "x-claude-code-agent-id" for n, _v in r["headers"])]
+    assert len(calls) == 1
+    request = calls[0]
+    beta = ",".join(v for n, v in request["headers"] if n.lower() == "anthropic-beta")
+    assert beta == ",".join(LONG_SESSION_BETAS[:1] + ["context-1m-2025-08-07"] + LONG_SESSION_BETAS[1:]
+                            + ["fallback-credit-2026-06-01"])
+    assert request["body"]["model"] == "made-up-sub-model"
+    # the 1g settings: refused for the model, before anything reaches the router
+    proc, sock = _start_relay_with_betas(tmp_path, base_url, ca_file, LONG_SESSION_BETAS, models=["made-up-model"])
+    try:
+        status, _, payload = _recorded_call(sock, request)
+        assert status == 403 and _refusal(status, payload) == "body refused: model"
+        assert stub.requests == []
+    finally:
+        _stop(proc)
+    # the model on the list, the two betas not: refused for the betas
+    proc, sock = _start_relay_with_betas(tmp_path / "b", base_url, ca_file, LONG_SESSION_BETAS,
+                                         models=LONG_SESSION_MODELS)
+    try:
+        status, _, payload = _recorded_call(sock, request)
+        assert status == 403 and _refusal(status, payload) == "beta refused"
+        assert stub.requests == []
+    finally:
+        _stop(proc)
+    # both in the settings: the whole recorded request passes
+    proc, sock = _start_relay_with_betas(tmp_path / "c", base_url, ca_file,
+                                         LONG_SESSION_BETAS + ["context-1m-2025-08-07", "fallback-credit-2026-06-01"],
+                                         models=LONG_SESSION_MODELS)
+    try:
+        status, _, payload = _recorded_call(sock, request)
+        assert status == 200, _refusal(status, payload)
+        assert json.loads(stub.requests[-1]["body"])["model"] == "made-up-sub-model"
+    finally:
+        _stop(proc)
+
+
+def test_the_beta_list_is_one_list_and_each_call_keeps_only_what_it_sent(tmp_path: Path, router) -> None:
+    """One beta list serves every kind of call of the session: the relay
+    passes the values a call SENT that are on the list, and nothing else, so
+    the main session's call carries its four, a count_tokens call its three
+    and a sub-agent's call its six - from ONE list."""
+    settings = type("S", (), {"beta_values": tuple(LONG_SESSION_BETAS + ["token-counting-2024-11-01",
+                                                                         "context-1m-2025-08-07",
+                                                                         "fallback-credit-2026-06-01"])})()
+    sent = {}
+    for request in long_session():
+        beta = ",".join(v for n, v in request["headers"] if n.lower() == "anthropic-beta")
+        kept = relay._allowed_beta([("anthropic-beta", beta)], settings)
+        assert kept == beta, request["target"]
+        sent[beta] = sent.get(beta, 0) + 1
+    assert sorted(sent.values()) == [1, 14, 34]             # three kinds of call, 49 calls
 
 
 def test_the_relays_reset_parser_is_the_launchers_over_one_list() -> None:
