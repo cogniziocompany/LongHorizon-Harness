@@ -1097,6 +1097,8 @@ def test_the_auditor_child_environment_is_built_not_filtered(
         "LC_ALL",
         "TZ",
         "TMPDIR",
+        "TMP",
+        "TEMP",
         "SHELL",
         "TERM",
         AUDITOR_GITHUB_TOKEN_ENV,
