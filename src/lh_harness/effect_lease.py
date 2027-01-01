@@ -838,6 +838,61 @@ class LeaseStore:
                  "accepted_at": r["accepted_at"], "outcome": r["outcome"],
                  "repeatable": repeatable} for r in rows]
 
+    def undecided_page(
+        self, *, family: str | None = None, repeatable: bool = True,
+        limit: int = 500, after: tuple[float, str, str, str] | None = None,
+    ) -> dict[str, object]:
+        """One PAGE of ``undecided_actions``, with whether the list was cut.
+
+        ``undecided_actions`` answers a plain list, so a caller that gets
+        exactly ``limit`` rows cannot tell a whole list from a cut one
+        (review 8271919066: 500 of 501).  This reader asks for ``limit + 1``
+        in the SAME statement that returns the page and drops the extra
+        row, so ``more`` is right at every limit, the largest included:
+        a reader that asked for one more itself would be refused there.
+        It is ONE read: the page and ``more`` cannot disagree.
+
+        ``after`` is the ``next`` key of the page before it.  The order
+        ends on the primary key, so that key names exactly one row and the
+        next page starts at its neighbour: a row accepted between two pages
+        is neither skipped nor read twice, whatever its timestamp.  The
+        rows are the ``claim`` shape, as ``undecided_actions`` returns them.
+        It reads, decides nothing and replays nothing.
+        """
+        if family is not None and family not in FAMILIES:
+            raise UnknownFamily(family)
+        if type(repeatable) is not bool:
+            raise ValueError("repeatable must be exactly bool")
+        if type(limit) is not int or not 1 <= limit <= _UNDECIDED_LIMIT_MAX:
+            raise ValueError(f"limit must be an int from 1 to {_UNDECIDED_LIMIT_MAX}")
+        if after is not None and (
+                not isinstance(after, tuple) or len(after) != 4
+                or type(after[0]) not in (int, float)
+                or not all(type(part) is str for part in after[1:])):
+            raise ValueError("after must be the next key of the page before it")
+        sql = ("SELECT family, caller, action_id, accepted_at, outcome FROM lease_action "
+               "WHERE outcome IS NULL")
+        params: list[object] = []
+        if family is not None:
+            sql += " AND family = ?"
+            params.append(family)
+        if after is not None:
+            sql += (" AND (accepted_at, family, caller, action_id) > (?, ?, ?, ?)")
+            params.extend(after)
+        sql += " ORDER BY accepted_at, family, caller, action_id LIMIT ?"
+        params.append(limit + 1)
+        with self._conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        more = len(rows) > limit
+        rows = rows[:limit]
+        page = [{"family": r["family"], "caller": r["caller"], "action_id": r["action_id"],
+                 "accepted_at": r["accepted_at"], "outcome": r["outcome"],
+                 "repeatable": repeatable} for r in rows]
+        last = rows[-1] if more and rows else None
+        return {"rows": page, "more": more,
+                "next": None if last is None else (
+                    last["accepted_at"], last["family"], last["caller"], last["action_id"])}
+
 
 # ----------------------------------------------------------------- the gate --
 
