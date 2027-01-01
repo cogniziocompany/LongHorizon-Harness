@@ -280,16 +280,17 @@ class _CgroupReading:
 
 
 def _cgroup_left(reading: _CgroupReading, path: str, members: list[int]) -> int:
-    """How many of ``members`` are still in the run's cgroup.
+    """How many of ``members`` are still there when the settle is done.
 
-    The count is read back from the kernel's own list, so a member that
-    ended between the first reading and this one is not counted as left.
+    The cgroup is read ONCE for the settle, so the count left is NOT a
+    second reading of ``cgroup.procs``: it is the LIVELINESS of the members
+    of the first reading.  A member that ended since then is not counted as
+    left, and a member that is still there is, even though it has moved on
+    to another cgroup -- the run's cgroup named it, and the settle asks
+    about the processes it found.
     """
-    now = reading.members(path)
-    if now is None:
-        return 0
-    alive = set(now)
-    return sum(1 for pid in members if pid in alive)
+    del reading, path
+    return sum(1 for pid in members if _is_alive(pid))
 
 
 def durable_write_json(path: object, payload: dict) -> None:
@@ -566,6 +567,22 @@ def _read_process(pid: int | str) -> _Process | None:
     if len(fields) < 20:
         raise _ScanError("a process entry is incomplete")
     return _Process(int(pid), int(fields[1]), int(fields[2]), int(fields[3]), fields[19], fields[0] in ("Z", "X"))
+
+
+def _is_alive(pid: int) -> bool:
+    """Whether a pid is a process that is still running.
+
+    A ZOMBIE is not alive: it has ended and only its exit status is left.
+    A pid that is gone, or whose entry is unreadable, is not alive either.
+    """
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, ProcessLookupError, OSError):
+        return False
+    fields = raw[raw.rfind(")") + 2 :].split()
+    if not fields:
+        return False
+    return fields[0] not in ("Z", "X")
 
 
 def _scan() -> dict[int, _Process]:
