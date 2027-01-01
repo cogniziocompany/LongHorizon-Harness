@@ -271,7 +271,9 @@ def test_equal_accepted_at_at_the_edge_of_a_page_cuts_on_a_total_order(tmp_path:
     after = None
     for _ in range(4):                              # a FIXED cap, never an open loop
         result = _page(store, page_size=2, after=after)
+        assert len(result) == 2                     # a full page is exactly the page size
         seen += [v.action_id for v in result]
+        assert result.complete == (len(seen) == 6)   # whole exactly when nothing is left
         after = result.next
         if result.complete:
             break
