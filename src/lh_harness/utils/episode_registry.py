@@ -206,7 +206,7 @@ def _cgroup_root() -> str:
 
 
 def _cgroup_doubt(
-    record: dict[str, Any], path: str, claimed: set[str]
+    record: dict[str, Any], path: str, claimed: set[str], reading: _CgroupReading
 ) -> tuple[str | None, list[int]]:
     """What the recorded cgroup says about itself, and the members it names.
 
@@ -239,7 +239,7 @@ def _cgroup_doubt(
         return "refused", []
     if path in claimed:
         return "refused", []
-    pids = _cgroup_procs(path)
+    pids = reading.members(path)
     if pids is None:
         return "unreadable", []
     for pid in pids:
@@ -259,13 +259,33 @@ def _cgroup_doubt(
     return None, pids
 
 
-def _cgroup_left(path: str, members: list[int]) -> int:
-    """How many of ``members`` are still in the run's cgroup; zero when unknown.
+class _CgroupReading:
+    """The kernel's own list of a run's cgroup, read ONCE for the settle.
+
+    A run has ONE cgroup and several records may name it.  The members are
+    read once and the reading is shared, so two records of one run cannot
+    count different members: the doubt and the count are made of the same
+    reading, and a member that moves between two readings cannot slip
+    between them.
+    """
+
+    def __init__(self) -> None:
+        self._readings: dict[str, list[int] | None] = {}
+
+    def members(self, path: str) -> list[int] | None:
+        """The pids the kernel lists for ``path``; None when unreadable."""
+        if path not in self._readings:
+            self._readings[path] = _cgroup_procs(path)
+        return self._readings[path]
+
+
+def _cgroup_left(reading: _CgroupReading, path: str, members: list[int]) -> int:
+    """How many of ``members`` are still in the run's cgroup.
 
     The count is read back from the kernel's own list, so a member that
     ended between the first reading and this one is not counted as left.
     """
-    now = _cgroup_procs(path)
+    now = reading.members(path)
     if now is None:
         return 0
     alive = set(now)
@@ -785,6 +805,7 @@ def _settle_one(
     grace_seconds: float,
     timeout_seconds: float,
     claimed: set[str] | None = None,
+    reading: _CgroupReading | None = None,
 ) -> dict[str, Any] | None:
     record = _parse(path, run_id)
     if record is None:
@@ -805,7 +826,9 @@ def _settle_one(
             if cgroup:
                 # The cgroup is judged BEFORE anything else, and a doubt
                 # about it is a doubt about the whole settle: no signal.
-                doubt, members = _cgroup_doubt(record, cgroup, claimed or set())
+                doubt, members = _cgroup_doubt(
+                    record, cgroup, claimed or set(), reading or _CgroupReading()
+                )
                 if doubt is not None:
                     return {**entry, "outcome": doubt}
                 # The membership is the KERNEL'S list, not the recorded
@@ -818,7 +841,7 @@ def _settle_one(
     except _ScanError as exc:
         return {**entry, "outcome": "unreadable", "detail": str(exc)}
     if cgroup and members:
-        entry = {**entry, "left": _cgroup_left(cgroup, members)}
+        entry = {**entry, "left": _cgroup_left(reading or _CgroupReading(), cgroup, members)}
     if outcome in _SETTLED:
         try:
             durable_write_json(path, {**record, "state": "ended"})
@@ -854,8 +877,13 @@ def settle_lost_episodes(
         return SettleReport(False, (), str(exc))
     boot_id, present = _boot_id(), {path.stem for path in paths}
     claimed = _cgroups_of_other_runs(root, paths, run_id)
+    # ONE reading per cgroup for the whole settle: a run has ONE cgroup and
+    # several records may name it, and two readings could name different
+    # members.
+    reading = _CgroupReading()
     settled = [
-        _settle_one(path, run_id, boot_id, grace_seconds, timeout_seconds, claimed) for path in paths
+        _settle_one(path, run_id, boot_id, grace_seconds, timeout_seconds, claimed, reading)
+        for path in paths
     ]
     settled += [
         {"episode_id": name[:64], "pid": None, "pgid": None, "outcome": "missing"}
