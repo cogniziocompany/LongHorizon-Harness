@@ -264,12 +264,26 @@ def _statements(store: effect_lease.LeaseStore) -> list[int]:
     store._conn = _conn
     return counter
 
+_KEEPERS: dict[str, sqlite3.Connection] = {}
+
+@pytest.fixture(autouse=True)
+def _release_keepers():
+    yield                                   # close the held read connections: no handle outlives its store
+    for conn in _KEEPERS.values():
+        conn.close()
+    _KEEPERS.clear()
+
 def _durable(store: effect_lease.LeaseStore) -> tuple:
-    """The WHOLE durable state of the store: the bytes of the main file and of the WAL, then a complete logical copy of every table and column.  A write in WAL mode lands in the WAL and leaves the main file byte-identical, so the main file alone proves nothing; the ``-shm`` index moves on a plain read and is left out.  A missing WAL is a defined state, read as empty."""
+    """The WHOLE durable state of the store: the bytes of the main file and of the WAL, then a complete logical copy of every table and column.  A write in WAL mode lands in the WAL and leaves the main file byte-identical, so the main file alone proves nothing; the ``-shm`` index moves on a plain read and is left out.  A missing WAL is a defined state, read as empty.  CHECKPOINT STABILITY: SQLite checkpoints and TRUNCATES the WAL when the LAST connection to the file closes, and the bounded path opens and closes one connection per statement, so on honest code that close can move every frame from the WAL into the main file with no logical change at all (measured: 29 of 60 honest runs before this).  So one read connection per store is HELD OPEN for the whole test, opened BEFORE anything is read and closed only at teardown: the path's connections are then never the last, and no checkpoint can run between two fingerprints.  ``wal_autocheckpoint`` is also switched off on the held connection.  Measured with it: 360 of 360 honest comparisons move no byte; a real write still moves the WAL."""
+    path = store.path
+    if path not in _KEEPERS:                # opened BEFORE anything is read; closed only at teardown
+        _KEEPERS[path] = held = sqlite3.connect(path)
+        held.execute("PRAGMA wal_autocheckpoint = 0")
+        held.execute("SELECT count(*) FROM sqlite_master").fetchone()
     def _file(suffix: str) -> bytes:
-        path = Path(store.path + suffix)
-        return path.read_bytes() if path.exists() else b""
-    with contextlib.closing(sqlite3.connect(f"file:{store.path}?mode=ro", uri=True)) as conn:
+        target = Path(path + suffix)
+        return target.read_bytes() if target.exists() else b""
+    with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as conn:
         logical = {t: sorted(map(repr, conn.execute(f"SELECT * FROM {t}"))) for (t,) in
                    conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     return (_file(""), _file("-wal"), tuple(sorted(logical.items())))
