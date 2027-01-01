@@ -154,6 +154,27 @@ def _direct_child_of(base: str | None, path: str | None) -> bool:
     return remainder not in (".", "..")
 
 
+def _leader_cgroup(pid: int) -> str:
+    """The cgroup of the leader, when it is a direct child of the worker's base.
+
+    The build puts every worker of a run into a cgroup of its own, and
+    everything the worker spawns lands there with it: one cgroup per RUN
+    holds every process of the run, in whatever session.  A leader whose
+    cgroup is NOT a direct child of that base -- no delegation, the log-only
+    plan, a scope launch outside the subtree -- is recorded with ``""``, a
+    known absence.  Never a guess.
+    """
+    try:
+        from lh_harness import worker_isolation
+    except ImportError:  # pragma: no cover - the module is always present
+        return ""
+    base = worker_isolation._worker_cgroup_base()
+    path = _cgroup_of_pid(pid)
+    if not _direct_child_of(base, path):
+        return ""
+    return path or ""
+
+
 def durable_write_json(path: object, payload: dict) -> None:
     """Make ``payload`` durable at ``path``; the seam the tests patch.
 
@@ -326,10 +347,8 @@ def open_record(pid: int, episode_id: str) -> dict:
         # The cgroup of the leader, read and VERIFIED at open.  ``""`` is a
         # KNOWN absence: the leader is not in a direct child of the worker's
         # cgroup base, so the settle falls back to what it did before.  Never
-        # a guess.  (Sub-slice 1b reads the leader's cgroup here; until then
-        # the key is present and empty, which is exactly what a leader
-        # outside the subtree is recorded as.)
-        "cgroup": "",
+        # a guess.
+        "cgroup": _leader_cgroup(pid),
     }
     if record["start_ticks"] is None or record["boot_id"] is None:
         raise EpisodeRegistryError(
