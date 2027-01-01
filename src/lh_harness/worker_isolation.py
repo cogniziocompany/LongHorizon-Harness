@@ -543,6 +543,81 @@ class GroupEnd:
     reason: str
 
 
+def end_worker_group_kill(
+    cgroup_path: str | None,
+    *,
+    root: Path | None = None,
+) -> tuple[bool, str, Path | None]:
+    """Every check, then the ONE ``cgroup.kill`` write; nothing else.
+
+    easybutt0n-515, slice B correction 1: the part of
+    :func:`end_worker_group` a caller may run UNDER a lock; the wait is
+    :func:`wait_worker_group_empty`.  Returns ``(wrote, reason, group)``.
+    """
+    if not cgroup_path or not cgroup_path.strip("/"):
+        return (False, "no_group", None)
+    parts = cgroup_path.strip("/").split("/")
+    if {"", ".", ".."} & set(parts) or not parts[-1].startswith("worker-"):
+        return (False, "not_a_worker_group", None)
+    here = _cgroup_of_pid(os.getpid())
+    own = (here or "").strip("/")
+    if not here:
+        # Without knowing where this process lives nobody can say that the
+        # target is not its own group.
+        return (False, "own_group_unknown", None)
+    target = "/".join(parts)
+    if own == target or own.startswith(target + "/"):
+        return (False, "own_group", None)
+    base = Path(root or CGROUP_ROOT)
+    group = base / target
+    if any((base / Path(*parts[: i + 1])).is_symlink() for i in range(len(parts))):
+        return (False, "link_in_path", None)
+    # The names were compared above; this compares the folders themselves, so
+    # that no other way of writing the path leads to a group that holds us.
+    mine = [base / own, *(base / own).parents] if own else []
+    if group.is_dir() and any(p.is_dir() and p.samefile(group) for p in mine):
+        return (False, "own_group", None)
+
+    if not group.is_dir():
+        return (True, "gone", None)
+    try:
+        if not wait_worker_group_empty(group, timeout=0.0):
+            return (True, "empty", None)
+        (group / "cgroup.kill").write_text("1", encoding="utf-8")
+    except OSError as exc:
+        return (False, f"unreadable:{type(exc).__name__}", None)
+    return (True, "ended", group)
+
+
+def wait_worker_group_empty(
+    group: Path,
+    *,
+    timeout: float,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    """Wait, at most ``timeout`` seconds, for ``group`` to hold no process.
+
+    The count is READ, never assumed: the group's own ``cgroup.procs`` and
+    the ones of the groups below it.  Returns how many are still there.
+    """
+    def alive() -> int:
+        count = 0
+        for procs in [group / "cgroup.procs", *sorted(group.glob("**/*/cgroup.procs"))]:
+            try:
+                count += len(procs.read_text(encoding="utf-8").split())
+            except FileNotFoundError:
+                continue
+        return count
+
+    deadline = clock() + timeout
+    left = alive()
+    while left and clock() < deadline:
+        sleep(0.05)
+        left = alive()
+    return left
+
+
 def end_worker_group(
     cgroup_path: str | None,
     *,
@@ -553,61 +628,24 @@ def end_worker_group(
 ) -> GroupEnd:
     """End every process of ONE ended run's group and read back that it is empty.
 
-    easybutt0n-515: a finished run left 1578 processes behind, the kernel
-    killed about 100 of them a minute and the node called itself idle.  Only a
-    group this module made, its last name starting with ``worker-``, is ever
-    touched: never the root, the service, or the group this process is in.
-    Writing ``1`` to ``cgroup.kill`` ends the group and all groups below it.
-    ``ok`` is what was read at that moment, no promise: a process that somebody
-    moves into the group afterwards is not covered.
+    easybutt0n-515: only a group this module made is ever touched, and
+    ``ok`` is what was read at that moment, no promise.  Assembled from
+    :func:`end_worker_group_kill` (the checks and the ONE write) and
+    :func:`wait_worker_group_empty` (the bounded wait).
     """
-    if not cgroup_path or not cgroup_path.strip("/"):
-        return GroupEnd(False, 0, 0, "no_group")
-    parts = cgroup_path.strip("/").split("/")
-    if {"", ".", ".."} & set(parts) or not parts[-1].startswith("worker-"):
-        return GroupEnd(False, 0, 0, "not_a_worker_group")
-    here = _cgroup_of_pid(os.getpid())
-    own = (here or "").strip("/")
-    if not here:
-        # Without knowing where this process lives nobody can say that the
-        # target is not its own group.
-        return GroupEnd(False, 0, 0, "own_group_unknown")
-    target = "/".join(parts)
-    if own == target or own.startswith(target + "/"):
-        return GroupEnd(False, 0, 0, "own_group")
+    parts = (cgroup_path or "").strip("/").split("/")
     base = Path(root or CGROUP_ROOT)
-    group = base / target
-    if any((base / Path(*parts[: i + 1])).is_symlink() for i in range(len(parts))):
-        return GroupEnd(False, 0, 0, "link_in_path")
-    # The names were compared above; this compares the folders themselves, so
-    # that no other way of writing the path leads to a group that holds us.
-    mine = [base / own, *(base / own).parents] if own else []
-    if group.is_dir() and any(p.is_dir() and p.samefile(group) for p in mine):
-        return GroupEnd(False, 0, 0, "own_group")
-
-    def alive() -> int:
-        count = 0
-        for procs in [group / "cgroup.procs", *sorted(group.glob("**/*/cgroup.procs"))]:
-            try:
-                count += len(procs.read_text(encoding="utf-8").split())
-            except FileNotFoundError:
-                continue
-        return count
-
-    if not group.is_dir():
-        return GroupEnd(True, 0, 0, "gone")
-    try:
-        before = alive()
-        if before == 0:
-            return GroupEnd(True, 0, 0, "empty")
-        (group / "cgroup.kill").write_text("1", encoding="utf-8")
-        deadline = clock() + timeout
-        left = alive()
-        while left and clock() < deadline:
-            sleep(0.05)
-            left = alive()
-    except OSError as exc:
-        return GroupEnd(False, 0, 0, f"unreadable:{type(exc).__name__}")
+    group = base / "/".join(parts) if parts and all(parts) else base
+    # The count is read BEFORE the kill, exactly as it always was: the checks
+    # never read ``cgroup.procs``, so reading it first changes nothing.
+    before = wait_worker_group_empty(group, timeout=0.0) if group.is_dir() else 0
+    wrote, reason, group = end_worker_group_kill(cgroup_path, root=root)
+    if not wrote:
+        return GroupEnd(False, 0, 0, reason)
+    if group is None:
+        # ``gone`` (the folder is not there) or ``empty`` (it holds nobody).
+        return GroupEnd(True, 0, 0, reason)
+    left = wait_worker_group_empty(group, timeout=timeout, clock=clock, sleep=sleep)
     return GroupEnd(left == 0, before, left, "ended" if left == 0 else "still_alive")
 
 
