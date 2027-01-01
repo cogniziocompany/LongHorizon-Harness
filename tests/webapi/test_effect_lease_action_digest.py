@@ -750,3 +750,53 @@ def test_i_gate_check_without_arguments_behaves_as_today(tmp_path: Path) -> None
             caller="overseer1", family="overseer", observed_epoch=1,
             action_id=aid, arguments={"new": 1},
         )
+
+
+# ============================================================== case e2 --
+# easybutt0n-529: the refusal is pinned on record_action ITSELF.  Case e
+# calls the two helpers; this case goes through the public method, so a
+# record_action that opens the store and writes BEFORE it checks the
+# arguments turns red here while case e stays green.
+
+
+@pytest.mark.parametrize("name", sorted(_REFUSED_CASES))
+def test_e2_record_action_refuses_arguments_and_writes_nothing(tmp_path: Path, name: str) -> None:
+    marker, make = _REFUSED_CASES[name]
+    store = _store(tmp_path)
+    before = _content(Path(store.path))
+    action_id = _action_id()
+    with pytest.raises(effect_lease.UnreadableArguments) as info:
+        store.record_action(family=FAMILY, caller=CALLER, action_id=action_id,
+                            receipt=_receipt(1), arguments=make())
+    assert info.value.reason == "unreadable_arguments"
+    assert info.value.code == 400
+    assert marker not in str(info.value)
+    assert _content(Path(store.path)) == before
+    assert _row(store, FAMILY, CALLER, action_id) is None
+
+
+@pytest.mark.parametrize("name", sorted(_REFUSED_CASES))
+def test_e2_record_action_refuses_a_receipt_and_writes_nothing(tmp_path: Path, name: str) -> None:
+    marker, make = _REFUSED_CASES[name]
+    store = _store(tmp_path)
+    before = _content(Path(store.path))
+    action_id = _action_id()
+    with pytest.raises(effect_lease.UnreadableArguments) as info:
+        store.record_action(family=FAMILY, caller=CALLER, action_id=action_id,
+                            receipt=make(), arguments=None)
+    assert info.value.reason == "unreadable_arguments"
+    assert marker not in str(info.value)
+    assert _content(Path(store.path)) == before
+    assert _row(store, FAMILY, CALLER, action_id) is None
+
+
+def test_e2_record_action_still_records_a_good_call(tmp_path: Path) -> None:
+    """CONTROL: the same method, called well, writes the row.  Without this
+    the two tests above would pass on a record_action that refuses
+    everything."""
+    store = _store(tmp_path)
+    action_id = _action_id()
+    out = store.record_action(family=FAMILY, caller=CALLER, action_id=action_id,
+                              receipt=_receipt(7), arguments={"a": 1})
+    assert out == _receipt(7)
+    assert _row(store, FAMILY, CALLER, action_id) is not None
