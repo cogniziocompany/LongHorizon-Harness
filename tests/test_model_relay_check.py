@@ -348,3 +348,131 @@ def test_the_list_of_allowed_source_types_is_exactly_base64_and_text() -> None:
     text_block = {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "hello"}}
     assert refusal(ok_body(messages=[{"role": "user", "content": [base64_block, text_block]}])) is None
     assert model_relay.SOURCE_KEYS == frozenset({"type", "media_type", "data"})
+
+
+# ---------------------------------------------------------------- repair 1d: total over ANY JSON value
+
+@pytest.mark.parametrize("label,block", [
+    ("a list as the type of a nested object", {"type": "text", "text": "ok", "nested": {"type": []}}),
+    ("an object as the type of a nested object", {"type": "text", "text": "ok", "nested": {"type": {}}}),
+    ("a list as the type of a source", {"type": "document", "source": {"type": []}}),
+    ("an object as the type of a source", {"type": "image", "source": {"type": {}}}),
+    ("a number as the type of a block", {"type": 7, "text": "ok"}),
+    ("a list as the type of a block", {"type": ["text"], "text": "ok"}),
+    ("null as the type of a block", {"type": None, "text": "ok"}),
+    ("a list as the type under the system", {"type": "text", "text": "ok", "x": [{"type": []}]}),
+    ("a list as the type inside a tool_result content",
+     {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "ok", "n": {"type": []}}]}),
+])
+def test_a_type_that_is_no_string_is_refused_never_hashed(label: str, block: dict) -> None:
+    """The checker never raises on a parsed value: a type that is no string
+    is answered with a refusal, at any depth inside content. A top-level
+    block is caught by the block rule first (``shape:messages``); a nested
+    one by the walk (``source``). Either way: refused, never hashed."""
+    if block["type"] == "tool_result":
+        body = ok_body(messages=[{"role": "user", "content": "hi"},
+                                 {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "t", "input": {}}]},
+                                 {"role": "user", "content": [block]}])
+    elif "x" in block:
+        body = ok_body(system=[block])
+    else:
+        body = ok_body(messages=[{"role": "user", "content": [block]}])
+    top_level_block = block["type"] in (7, ["text"], None) and "nested" not in block and "source" not in block
+    want = "shape:messages" if top_level_block else "source"
+    assert refusal(body) == want, (label, refusal(body))
+
+
+def test_a_type_that_is_no_string_is_refused_on_the_socket_path_too() -> None:
+    """The value the reviewer sent: it parses strictly, then the check answers
+    a reason instead of raising. Through parse -> check -> serialise, nothing
+    raises, so the handler thread always ends with an answer."""
+    raw = (b'{"model":"rfp-one","max_tokens":8,"messages":[{"role":"user","content":'
+           b'[{"type":"text","text":"ok","nested":{"type":[]}}]}]}')
+    document = model_relay.parse_body(raw)
+    assert model_relay.check_messages_body(document, MODELS) == "source"
+    document = model_relay.parse_body(b'{"model":"rfp-one","max_tokens":8,"messages":'
+                                      b'[{"role":"user","content":[{"type":"document","source":{"type":{}}}]}]}')
+    assert model_relay.check_messages_body(document, MODELS) == "source"
+
+
+def test_the_only_membership_test_on_a_value_guards_the_type_first() -> None:
+    """Every value of the fuzz below goes through ``_is_one_of`` or through a
+    comparison by ``==``: no set or dict in this module is ever asked to hash
+    a parsed value."""
+    assert model_relay._is_one_of("base64", model_relay.SOURCE_TYPES) is True
+    for value in ([], {}, 1, 1.5, True, False, None, ("base64",)):
+        assert model_relay._is_one_of(value, model_relay.SOURCE_TYPES) is False, value
+
+
+def _fuzz_values(count: int) -> list[Any]:
+    """``count`` generated JSON values: built from a fixed seed, so a failure
+    repeats. Scalars, strings that look like keys, lists and objects of
+    every generated thing, nested to the depth limit and past it."""
+    import random
+    rng = random.Random(20270101)
+    words = ["model", "type", "source", "content", "messages", "input", "text", "base64", "url",
+             "tool_use", "image", "document", "rfp-one", "", "a,b", "\u00e9", "\\" , "\n", "x" * 300]
+    scalars: list[Any] = [None, True, False, 0, 1, -1, 1.5, 1e308, 1e-308]
+
+    def gen(depth: int) -> Any:
+        kind = rng.randrange(10 if depth < 6 else 4)
+        if kind <= 1:
+            return rng.choice(scalars)
+        if kind == 2:
+            return rng.choice(words)
+        if kind == 3:
+            return rng.choice([float(rng.randrange(-10**6, 10**6)) / 1000.0, rng.randrange(-10**12, 10**12)])
+        if kind == 4:                                           # a list of anything
+            return [gen(depth + 1) for _ in range(rng.randrange(0, 4))]
+        if kind == 5:                                           # an object with key-like names
+            return {rng.choice(words): gen(depth + 1) for _ in range(rng.randrange(0, 5))}
+        if kind == 6:                                           # a block-like object, type off the list
+            return {"type": gen(depth + 1), "text": gen(depth + 1), "source": gen(depth + 1)}
+        if kind == 7:                                           # a source-like object
+            return {"type": rng.choice(["base64", "text", "url", [], {}, 3, None]),
+                    "media_type": gen(depth + 1), "data": gen(depth + 1)}
+        if kind == 8:                                           # a message-like object
+            return {"role": rng.choice(["user", "assistant", [], 1, None]), "content": gen(depth + 1)}
+        return {"type": "tool_use", "id": "t1", "name": "t", "input": gen(depth + 1)}
+
+    out: list[Any] = []
+    for index in range(count):
+        if index % 7 == 0:                                      # every seventh: a bare value
+            out.append(gen(0))
+        elif index % 7 == 1:                                    # a whole body shape around it
+            out.append({"model": rng.choice(["rfp-one", "other", [], 1]), "max_tokens": rng.choice([8, 0, -1, True, "8", []]),
+                        "messages": gen(1), "system": gen(1), "tools": gen(1)})
+        else:
+            out.append(ok_body(messages=[{"role": "user", "content": gen(1)}], system=gen(1)))
+    return out
+
+
+FUZZ_COUNT = 3000
+
+
+def test_the_check_is_total_over_generated_json_values() -> None:
+    """A few thousand generated JSON values, through the strict parse and the
+    check (and, for a passing one, the serialisation): never an exception,
+    always an answer - None or a short str."""
+    import json as _json
+    values = _fuzz_values(FUZZ_COUNT)
+    assert len(values) == FUZZ_COUNT
+    answered = 0
+    passed = 0
+    for value in values:
+        raw = _json.dumps(value, allow_nan=False).encode("utf-8")
+        try:
+            document = model_relay.parse_body(raw)
+        except model_relay.BodyError as exc:
+            assert isinstance(str(exc), str)                    # the parse answered too
+            continue
+        reason = model_relay.check_messages_body(document, MODELS)
+        assert reason is None or (isinstance(reason, str) and reason), repr(reason)[:80]
+        answered += 1
+        if reason is None:
+            passed += 1
+            out = model_relay.serialise(document)
+            assert isinstance(out, bytes)
+    # the generator produces both kinds in number, so the test proves both branches
+    assert answered == FUZZ_COUNT
+    assert passed > 0 and passed < FUZZ_COUNT, passed

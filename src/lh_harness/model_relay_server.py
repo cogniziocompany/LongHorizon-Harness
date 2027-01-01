@@ -69,13 +69,23 @@ BETA_HEADER = "anthropic-beta"
 # Headers the relay sets itself; a worker's line of the same name is dropped.
 RELAY_OWN_HEADERS = frozenset({"host", "content-length", "connection", "transfer-encoding",
                                "keep-alive", "te", "trailer", "upgrade"})
-# The response headers the relay passes back. Everything else from the router
-# is dropped: cookies, via, server banners and the like have no business in
-# a worker.
+# The ONLY header names the ``attribution`` setting may carry: cost
+# attribution, nothing else. An ALLOW list: anthropic-beta, the key headers
+# and every relay-own line are not on it, so no spelling of them gets in.
+ATTRIBUTION_HEADERS = frozenset({"x-litellm-tags", "x-litellm-session-id"})
+# At most this many connections are served at once (a setting, the same
+# name); one more than that gets a short fixed answer at once.
+DEFAULT_MAX_CONNECTIONS = 8
+MIN_MAX_CONNECTIONS = 1
+MAX_MAX_CONNECTIONS = 256
+# The response headers the relay passes back on a success. Everything else
+# from the router is dropped: cookies, via, server banners and the like have
+# no business in a worker. Retry-After is NOT here and never will be: the
+# decision is that the worker never gets it, on a success either.
 RESPONSE_PASSTHROUGH_HEADERS = frozenset({
     "content-type", "anthropic-ratelimit-requests-remaining",
     "anthropic-ratelimit-tokens-remaining", "anthropic-ratelimit-requests-reset",
-    "anthropic-ratelimit-tokens-reset", "retry-after", "request-id",
+    "anthropic-ratelimit-tokens-reset", "request-id",
 })
 MAX_LOGGED_PATH = 48
 UPSTREAM_ERROR_TEXT = "relay: the router answered with an error"
@@ -91,17 +101,20 @@ class RelaySettings:
     ``log_path``       one line per request, "-" for stderr
     ``beta_values``    the anthropic-beta values the relay passes on; absent or empty = none
     ``attribution``    headers the relay adds to every call (cost attribution), from this
-                       file; absent = none added
-    ``answer_timeout`` seconds the relay waits for the router's whole answer
+                       file; absent = none added. The names must be on ATTRIBUTION_HEADERS
+    ``answer_timeout`` seconds the relay waits for the router's WHOLE answer, head and
+                       body together, one monotonic deadline
+    ``max_connections`` how many connections are served at once; one more is refused
     """
 
     __slots__ = ("router_url", "model_key", "models", "key_header", "log_path", "host", "port",
-                 "ca_file", "beta_values", "attribution", "answer_timeout")
+                 "ca_file", "beta_values", "attribution", "answer_timeout", "max_connections")
 
     def __init__(self, router_url: str, model_key: str, models: list[str], key_header: str,
                  log_path: str, ca_file: str | None = None, beta_values: list[str] | None = None,
                  attribution: dict[str, str] | None = None,
-                 answer_timeout: float = UPSTREAM_TIMEOUT_SECONDS) -> None:
+                 answer_timeout: float = UPSTREAM_TIMEOUT_SECONDS,
+                 max_connections: int = DEFAULT_MAX_CONNECTIONS) -> None:
         parts = urlsplit(router_url)
         if parts.scheme != "https" or not parts.hostname or parts.path not in ("", "/") \
                 or parts.query or parts.fragment or parts.username or parts.password:
@@ -132,21 +145,27 @@ class RelaySettings:
                 not isinstance(v, str) or not v or any(c in v for c in ",\r\n \t") for v in beta_values):
             raise ValueError("beta_values must be a list of single values")
         self.beta_values = tuple(beta_values)
-        # Cost attribution, added by the relay from this file. Names are
-        # checked here so nothing can collide with the relay's own lines.
+        # Cost attribution, added by the relay from this file. The names are
+        # an ALLOW list, so no other settings key can emit a beta header, in
+        # any spelling: a name not on the list is refused here at load.
         if attribution is None:
             attribution = {}
         if not isinstance(attribution, dict) or any(
-                not isinstance(k, str) or not _is_header_name(k) or k.lower() in RELAY_OWN_HEADERS
-                or k.lower() in ("authorization", "x-api-key")
+                not isinstance(k, str) or k.lower() not in ATTRIBUTION_HEADERS
                 or not isinstance(v, str) or not _is_header_value(v)
                 for k, v in attribution.items()):
-            raise ValueError("attribution must be header names to single-line values")
+            raise ValueError("attribution must be %s to single-line values"
+                             % ", ".join(sorted(ATTRIBUTION_HEADERS)))
         self.attribution = dict(attribution)
         if not isinstance(answer_timeout, (int, float)) or isinstance(answer_timeout, bool) \
                 or not 0 < answer_timeout <= 3600:
             raise ValueError("answer_timeout must be a number of seconds above 0 and at most 3600")
         self.answer_timeout = float(answer_timeout)
+        if type(max_connections) is not int \
+                or not MIN_MAX_CONNECTIONS <= max_connections <= MAX_MAX_CONNECTIONS:
+            raise ValueError("max_connections must be an integer from %d to %d"
+                             % (MIN_MAX_CONNECTIONS, MAX_MAX_CONNECTIONS))
+        self.max_connections = max_connections
 
     def ssl_context(self) -> ssl.SSLContext:
         context = ssl.create_default_context(purpose=ssl.Purpose.SERVER_AUTH, cafile=self.ca_file)
@@ -189,6 +208,7 @@ def load_settings(path: str) -> RelaySettings:
         beta_values=data.get("beta_values"),
         attribution=data.get("attribution"),
         answer_timeout=data.get("answer_timeout", UPSTREAM_TIMEOUT_SECONDS),
+        max_connections=data.get("max_connections", DEFAULT_MAX_CONNECTIONS),
     )
 
 
@@ -489,6 +509,17 @@ class RelayHandler(socketserver.StreamRequestHandler):
         if method == "POST":
             out_headers["Content-Length"] = str(len(body))
         started = time.monotonic()
+        # ONE monotonic deadline over the router's WHOLE answer, the connect,
+        # the head and the body together, however the bytes arrive: a watchdog
+        # shuts the upstream socket when the time is up. One clock, one
+        # mechanism: it reaches the head too, which http.client parses under
+        # readline calls of its own, and a body trickled a byte at a time
+        # ends at the deadline and not per byte. The connect is bounded by the
+        # socket timeout the connection is built with; the watchdog is armed
+        # the moment the connect is done, with the time LEFT (a connect that
+        # ate the whole window leaves none, and the next read ends at once).
+        self._answer_until = started + settings.answer_timeout
+        watchdog: list[threading.Timer] = []
         try:
             connection = http.client.HTTPSConnection(
                 settings.host, settings.port, timeout=settings.answer_timeout,
@@ -499,12 +530,15 @@ class RelayHandler(socketserver.StreamRequestHandler):
                     connection.putheader(name, value)
                 connection.putheader("Host", settings.host)
                 connection.endheaders(body if method == "POST" else None)
+                watchdog.append(self._start_watchdog(connection))
                 response = connection.getresponse()
-                self._relay_response(response)
-                self._log.write({"event": "passed", "method": _log_token(method),
-                                 "path": _log_token(path), "status": response.status,
-                                 "bytes_in": len(body), "ms": int((time.monotonic() - started) * 1000)})
+                if self._relay_response(response):
+                    self._log.write({"event": "passed", "method": _log_token(method),
+                                     "path": _log_token(path), "status": response.status,
+                                     "bytes_in": len(body), "ms": int((time.monotonic() - started) * 1000)})
             finally:
+                for timer in watchdog:
+                    timer.cancel()
                 connection.close()
         except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
             self._log.write({"event": "upstream failed", "method": _log_token(method),
@@ -512,14 +546,47 @@ class RelayHandler(socketserver.StreamRequestHandler):
             self._answer(502, json.dumps({"type": "error", "error": {
                 "type": "api_error", "message": "relay: router unreachable"}}))
 
-    def _relay_response(self, response: http.client.HTTPResponse) -> None:
-        # status line and the headers the client needs; a success body streams
-        # through in chunks. An error reaches the worker as status + fixed text.
-        if response.status >= 400 or response.status in (301, 302, 303, 307, 308):
-            # read and discard: the router's error body and headers never reach the worker
+    def _answer_complete(self) -> bool:
+        """True when the deadline held to the end of the answer. A socket the
+        watchdog shut reads as a clean end too, so the clock is asked."""
+        return time.monotonic() < self._answer_until
+
+    def _start_watchdog(self, connection: http.client.HTTPSConnection) -> threading.Timer:
+        """A timer for the answer deadline that shuts the upstream socket
+        when it fires, so a read blocked anywhere (the head included) ends.
+        Cancelled by the caller when the answer is done."""
+        left = max(0.0, self._answer_until - time.monotonic())
+
+        def fire() -> None:
+            sock = connection.sock
+            if sock is None:
+                return
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass                                           # already closed: the deadline held
+
+        timer = threading.Timer(left, fire)
+        timer.daemon = True
+        timer.start()
+        return timer
+
+    def _relay_response(self, response: http.client.HTTPResponse) -> bool:
+        """Pass the router's answer to the worker. True when it was complete.
+
+        The status line and the headers the client needs; a success body
+        streams through in chunks until the router ends it or the watchdog
+        ends it at the deadline. An error (every 3xx, 4xx and 5xx) reaches
+        the worker as status + fixed text."""
+        if response.status >= 300:
+            # every 3xx and every 4xx/5xx, 300 and 304 among them: for the
+            # worker each is an error. Read and discard: the router's error
+            # body and headers never reach the worker, Retry-After included.
+            # The watchdog ends a body that runs past the deadline; the worker
+            # gets the status and the fixed text either way.
             length = 0
             while True:
-                chunk = response.read(65536)
+                chunk = response.read1(65536)
                 if not chunk:
                     break
                 length += len(chunk)
@@ -527,40 +594,99 @@ class RelayHandler(socketserver.StreamRequestHandler):
                              "bytes_out": length})
             self._answer(response.status, json.dumps({"type": "error", "error": {
                 "type": "api_error", "message": UPSTREAM_ERROR_TEXT}}))
-            return
+            return True
         head = "HTTP/1.1 %d %s\r\n" % (response.status, response.reason)
         for name, value in response.getheaders():
             if name.lower() in RESPONSE_PASSTHROUGH_HEADERS:
                 head += "%s: %s\r\n" % (name, value)
         length = response.getheader("Content-Length")
-        if length is not None:
-            head += "Content-Length: %s\r\nConnection: close\r\n\r\n" % length
+        head += ("Connection: close\r\n\r\n" if length is None
+                 else "Content-Length: %s\r\nConnection: close\r\n\r\n" % length)
+        try:
             self.wfile.write(head.encode("latin-1"))
-        else:
-            head += "Connection: close\r\n\r\n"
-            self.wfile.write(head.encode("latin-1"))
+        except OSError:
+            return False                                          # the worker is gone
+        complete = False
+        cut = "deadline"
         try:
             while True:
-                chunk = response.read(65536)
+                # read1: at most one system call per turn, so an SSE stream
+                # reaches the client as it arrives. read(65536) would wait
+                # for the whole buffer and deliver a stream in bursts. The
+                # deadline is the watchdog's: it shuts this socket when the
+                # time is up, and the read below ends.
+                chunk = response.read1(65536)
                 if not chunk:
                     break
                 self.wfile.write(chunk)
-                self.wfile.flush()             # an SSE stream reaches the client as it arrives
-        except (OSError, http.client.HTTPException, ssl.SSLError):
-            pass
+                self.wfile.flush()
+            # A shut socket reads as a clean end too: the answer is complete
+            # only when the deadline held to the end.
+            complete = self._answer_complete()
+        except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+            # The deadline ended the answer, or the router or the worker went
+            # away. The stream ends HERE: no 502 after a partial body. The
+            # worker sees a short body (its client raises on Content-Length)
+            # or a cut stream, never a complete-looking answer that ran
+            # past the deadline.
+            cut = type(exc).__name__
+        if not complete:
+            # one line, whichever way it ended: the clock, or the error
+            self._log.write({"event": "answer cut", "error": cut})
+        return complete
 
     def log_message(self, *_args: object) -> None:             # silence socketserver's own logging
         return
 
 
 class RelayServer(socketserver.ThreadingUnixStreamServer):
+    """At most ``settings.max_connections`` connections are served at once.
+
+    The slot is taken BEFORE a thread is started, so there is never a thread
+    without a place: one connection over the bound is answered at once, in
+    the accept loop, with a short fixed 503 and no thread of its own. A
+    slow client holds one slot for at most the request deadline."""
     allow_reuse_address = False
     daemon_threads = True
+    OVERLOAD_STATUS = 503
+    OVERLOAD_TEXT = "relay: too many connections"
 
     def __init__(self, socket_path: str, settings: RelaySettings, log: _Log) -> None:
         self.settings = settings
         self.log = log
+        self._slots = threading.BoundedSemaphore(settings.max_connections)
         super().__init__(socket_path, RelayHandler)
+
+    def process_request(self, request: socket.socket, client_address: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            # over the bound: answered here, at once, and no thread is started
+            self.log.write({"event": "refused", "method": "-", "path": "-",
+                            "status": self.OVERLOAD_STATUS, "reason": "overload"})
+            try:
+                request.settimeout(5)
+                request.sendall(self._overload_answer())
+            except OSError:
+                pass                                             # it is gone already: nothing to answer
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise                                                # no thread: the slot is free again
+
+    def process_request_thread(self, request: socket.socket, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()                                # the thread ends: its place is free
+
+    def _overload_answer(self) -> bytes:
+        body = json.dumps({"type": "error", "error": {
+            "type": "overloaded_error", "message": self.OVERLOAD_TEXT}}).encode("utf-8")
+        return ("HTTP/1.1 %d Service Unavailable\r\nContent-Type: application/json\r\n"
+                "Content-Length: %d\r\nConnection: close\r\n\r\n" % (self.OVERLOAD_STATUS, len(body))
+                ).encode("latin-1") + body
 
 
 def serve(socket_path: str, settings: RelaySettings) -> None:

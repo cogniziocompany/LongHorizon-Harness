@@ -48,10 +48,14 @@ TOOL_KEYS = frozenset({
     "name", "description", "input_schema", "type", "cache_control",
 })
 TOOL_TYPE = "custom"
+_CLIENT_TOOL_TYPES = frozenset({TOOL_TYPE})
 # Where a content block can sit: the content of a message, and the content of
 # a tool_result block (a list of blocks itself). Only ``image`` and
 # ``document`` blocks carry a ``source``, and they must carry one.
 _SOURCE_BLOCKS = frozenset({"image", "document"})
+# The one block type whose ``input`` is not walked for sources (the worker's
+# own data). Named as a set so its test goes through ``_is_one_of`` too.
+_TOOL_USE = frozenset({"tool_use"})
 # The source types this relay passes, and no other: content the worker already
 # holds. url and file make the provider fetch or look up something the relay
 # has not seen, so they are refused. This is the whole list of what passes.
@@ -199,13 +203,21 @@ def _is_object(value: Any) -> bool:
     return type(value) is dict
 
 
+def _is_one_of(value: Any, allowed: frozenset[str]) -> bool:
+    """``value`` is a string AND one of ``allowed``. The ONLY membership test
+    on a parsed value in this module: a list or an object is compared with
+    ``==`` by ``in`` on a set only after it is hashed, so a non-string is
+    answered here before any hash is taken. Total over any JSON value."""
+    return isinstance(value, str) and value in allowed
+
+
 def _source_is_allowed(source: Any) -> bool:
     """A ``source`` value: one object whose type is on the list and whose keys
     are only the ones a source of that type carries. Nothing here names a
     location, so nothing can make the provider fetch or look up a thing."""
     if not _is_object(source):
         return False
-    if source.get("type") not in SOURCE_TYPES:
+    if not _is_one_of(source.get("type"), SOURCE_TYPES):
         return False
     return set(source) <= SOURCE_KEYS
 
@@ -230,10 +242,13 @@ def _content_has_bad_source(content: Any, depth: int = 0) -> bool:
     if "source" in content:
         if not _source_is_allowed(content["source"]):
             return True
-    elif content.get("type") in _SOURCE_BLOCKS:
+    elif _is_one_of(content.get("type"), _SOURCE_BLOCKS):
         return True                               # an image or a document with no source at all
+    if "type" in content and not isinstance(content["type"], str):
+        return True                               # a type that is no string is refused, never hashed
+    is_tool_use = _is_one_of(content.get("type"), _TOOL_USE)
     for key, item in content.items():
-        if content.get("type") == "tool_use" and key == "input":
+        if is_tool_use and key == "input":
             continue                                   # the worker's own data, not content
         if key == "source":
             continue                                   # read above, as a source
@@ -261,7 +276,7 @@ def _tool_is_client_tool(tool: Any) -> bool:
         return False
     if not set(tool) <= TOOL_KEYS:
         return False
-    if "type" in tool and tool["type"] != TOOL_TYPE:
+    if "type" in tool and not _is_one_of(tool["type"], _CLIENT_TOOL_TYPES):
         return False
     return True
 

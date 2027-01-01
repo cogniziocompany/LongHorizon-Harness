@@ -252,6 +252,77 @@ def test_a_streamed_answer_streams_through(running, router) -> None:
     assert payload.count(b"event: ") == 2
 
 
+def test_a_stream_reaches_the_client_as_it_arrives_not_in_bursts(tmp_path: Path) -> None:
+    """Two events with a pause between: the first is at the client BEFORE the
+    router sends the second. read(65536) would wait for the whole body and
+    deliver both at the end; read1 delivers each turn."""
+    first = b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n"
+    second = b"event: message_stop\ndata: {}\n\n"
+    seen_first = threading.Event()
+    release_second = threading.Event()
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _run(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(first) + len(second)))
+            self.end_headers()
+            self.wfile.write(first)
+            self.wfile.flush()
+            seen_first.wait(10)                                 # hold the second until the client has the first
+            self.wfile.write(second)
+            self.wfile.flush()
+
+        do_POST = _run                 # noqa: N815 - stdlib handler API
+
+        def log_message(self, *_a: object) -> None:
+            return
+
+    cert_dir = tmp_path / "tls-s"
+    cert_dir.mkdir()
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                    "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+                    "-keyout", str(cert_dir / "key.pem"), "-out", str(cert_dir / "cert.pem")],
+                   check=True, capture_output=True, timeout=60)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(cert_dir / "cert.pem"), str(cert_dir / "key.pem"))
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    proc, sock = _start_relay(tmp_path, "https://127.0.0.1:%d" % server.server_address[1],
+                              str(cert_dir / "cert.pem"), answer_timeout=20)
+    try:
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.settimeout(20)
+        client.connect(sock)
+        client.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: relay\r\nContent-Type: application/json\r\n"
+                       b"Content-Length: " + str(len(compact(body_ok()))).encode() + b"\r\n\r\n" + compact(body_ok()))
+        got = b""
+        while first not in got:                                   # the first event arrives on its own
+            chunk = client.recv(65536)
+            assert chunk, "relay closed before the first event"
+            got += chunk
+        assert second not in got                                  # and WITHOUT the second
+        seen_first.set()
+        while True:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            got += chunk
+        client.close()
+        assert got.endswith(first + second)
+        assert log_rows(tmp_path / "relay.log")[-1]["event"] == "passed"
+    finally:
+        seen_first.set()
+        _stop(proc)
+        server.shutdown()
+        server.server_close()
+
+
 def test_an_error_from_the_router_is_passed_as_its_status_only(running, router) -> None:
     proc, sock, _ = running
     stub = router[0]
@@ -938,3 +1009,348 @@ def test_settings_refuse_a_malformed_beta_list(tmp_path: Path) -> None:
         with pytest.raises(ValueError):
             relay.RelaySettings("https://example.invalid", KEY, list(MODELS), "authorization", "-",
                                 beta_values=bad)
+
+
+# ---------------------------------------------------------------- repair 1d: six points of the delta review
+
+def _start_relay(tmp_path: Path, base_url: str, ca_file: str, **over: Any) -> tuple[Any, str]:
+    """The relay in its own process with the given settings; (proc, socket)."""
+    settings = _settings_file(tmp_path, base_url, ca_file, **over)
+    sock = str(tmp_path / "relay.sock"
+               ) if "sock" not in over else str(tmp_path / over.pop("sock"))
+    proc = subprocess.Popen([sys.executable, "-m", "lh_harness.model_relay_server",
+                             sock, str(settings)], env=_child_env(),
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    deadline = time.monotonic() + 10
+    while not os.path.exists(sock) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return proc, sock
+
+
+def _stop(proc: Any) -> None:
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+class _TrickleStub:
+    """A loopback HTTPS router whose answer is scripted: a status, headers,
+    a body, and a pace; or a stalled head."""
+
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self.status = 200
+        self.reply = b'{"id":"ok"}'
+        self.reply_headers: dict[str, str] = {"Content-Type": "application/json"}
+        self.pace = 0.0                                           # seconds between body bytes
+        self.stall_head = False
+        self.head_pace = 0.0                                      # seconds between head bytes
+
+    def handler(self) -> type[BaseHTTPRequestHandler]:
+        stub = self
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def _run(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                stub.requests.append({"path": self.path, "body": body})
+                if stub.stall_head:
+                    try:
+                        time.sleep(30)                            # never answers the head
+                    except OSError:
+                        pass
+                    return
+                if stub.head_pace:
+                    raw = ("HTTP/1.1 %d X\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n"
+                           % (stub.status, len(stub.reply))).encode("latin-1")
+                    for byte in raw:
+                        self.wfile.write(bytes([byte]))
+                        self.wfile.flush()
+                        time.sleep(stub.head_pace)
+                else:
+                    self.send_response(stub.status)
+                    for name, value in stub.reply_headers.items():
+                        self.send_header(name, value)
+                    self.send_header("Content-Length", str(len(stub.reply)))
+                    self.end_headers()
+                for byte in stub.reply:
+                    self.wfile.write(bytes([byte]))
+                    self.wfile.flush()
+                    if stub.pace:
+                        time.sleep(stub.pace)
+
+            do_POST = _run                 # noqa: N815 - stdlib handler API
+            do_GET = _run                  # noqa: N815 - stdlib handler API
+
+            def log_message(self, *_a: object) -> None:
+                return
+
+        return H
+
+
+def _trickle_router(tmp_path: Path, stub: _TrickleStub) -> tuple[Any, str, str]:
+    cert_dir = tmp_path / "tls-d"
+    cert_dir.mkdir()
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                    "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+                    "-keyout", str(cert_dir / "key.pem"), "-out", str(cert_dir / "cert.pem")],
+                   check=True, capture_output=True, timeout=60)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), stub.handler())
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(cert_dir / "cert.pem"), str(cert_dir / "key.pem"))
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, "https://127.0.0.1:%d" % server.server_address[1], str(cert_dir / "cert.pem")
+
+
+def _read_all(sock: str, payload: bytes, timeout: float) -> tuple[int | None, bytes, float]:
+    """One well-framed POST of ``payload`` over the unix socket; what the
+    relay answered: (status, all bytes, seconds taken)."""
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(timeout)
+    client.connect(sock)
+    raw = (b"POST /v1/messages HTTP/1.1\r\nHost: relay\r\nContent-Type: application/json\r\n"
+           b"Content-Length: " + str(len(payload)).encode() + b"\r\n\r\n" + payload)
+    chunks: list[bytes] = []
+    started = time.monotonic()
+    try:
+        client.sendall(raw)
+        while True:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except (socket.timeout, ConnectionError, OSError):
+        pass
+    finally:
+        elapsed = time.monotonic() - started
+        client.close()
+    data = b"".join(chunks)
+    status = int(data.split(b" ", 2)[1]) if data.startswith(b"HTTP/1.1 ") else None
+    return status, data, elapsed
+
+
+# ---- 1. ONE monotonic deadline over the whole answer
+
+def test_the_answer_deadline_bounds_a_trickled_body(tmp_path: Path) -> None:
+    """Five bytes at 0.25 s with a limit of 0.5: every gap is under the limit,
+    the whole answer is not. Before the repair the relay returned 200 with the
+    complete body after 1.0 s. Now it ends at the deadline."""
+    stub = _TrickleStub()
+    stub.reply = b"abcde"
+    stub.pace = 0.25
+    server, base_url, ca_file = _trickle_router(tmp_path, stub)
+    proc, sock = _start_relay(tmp_path, base_url, ca_file, answer_timeout=0.5)
+    try:
+        status, data, elapsed = _read_all(sock, compact(body_ok()), 8)
+        assert elapsed < 0.5 + 0.6, elapsed                           # at the deadline, with slack
+        assert not data.endswith(b"abcde")                            # never the complete body
+        assert stub.requests                                           # the router was asked once
+        text = log_text(tmp_path / "relay.log")
+        assert '"event":"passed"' not in text                         # a cut answer is not a pass
+        assert '"event":"answer cut"' in text
+    finally:
+        _stop(proc)
+        server.shutdown()
+        server.server_close()
+
+
+def test_the_answer_deadline_bounds_a_trickled_head_too(tmp_path: Path) -> None:
+    """The head is parsed by http.client under readline calls of its own; a
+    head trickled a byte at a time is bounded by the same deadline (the
+    watchdog shuts the socket), so nothing reaches the worker and it is a 502."""
+    stub = _TrickleStub()
+    stub.head_pace = 0.2                                           # ~85 head bytes x 0.2 = 17 s
+    server, base_url, ca_file = _trickle_router(tmp_path, stub)
+    proc, sock = _start_relay(tmp_path, base_url, ca_file, answer_timeout=0.6)
+    try:
+        status, data, elapsed = _read_all(sock, compact(body_ok()), 8)
+        assert elapsed < 0.6 + 0.6, elapsed
+        assert status == 502                                         # nothing of the head reached the worker
+        assert b"relay: router unreachable" in data
+        assert log_rows(tmp_path / "relay.log")[-1]["event"] == "upstream failed"
+    finally:
+        _stop(proc)
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_fast_answer_within_the_deadline_passes_whole(tmp_path: Path) -> None:
+    """The control: the same five bytes at no pace are passed complete."""
+    stub = _TrickleStub()
+    stub.reply = b"abcde"
+    server, base_url, ca_file = _trickle_router(tmp_path, stub)
+    proc, sock = _start_relay(tmp_path, base_url, ca_file, answer_timeout=0.5)
+    try:
+        status, data, elapsed = _read_all(sock, compact(body_ok()), 8)
+        assert status == 200 and data.endswith(b"abcde")
+        assert log_rows(tmp_path / "relay.log")[-1]["event"] == "passed"
+    finally:
+        _stop(proc)
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_stalled_router_is_answered_502_at_the_answer_deadline(tmp_path: Path) -> None:
+    stub = _TrickleStub()
+    stub.stall_head = True
+    server, base_url, ca_file = _trickle_router(tmp_path, stub)
+    proc, sock = _start_relay(tmp_path, base_url, ca_file, answer_timeout=0.7)
+    try:
+        status, data, elapsed = _read_all(sock, compact(body_ok()), 8)
+        assert status == 502 and 0.6 <= elapsed < 0.7 + 0.6, elapsed
+    finally:
+        _stop(proc)
+        server.shutdown()
+        server.server_close()
+
+
+# ---- 2. EVERY 3xx is an error, 300 and 304 too
+
+@pytest.mark.parametrize("status", [300, 301, 302, 303, 304, 305, 307, 308])
+def test_every_redirect_status_is_an_error_with_the_fixed_text(running, router, status: int) -> None:
+    proc, sock, _ = running
+    stub = router[0]
+    stub.status = status
+    stub.reply = json.dumps({"error": "redirect reflected", "detail": KEY}).encode()
+    stub.reply_headers = {"Content-Type": "application/json", "Location": "https://example.invalid/never",
+                          "Retry-After": "3"}
+    got, headers, payload = call(sock, "POST", "/v1/messages", body_ok())
+    assert got == status
+    assert json.loads(payload)["error"]["message"] == relay.UPSTREAM_ERROR_TEXT
+    assert KEY.encode() not in payload and b"redirect reflected" not in payload
+    assert "location" not in headers and "retry-after" not in headers
+    assert set(headers) == {"content-type", "content-length", "connection"}
+
+
+# ---- 3. Retry-After never to the worker, success included
+
+def test_retry_after_never_reaches_the_worker_on_a_success(running, router) -> None:
+    proc, sock, _ = running
+    stub = router[0]
+    stub.reply_headers = {"Content-Type": "application/json", "Retry-After": "3",
+                          "retry-after": "7", "RETRY-AFTER": "9",
+                          "anthropic-ratelimit-requests-remaining": "9"}
+    status, headers, payload = call(sock, "POST", "/v1/messages", body_ok())
+    assert status == 200
+    assert "retry-after" not in headers and "Retry-After" not in headers
+    assert "anthropic-ratelimit-requests-remaining" in headers     # the ratelimit headers still pass
+    assert "retry-after" not in relay.RESPONSE_PASSTHROUGH_HEADERS
+
+
+# ---- 5. attribution: one ALLOW list, no spelling of anthropic-beta gets in
+
+@pytest.mark.parametrize("name", ["anthropic-beta", "Anthropic-Beta", "ANTHROPIC-BETA", "Anthropic-Beta ",
+                                  " anthropic-beta", "x-anthropic-beta", "anthropic-beta,x-ok"])
+def test_no_spelling_of_anthropic_beta_is_accepted_as_attribution(name: str) -> None:
+    with pytest.raises(ValueError):
+        relay.RelaySettings("https://example.invalid", KEY, list(MODELS), "authorization", "-",
+                            attribution={name: "web-search-2025-03-05"}, beta_values=[])
+
+
+def test_attribution_names_are_an_allow_list_and_carry_no_beta(tmp_path: Path) -> None:
+    settings = relay.RelaySettings("https://example.invalid", KEY, list(MODELS), "authorization", "-",
+                                   beta_values=[], attribution={"X-Litellm-Tags": "run/abc"})
+    assert settings.attribution == {"X-Litellm-Tags": "run/abc"}
+    sent = relay._upstream_headers([], settings)
+    assert "anthropic-beta" not in {k.lower() for k in sent}
+    # every name NOT on the list is refused, the relay's own lines and the key headers among them
+    for bad in ({"Host": "x"}, {"Content-Length": "3"}, {"authorization": "Bearer y"}, {"x-api-key": "y"},
+                {"x-other-cost": "v"}, {"anthropic_beta": "v"}, {"bad name": "v"}, {"": "v"}, 5,
+                {"x-litellm-tags": "a\r\nb"}):
+        with pytest.raises(ValueError):
+            relay.RelaySettings("https://example.invalid", KEY, list(MODELS), "authorization", "-",
+                                attribution=bad)
+    assert relay.ATTRIBUTION_HEADERS == frozenset({"x-litellm-tags", "x-litellm-session-id"})
+    assert not (relay.ATTRIBUTION_HEADERS & relay.RELAY_OWN_HEADERS)
+    assert relay.BETA_HEADER not in relay.ATTRIBUTION_HEADERS
+
+
+def test_no_settings_key_emits_a_beta_besides_the_beta_list(tmp_path: Path) -> None:
+    """The one door for a beta value is the worker's own anthropic-beta line
+    under ``beta_values``: with an empty list, no combination of the other
+    settings makes the relay send one."""
+    settings = relay.RelaySettings("https://example.invalid", KEY, list(MODELS), "authorization", "-",
+                                   beta_values=[], attribution={"x-litellm-session-id": "s1"})
+    for incoming in ([], [("anthropic-version", "2023-06-01")], [("accept", "application/json")]):
+        sent = relay._upstream_headers(incoming, settings)
+        assert "anthropic-beta" not in {k.lower() for k in sent}
+    assert relay._allowed_beta([("anthropic-beta", "x-1")], settings) is None
+
+
+# ---- 6. BOUNDED connections at once, from the settings
+
+def test_max_connections_is_a_setting_with_a_small_default(tmp_path: Path) -> None:
+    assert relay.RelaySettings("https://example.invalid", KEY, list(MODELS), "authorization", "-").max_connections \
+        == relay.DEFAULT_MAX_CONNECTIONS
+    assert relay.DEFAULT_MAX_CONNECTIONS <= 16
+    for bad in (0, -1, 257, 8.0, True, "8", None):
+        with pytest.raises(ValueError):
+            relay.RelaySettings("https://example.invalid", KEY, list(MODELS), "authorization", "-",
+                                max_connections=bad)
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps({"router_url": "https://example.invalid", "model_key": KEY, "models": MODELS,
+                                "max_connections": 3}), encoding="utf-8")
+    os.chmod(path, 0o600)
+    assert relay.load_settings(str(path)).max_connections == 3
+
+
+def test_one_connection_over_the_bound_gets_a_fixed_answer_and_no_thread(tmp_path: Path, router) -> None:
+    """With max_connections 2, two slow clients take both places; a third gets
+    the fixed 503 at once and the thread count never exceeds the bound."""
+    stub, base_url, ca_file = router
+    proc, sock = _start_relay(tmp_path, base_url, ca_file, max_connections=2)
+    try:
+        stallers = []
+        for _ in range(2):
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c.settimeout(3)
+            c.connect(sock)
+            c.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: relay\r\n")      # stall in the head
+            stallers.append(c)
+        time.sleep(0.3)                                            # both have their place
+        threads_before = _thread_count(proc.pid)
+        status, data, elapsed = _read_all(sock, compact(body_ok()), 8)
+        assert status == 503 and elapsed < 2, (status, elapsed)
+        assert json.loads(data.partition(b"\r\n\r\n")[2]) == {
+            "type": "error", "error": {"type": "overloaded_error", "message": relay.RelayServer.OVERLOAD_TEXT}}
+        assert stub.requests == []                                 # it never reached the router
+        time.sleep(0.3)
+        assert _thread_count(proc.pid) <= threads_before + 1       # no thread without a place
+        rows = log_rows(tmp_path / "relay.log")
+        assert rows[-1]["event"] == "refused" and rows[-1]["status"] == 503 and rows[-1]["reason"] == "overload"
+        for c in stallers:
+            c.close()
+    finally:
+        _stop(proc)
+
+
+def test_a_freed_place_is_served_again(tmp_path: Path, router) -> None:
+    """The bound is not a one-way door: when a connection ends, its place is free."""
+    stub, base_url, ca_file = router
+    proc, sock = _start_relay(tmp_path, base_url, ca_file, max_connections=1)
+    try:
+        status, _, _ = call(sock, "POST", "/v1/messages", body_ok())
+        assert status == 200
+        status, _, _ = call(sock, "POST", "/v1/messages", body_ok())     # the first is done: the place is free
+        assert status == 200 and len(stub.requests) == 2
+    finally:
+        _stop(proc)
+
+
+def _thread_count(pid: int) -> int:
+    for _ in range(20):
+        try:
+            with open("/proc/%d/status" % pid, encoding="utf-8") as handle:
+                for line in handle:
+                    if line.startswith("Threads:"):
+                        return int(line.split()[1])
+        except OSError:
+            pass
+        time.sleep(0.05)
+    return -1
