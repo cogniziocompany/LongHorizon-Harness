@@ -132,7 +132,6 @@ def _cgroup_of_pid(pid: int) -> str | None:
 
 def _direct_child_of(base: str | None, path: str | None) -> bool:
     """Whether ``path`` is a DIRECT CHILD of ``base``: exactly one component below.
-
     Never the base itself, never the root, never a grandchild.  An empty or
     absent ``base`` or ``path`` is never a match: a guess is worse than a
     known absence.
@@ -173,6 +172,84 @@ def _leader_cgroup(pid: int) -> str:
     if not _direct_child_of(base, path):
         return ""
     return path or ""
+
+
+def _cgroup_procs(path: str) -> list[int] | None:
+    """The kernel's own list of the pids in that cgroup; None when unreadable.
+
+    ``cgroup.procs`` is read to EOF and every line is an int.  This is the
+    membership the kernel keeps, not a list this build assembled: a process
+    in another session or another process group is still a member when it is
+    in this cgroup.
+    """
+    try:
+        raw = Path(_cgroup_root(), path.strip("/") / "cgroup.procs").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return None
+    pids = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            pids.append(int(line))
+        except ValueError:
+            return None
+    return pids
+
+
+def _cgroup_root() -> str:
+    """Where the cgroup v2 hierarchy is mounted."""
+    return "/sys/fs/cgroup"
+
+
+def _cgroup_doubt(record: dict[str, Any], path: str, claimed: set[str]) -> str | None:
+    """What the recorded cgroup says about itself; None when it may be used.
+
+    The five checks of D4, in this order, all BEFORE any signal:
+
+    * (a) the path is a DIRECT CHILD of the worker's cgroup base, and is
+      named by NO record of ANOTHER run -- else ``refused``;
+    * (b) ``cgroup.procs`` is readable and every member's own
+      ``/proc/<pid>/cgroup`` names that same path -- else ``unreadable``;
+    * (c) the run cgroup's ``cgroup.subtree_control`` is EMPTY -- else
+      ``refused``: somebody inside could delegate downward;
+    * (d) the service's own pid is NOT in that ``cgroup.procs`` -- else
+      ``refused``: the settle would be ending itself.
+
+    ``claimed`` holds the cgroup paths named by the records of OTHER runs.
+    Several open records of the SAME run naming one cgroup is the normal
+    multi-role shape, never a reason to refuse.
+    """
+    try:
+        from lh_harness import worker_isolation
+    except ImportError:  # pragma: no cover - the module is always present
+        return "unreadable"
+    base = worker_isolation._worker_cgroup_base()
+    if not _direct_child_of(base, path):
+        return "refused"
+    if path in claimed:
+        return "refused"
+    pids = _cgroup_procs(path)
+    if pids is None:
+        return "unreadable"
+    for pid in pids:
+        if _cgroup_of_pid(pid) != path:
+            # A member that is not in the cgroup that named it: the list and
+            # the kernel disagree, so the settle cannot say what it looks at.
+            return "unreadable"
+    subtree = Path(_cgroup_root(), path.strip("/") / "cgroup.subtree_control")
+    try:
+        enabled = subtree.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return "unreadable"
+    if enabled:
+        return "refused"
+    if os.getpid() in pids:
+        return "refused"
+    return None
 
 
 def durable_write_json(path: object, payload: dict) -> None:
@@ -658,7 +735,37 @@ def _end(record: dict[str, Any], grace_seconds: float, timeout_seconds: float) -
         time.sleep(0.02)
 
 
-def _settle_one(path: Path, run_id: str, boot_id: str | None, grace_seconds: float, timeout_seconds: float) -> dict[str, Any] | None:
+def _cgroups_of_other_runs(root: Path, paths: list[Path], run_id: str) -> set[str]:
+    """The cgroup paths named by the records of OTHER runs.
+
+    A cgroup is one per RUN.  Two records of DIFFERENT runs naming one
+    cgroup is a doubt about both: the settle cannot tell whose processes it
+    would end.  Several records of the SAME run naming one cgroup is the
+    normal multi-role shape and is never a reason to refuse, so the paths of
+    this run's own records are left out.
+    """
+    claimed: set[str] = set()
+    for path in paths:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(record, dict) or record.get("run_id") == run_id:
+            continue
+        cgroup = record.get("cgroup")
+        if isinstance(cgroup, str) and cgroup:
+            claimed.add(cgroup)
+    return claimed
+
+
+def _settle_one(
+    path: Path,
+    run_id: str,
+    boot_id: str | None,
+    grace_seconds: float,
+    timeout_seconds: float,
+    claimed: set[str] | None = None,
+) -> dict[str, Any] | None:
     record = _parse(path, run_id)
     if record is None:
         return {"episode_id": path.stem, "pid": None, "pgid": None, "outcome": "invalid"}
@@ -673,6 +780,13 @@ def _settle_one(path: Path, run_id: str, boot_id: str | None, grace_seconds: flo
         if record["boot_id"] != boot_id:
             outcome = "rebooted"
         else:
+            cgroup = record.get("cgroup") or ""
+            if cgroup:
+                # The cgroup is judged BEFORE anything else, and a doubt
+                # about it is a doubt about the whole settle: no signal.
+                doubt = _cgroup_doubt(record, cgroup, claimed or set())
+                if doubt is not None:
+                    return {**entry, "outcome": doubt}
             outcome = _survey(record)[0]
             if outcome == "proven":
                 outcome = _end(record, grace_seconds, timeout_seconds)
@@ -712,7 +826,10 @@ def settle_lost_episodes(
     except _ScanError as exc:
         return SettleReport(False, (), str(exc))
     boot_id, present = _boot_id(), {path.stem for path in paths}
-    settled = [_settle_one(path, run_id, boot_id, grace_seconds, timeout_seconds) for path in paths]
+    claimed = _cgroups_of_other_runs(root, paths, run_id)
+    settled = [
+        _settle_one(path, run_id, boot_id, grace_seconds, timeout_seconds, claimed) for path in paths
+    ]
     settled += [
         {"episode_id": name[:64], "pid": None, "pgid": None, "outcome": "missing"}
         for name in announced if name not in present
