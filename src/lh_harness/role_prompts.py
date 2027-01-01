@@ -493,7 +493,22 @@ def format_audit_findings(
 
 
 def parse_role_manager_next_step(text: str) -> RoleNextStep:
-    for line in str(text or "").splitlines():
+    value = str(text or "")
+    route = _parse_plain_next_step(value)
+    if route != MANAGER_NEXT_INVALID:
+        return route
+    # Models also wrap the route in Markdown, e.g. "`Next: cli`". This counts only
+    # when there is no plain route, the line holds nothing else, and all such lines
+    # agree, so a route that is merely quoted in the plan cannot decide the run.
+    wrapped = {
+        _parse_plain_next_step(re.sub(r"[*`]", "", match.group(0)))
+        for match in _MARKDOWN_ROUTE_LINE_RE.finditer(value)
+    }
+    return wrapped.pop() if len(wrapped) == 1 else MANAGER_NEXT_INVALID
+
+
+def _parse_plain_next_step(text: str) -> RoleNextStep:
+    for line in text.splitlines():
         normalized = line.strip().strip("*").replace(" ", "").replace("　", "").lower()
         # Models commonly append a short rationale after the required route,
         # e.g. `Next: done — all constraints passed`. Treat only an explicitly
@@ -563,6 +578,11 @@ def extract_role_manager_answer_choices(plan_text: str) -> list[str]:
 _MANAGER_ROUTE_LINE_RE = re.compile(
     r"(?im)^\s*(?:\*\*)?\s*(?:下一步\s*[:：]\s*(?:GUI任务|CLI任务|请示用户|请示|询问用户|完成|阻塞)|next\s*:\s*(?:gui|cli|ask|done|complete|blocked))"
 )
+# The whole line is the route, with Markdown marks around it, its label or its value.
+_MARKDOWN_ROUTE_LINE_RE = re.compile(
+    r"(?im)^[ \t　]*[*`]*[ \t　]*(?:下一步[*`]*[ \t　]*[:：][*`]*[ \t　]*[*`]*(?:GUI任务|CLI任务|请示用户|请示|询问用户|完成|阻塞)"
+    r"|next[*`]*[ \t　]*:[*`]*[ \t　]*[*`]*(?:gui|cli|ask|done|complete|blocked))[ \t　]*[*`]*[ \t　\r]*$"
+)
 
 
 def extract_role_manager_plan_text(text: str) -> str:
@@ -573,7 +593,7 @@ def extract_role_manager_plan_text(text: str) -> str:
     task-state plus route block, not wrapper transcript headings.
     """
     raw = str(text or "").strip()
-    matches = list(_MANAGER_ROUTE_LINE_RE.finditer(raw))
+    matches = list(_MANAGER_ROUTE_LINE_RE.finditer(raw)) or list(_MARKDOWN_ROUTE_LINE_RE.finditer(raw))
     if not matches:
         return raw
     route_start = matches[-1].start()

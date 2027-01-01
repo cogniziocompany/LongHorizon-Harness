@@ -7,3 +7,4 @@ export * from './panels';
 export * from './statusView';
 export * from './trajectoryView';
 export * from './artifactView';
+export * from './runLink';
