@@ -128,7 +128,26 @@ jobs:
               # in a child of it.
               set -e
               c=/sys/fs/cgroup$(sed -n s/^0:://p /proc/self/cgroup)
+              # The controllers of a cgroup are written with the privilege
+              # the delegated cgroup gives us, and with sudo when the write
+              # needs more than that.
+              set_controllers() {
+                echo "$1" > "$c/cgroup.subtree_control" 2>/dev/null && return 0
+                sudo -n sh -c "echo $1 > $c/cgroup.subtree_control" 2>/dev/null && return 0
+                return 1
+              }
+              # THE ORDER.  Delegate=yes leaves the controllers enabled on the
+              # scope itself, and the scope holds THIS process: a cgroup that
+              # has domain controllers enabled cannot hold a process, and a
+              # child of it is "domain invalid" -- writing its cgroup.procs
+              # then fails with EIO.  So the controllers are taken OFF the
+              # scope first (that is allowed while a process is in it), the
+              # child is made, and the controllers are put back on the scope
+              # (allowed now that the scope holds no process of its own).
+              # The child then carries the controllers and is a valid domain.
+              set_controllers "-memory -pids" || true
               mkdir "$c/tests"
+              set_controllers "+memory +pids"
               echo $$ > "$c/tests/cgroup.procs"
               python -m pytest -p no:cacheprovider -q --collect-only "$@" \
                 > .pr-gate/cgroup-collect.txt 2>&1
