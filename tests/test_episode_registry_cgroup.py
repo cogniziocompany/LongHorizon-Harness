@@ -22,8 +22,14 @@ must not start refusing every old record.
 * S1e) a record opened now carries ``cgroup``, a string, and its key set is
   the old ten keys plus that one.
 
-Sub-slice 1b (a later sub-slice) reads the leader's cgroup at open, VERIFIED,
-and records it only when it is a DIRECT CHILD of the worker's cgroup base.
+Sub-slice 1b proves ONE thing more: a cgroup path is a DIRECT CHILD of the
+worker's cgroup base, or it is nothing.  A path component of ``..`` or an
+empty component is refused: only a plain name is a direct child.
+
+* S1d) a path component of ``..`` or an empty component is refused: only a
+  plain name is a direct child.
+
+Sub-slice 1c reads the leader's cgroup at open, VERIFIED, and records it.
 """
 
 from __future__ import annotations
@@ -86,3 +92,31 @@ def test_s1e_an_opened_record_carries_the_cgroup_key(tmp_path: Path) -> None:
     written = json.loads((tmp_path / "reg" / "ep-s1e.json").read_text())
     assert "cgroup" in written, "the durable record must carry the key"
     assert isinstance(written["cgroup"], str)
+
+
+def test_s1d_a_direct_child_path_refuses_dot_and_empty_components() -> None:
+    """S1d: ``..`` and empty components are refused; only a plain name is a child.
+
+    A path is never resolved, so ``/base/..`` would name the base itself and
+    ``/base//child`` would name something the kernel never resolves.  Both are
+    refused, and so is the base itself, the root, and a grandchild.
+    """
+    base = "/system.slice/lh-harness.service"
+    assert reg._direct_child_of(base, f"{base}/worker-abc") is True
+    for path in (
+        base,                      # the base itself
+        f"{base}/",                # the base itself
+        "/",                       # the root
+        f"{base}/worker-abc/inner",  # a grandchild
+        f"{base}/..",              # resolves to the base itself
+        f"{base}/.",               # resolves to the base itself
+        f"{base}//worker-abc",     # an empty component
+        f"{base}/worker-abc/",     # an empty component
+        f"{base}/a/../b",           # a traversal inside
+        "",
+        None,
+    ):
+        assert reg._direct_child_of(base, path) is False, f"{path!r} must not be a direct child"
+    assert reg._direct_child_of(None, f"{base}/worker-abc") is False
+    assert reg._direct_child_of(base, None) is False
+    assert reg._direct_child_of("", f"{base}/worker-abc") is False
