@@ -341,3 +341,71 @@ def test_k5_two_records_of_one_run_count_the_same_members(
             )
             assert first.get("count") == 2, f"the members were not counted: {first}"
             assert len(reads) == 1, f"the run's cgroup was read {len(reads)} times: {reads}"
+
+
+def test_k1b_the_count_left_is_the_members_still_there(tmp_path: Path) -> None:
+    """K1b: ``count`` is the members at the FIRST reading, ``left`` the ones
+    that are still there when the settle is done.
+
+    The settle ends the recorded group: the agent ends, and the command --
+    which is in the run's cgroup but in NO recorded group -- stays.  So
+    ``left`` is one smaller than ``count``: the two are not the same number
+    and the settle must not report the first reading twice.
+    """
+    nonce = uuid.uuid4().hex[:12]
+    with _fixture(nonce) as (worker, child):
+        with _command_in_own_session(nonce, child) as command:
+            directory = tmp_path / "k1b"
+            episode = uuid.uuid4().hex
+            _write_record(directory, episode, "run-k1b", worker.pid, child)
+            report = reg.settle_lost_episodes(
+                directory, "run-k1b", grace_seconds=0.2, timeout_seconds=0.5
+            )
+            entry = _entry(report, episode)
+            assert entry.get("count") == 2, f"the members were not counted: {entry}"
+            assert entry.get("left") == 1, f"the members still there were not counted: {entry}"
+            assert command.poll() is None, "the command ended with the agent"
+
+
+def test_k5b_a_member_that_moved_out_is_unreadable_and_nothing_is_signalled(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """K5b: one member's own ``/proc/<pid>/cgroup`` names ANOTHER path.
+
+    The kernel's list of the run's cgroup and the members' own paths
+    DISAGREE: the settle can not tell what it is looking at, so it answers
+    ``unreadable`` and sends NO signal.
+
+    The disagreement is a real race -- a member moves out between the read
+    of the list and the read of its own path -- so the kernel's own answer
+    is STUBBED for exactly one member: the stub is the build's own
+    ``_cgroup_of_pid``, and it reports the OTHER path for that one pid and
+    the real path for every other.  Nothing else is faked, and the signal
+    is stubbed too, so that "no signal was sent" is a fact and not an
+    inference from "nobody died".
+    """
+    calls: list = []
+    monkeypatch.setattr(reg, "_signal", lambda record, members, number: calls.append(record["pgid"]))
+    nonce = uuid.uuid4().hex[:12]
+    with _fixture(nonce) as (worker, child):
+        with _command_in_own_session(nonce, child) as command:
+            elsewhere = f"{child.rsplit('/', 1)[0]}/eb493-elsewhere-{nonce}"
+            real = reg._cgroup_of_pid
+
+            def _moved(pid: int) -> str | None:
+                if pid == command.pid:
+                    return elsewhere
+                return real(pid)
+
+            monkeypatch.setattr(reg, "_cgroup_of_pid", _moved)
+
+            directory = tmp_path / "k5b"
+            episode = uuid.uuid4().hex
+            _write_record(directory, episode, "run-k5b", worker.pid, child)
+            report = reg.settle_lost_episodes(
+                directory, "run-k5b", grace_seconds=0.2, timeout_seconds=0.5
+            )
+            entry = _entry(report, episode)
+            assert entry["outcome"] == "unreadable", f"the doubt was not reported: {entry}"
+            assert not report.ok
+    assert calls == [], f"a signal was sent for an unreadable cgroup: {calls}"
