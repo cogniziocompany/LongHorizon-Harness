@@ -41,10 +41,10 @@ import time
 import uuid
 from pathlib import Path
 
-import pytest
-
 from lh_harness import worker_isolation as wi
 from lh_harness.utils import episode_registry as reg
+
+from tests import cgroup_fixture
 
 #: The cgroup this process occupies, from the ``0::`` line of ``/proc/self/cgroup``.
 _OWN_CGROUP = wi.own_cgroup_path()
@@ -52,7 +52,7 @@ _OWN_CGROUP = wi.own_cgroup_path()
 #: The service's own cgroup base: the PARENT of this process's cgroup, where the
 #: delegated controllers live.  The test's fixture base is created ONE level or
 #: more BELOW it, never in it and never in the base itself.
-_SERVICE_BASE = _OWN_CGROUP.rstrip("/").rsplit("/", 1)[0] if _OWN_CGROUP else None
+_SERVICE_BASE = cgroup_fixture.service_base()
 
 #: The real boot id of this host; a record that names another boot is another story.
 _REAL_BOOT_ID = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -93,21 +93,13 @@ def _fixture(nonce: str):
     build's own ``_prepare_child_cgroup`` and entered by the build's own
     ``_enter_cgroup``.
     """
-    if not _SERVICE_BASE:
-        pytest.skip("no cgroup v2 delegation: /proc/self/cgroup names no 0:: path")
-    base_path = f"{_SERVICE_BASE.rstrip('/')}/eb493-fixture-{nonce}"
-    base_dir = wi.CGROUP_ROOT / base_path.strip("/")
-    base_dir.mkdir(parents=True, exist_ok=True)
+    base_path = cgroup_fixture.base_path_for(nonce, prefix="eb493-fixture")
+    base_dir = cgroup_fixture.make_base_dir(base_path)
     previous = wi._WORKER_PARENT_CGROUP
     wi._WORKER_PARENT_CGROUP = base_path
     proc = None
     child = None
     try:
-        if not wi.cgroup_subtree_writable(base_path):
-            pytest.skip(
-                "no cgroup v2 delegation: the fixture's own directory is not writable, "
-                "so no cgroup case can run here (a skip is not a pass)"
-            )
         child = wi._prepare_child_cgroup(f"eb493-{nonce}", "2G")
         assert child.startswith(f"{base_path}/worker-"), child
         code = (
@@ -157,7 +149,7 @@ def _fixture(nonce: str):
                 else:
                     raise AssertionError(f"the fixture cgroup {child} still holds processes")
         with contextlib.suppress(OSError):
-            base_dir.rmdir()
+            cgroup_fixture.remove_base_dir(base_dir)
 
 
 @contextlib.contextmanager
