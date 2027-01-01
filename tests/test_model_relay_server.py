@@ -183,6 +183,13 @@ def body_ok(**over: Any) -> dict[str, Any]:
     return out
 
 
+def body_count_tokens(**over: Any) -> dict[str, Any]:
+    """What the client sends to /v1/messages/count_tokens (recorded from 2.1.251)."""
+    out = {"model": "rfp-one", "messages": [{"role": "user", "content": "hi"}]}
+    out.update(over)
+    return out
+
+
 def log_text(path: Path) -> str:
     return path.read_text(encoding="utf-8") if path.exists() else ""
 
@@ -221,7 +228,8 @@ def test_a_plain_message_reaches_the_router_with_the_relay_key(running, router) 
 def test_count_tokens_and_models_pass(running, router) -> None:
     proc, sock, _ = running
     stub = router[0]
-    status, _, _ = call(sock, "POST", "/v1/messages/count_tokens", body_ok())
+    # recorded from 2.1.251: count_tokens carries messages and model, no max_tokens
+    status, _, _ = call(sock, "POST", "/v1/messages/count_tokens", body_count_tokens())
     assert status == 200
     status, _, _ = call(sock, "GET", "/v1/models", headers={"Authorization": "Bearer placeholder"})
     assert status == 200
@@ -331,7 +339,8 @@ def test_an_error_from_the_router_is_passed_as_its_status_only(running, router) 
     status, _, payload = call(sock, "POST", "/v1/messages", body_ok())
     assert status == 429
     assert b"rate_limit_error" not in payload                     # the router's body never reaches the worker
-    assert json.loads(payload)["error"]["message"] == relay.UPSTREAM_ERROR_TEXT
+    # a quota status answers the relay's OWN fixed word (repair 1g, point 5)
+    assert json.loads(payload)["error"]["message"] == "relay: rate_limit"
 
 
 # ---------------------------------------------------------------- P3: the MCP route
@@ -345,7 +354,11 @@ def test_an_error_from_the_router_is_passed_as_its_status_only(running, router) 
     ("POST", "/v1/chat/completions"),
     ("PUT", "/v1/messages"),
     ("DELETE", "/v1/models"),
-    ("POST", "/v1/messages?beta=true"),
+    ("POST", "/v1/messages?beta=false"),
+    ("POST", "/v1/messages?beta=true&x=1"),
+    ("POST", "/v1/messages?x=1"),
+    ("POST", "/v1/messages/count_tokens?x=1"),
+    ("GET", "/v1/models?beta=true"),
 ])
 def test_every_other_route_is_403_and_never_reaches_the_router(running, router, method, path) -> None:
     proc, sock, log = running
@@ -827,7 +840,7 @@ def test_a_429_keeps_its_status_only_not_the_body_and_no_upstream_header(running
     assert "retry-after" not in headers and "anthropic-ratelimit-requests-remaining" not in headers
     assert set(headers) == {"content-type", "content-length", "connection"}     # the relay's own lines only
     assert b"SECRET-REASON" not in payload and b"rate_limit_error" not in payload
-    assert json.loads(payload)["error"]["message"] == relay.UPSTREAM_ERROR_TEXT
+    assert json.loads(payload)["error"]["message"] == "relay: rate_limit"
 
 
 # ---- 5. the log: one JSON object per line, every worker string escaped and cut
@@ -1422,3 +1435,491 @@ def _thread_count(pid: int) -> int:
             pass
         time.sleep(0.05)
     return -1
+
+
+# ---------------------------------------------------------------- repair 1g: the real client's request
+
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "claude_code_2_1_251_first_request.json"
+
+
+def recorded() -> dict[str, Any]:
+    """The SHAPE of the first /v1/messages request of Claude Code 2.1.251,
+    recorded against a loopback stand-in, every text replaced by made-up
+    words (the repository is public)."""
+    return json.loads(FIXTURE.read_text(encoding="utf-8"))
+
+
+def _start_relay_with_betas(tmp_path: Path, base_url: str, ca_file: str, betas: list[str], **over: Any):
+    return _start_relay(tmp_path, base_url, ca_file, beta_values=betas, **over)
+
+
+def test_the_recorded_request_of_the_real_client_passes_through_the_relay(tmp_path: Path, router) -> None:
+    """THE TEST THAT WAS MISSING (repair 1g): the request Claude Code 2.1.251
+    sends, with CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1 as the worker runs,
+    passes the relay and reaches the router whole."""
+    stub, base_url, ca_file = router
+    fix = recorded()
+    proc, sock = _start_relay_with_betas(tmp_path, base_url, ca_file, fix["beta_values"]["variable_set"],
+                                         models=["made-up-model"])
+    try:
+        status, headers, payload = call(sock, "POST", fix["target"], fix["body_variable_set"],
+                                        headers={"anthropic-beta": ",".join(fix["beta_values"]["variable_set"]),
+                                                 "anthropic-version": "2023-06-01",
+                                                 "Authorization": "Bearer placeholder-of-the-worker",
+                                                 "x-api-key": "placeholder-of-the-worker"})
+        assert status == 200, payload[:300]
+        assert len(stub.requests) == 1
+        sent = stub.requests[0]
+        assert sent["method"] == "POST"
+        # the query is NOT forwarded: the router sees the plain route
+        assert sent["path"] == "/v1/messages"
+        assert json.loads(sent["body"]) == fix["body_variable_set"]      # the checked value, whole
+        assert sent["headers"]["anthropic-beta"] == ",".join(fix["beta_values"]["variable_set"])
+        assert sent["headers"]["authorization"] == "Bearer " + KEY
+        assert "placeholder-of-the-worker" not in json.dumps(sent["headers"])
+    finally:
+        _stop(proc)
+
+
+def test_the_recorded_request_without_the_variable_is_refused(tmp_path: Path, router) -> None:
+    """Without the variable the client sends three more beta values and a
+    ``context_management`` key; with only the four allowed values on the
+    list, the relay refuses it before anything reaches the router. That is
+    why the worker runs WITH the variable (slice 2)."""
+    stub, base_url, ca_file = router
+    fix = recorded()
+    proc, sock = _start_relay_with_betas(tmp_path, base_url, ca_file, fix["beta_values"]["variable_set"],
+                                         models=["made-up-model"])
+    try:
+        status, _, payload = call(sock, "POST", fix["target"], fix["body_variable_unset"],
+                                  headers={"anthropic-beta": ",".join(fix["beta_values"]["variable_unset"]),
+                                           "anthropic-version": "2023-06-01"})
+        assert status == 403 and json.loads(payload)["error"]["type"] == "forbidden_error"
+        assert stub.requests == []                                   # nothing of it reaches the router
+        # refused twice over: the body carries context_management (``key``), and
+        # the header three beta values that are not on the list. The body is
+        # read first, so the log names the key.
+        assert "body refused: key" in log_text(tmp_path / "relay.log")
+        # with the key allowed by nothing else changing, the beta values refuse it
+        without_key = {k: v for k, v in fix["body_variable_unset"].items() if k != "context_management"}
+        assert relay.check_messages_body(without_key, ("made-up-model",)) is None
+        assert relay._allowed_beta([("anthropic-beta", ",".join(fix["beta_values"]["variable_unset"]))],
+                                   type("S", (), {"beta_values": tuple(fix["beta_values"]["variable_set"])})()) is None
+    finally:
+        _stop(proc)
+
+
+def test_the_recorded_count_tokens_request_passes_its_own_rule() -> None:
+    """Recorded: the client posts messages, model and tools to count_tokens,
+    no max_tokens. The /v1/messages rule would refuse it."""
+    body = {"model": "rfp-one", "messages": [{"role": "user", "content": "made-up text"}], "tools": []}
+    assert relay.check_count_tokens_body(body, tuple(MODELS)) is None
+    assert relay.check_messages_body(body, tuple(MODELS)) == "shape:max_tokens"
+
+
+def test_the_recorded_block_shapes_pass_and_the_server_ones_are_refused() -> None:
+    """Recorded from 2.1.251, driven through a tool-using conversation: a
+    thinking block with its signature and a redacted one sent back in the
+    next request, a failed tool call (is_error), a tool_result whose content
+    is a list, a PDF and an image read with the Read tool as base64."""
+    fix = recorded()
+    blocks = [
+        {"type": "thinking", "thinking": "made-up thinking", "signature": "made-up-signature"},
+        {"type": "redacted_thinking", "data": "bWFkZS11cA=="},
+        {"type": "text", "text": "made-up"},
+        {"type": "tool_use", "id": "toolu_made", "name": "Read", "input": {"file_path": "made-up.png"}},
+        {"type": "tool_result", "tool_use_id": "toolu_made", "is_error": True, "content": "made-up error"},
+        {"type": "tool_result", "tool_use_id": "toolu_made", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0="}}]},
+        {"type": "tool_result", "tool_use_id": "toolu_made", "cache_control": {"type": "ephemeral"}, "content": [
+            {"type": "text", "text": "made-up page"},
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}}]},
+    ]
+    messages = [{"role": "user", "content": "made-up"},
+                {"role": "system", "content": "made-up system-reminder"},
+                {"role": "assistant", "content": blocks[:4]},
+                {"role": "user", "content": blocks[4:]}]
+    body = dict(fix["body_variable_set"], messages=messages)
+    assert relay.check_messages_body(body, ("made-up-model",)) is None
+    # the same blocks inside a count_tokens body (its keys: model, messages, tools)
+    from lh_harness import model_relay
+    count = {k: v for k, v in body.items() if k in model_relay.COUNT_TOKENS_KEYS}
+    assert relay.check_count_tokens_body(count, ("made-up-model",)) is None
+    # every server block and the unknown one are refused by type alone
+    for bad in ({"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}},
+                {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []},
+                {"type": "container_upload", "file_id": "file_1"},
+                {"type": "search_result", "content": [], "source": "made-up", "title": "made-up"},
+                {"type": "browser_state", "tabs": []},
+                {"type": "tool_reference", "tool_name": "Read"},
+                {"type": "unknown_block", "url": "https://example.invalid/x"},
+                {"type": "made-up-block-with-a-url", "url": "https://example.invalid/x"},
+                {"type": "image", "source": {"type": "url", "url": "https://example.invalid/x.png"}},
+                {"type": "document", "source": {"type": "file", "file_id": "file_1"}}):
+        body = dict(fix["body_variable_set"], messages=[{"role": "user", "content": [bad]}])
+        assert relay.check_messages_body(body, ("made-up-model",)) is not None, bad.get("type", bad)
+        # nested in a tool_result too
+        nested = dict(fix["body_variable_set"], messages=[{"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t", "content": [bad]}]}])
+        assert relay.check_messages_body(nested, ("made-up-model",)) is not None, bad.get("type", bad)
+
+
+def test_a_block_with_a_key_of_no_kind_is_refused_and_a_block_with_no_type_too() -> None:
+    for block in ({"type": "text", "text": "x", "url": "https://example.invalid/"},
+                  {"type": "tool_use", "id": "t", "name": "n", "input": {}, "caller": {"type": "direct"}},
+                  {"text": "no type"}, {"type": "tool_result", "tool_use_id": "t", "status": "made-up"},
+                  {"type": "text", "text": "x", "cache_control": {"type": "made-up"}},
+                  {"type": "text", "text": "x", "cache_control": "made-up"}):
+        assert relay.check_messages_body(body_ok(messages=[{"role": "user", "content": [block]}]),
+                                         tuple(MODELS)) == "shape:messages", block
+    assert relay.check_messages_body(body_ok(messages=[{"role": "user", "content": [
+        {"type": "text", "text": "x", "cache_control": None}]}]), tuple(MODELS)) is None
+    # the documented statuses of a tool_result are a fixed list too
+    for status in ("running", "completed", "failed"):
+        assert relay.check_messages_body(body_ok(messages=[{"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t", "status": status}]}]), tuple(MODELS)) is None
+
+
+def test_message_roles_and_keys_are_fixed() -> None:
+    for role in ("user", "assistant", "system"):
+        assert relay.check_messages_body(body_ok(messages=[{"role": role, "content": "x"}]), tuple(MODELS)) is None
+    for role in ("tool", "function", "User", "", "system "):
+        assert relay.check_messages_body(body_ok(messages=[{"role": role, "content": "x"}]), tuple(MODELS)) == "shape:messages"
+    for extra in ({"name": "x"}, {"id": "x"}):
+        assert relay.check_messages_body(body_ok(messages=[dict({"role": "user", "content": "x"}, **extra)]),
+                                         tuple(MODELS)) == "shape:messages"
+
+
+def test_metadata_thinking_and_tool_choice_are_fixed_shapes() -> None:
+    """Point 4: fixed keys and fixed values for the three optional objects.
+    The recorded client sends metadata {user_id: <json string>} and thinking
+    {type: adaptive}."""
+    assert relay.check_messages_body(body_ok(metadata={"user_id": "abc"}), tuple(MODELS)) is None
+    assert relay.check_messages_body(body_ok(metadata={"user_id": None}), tuple(MODELS)) is None
+    assert relay.check_messages_body(body_ok(metadata={}), tuple(MODELS)) is None
+    for bad in ({"user_id": 3}, {"user_id": "a", "extra": "b"}, [], "x", {"extra": "b"}):
+        assert relay.check_messages_body(body_ok(metadata=bad), tuple(MODELS)) == "shape:metadata", bad
+    for good in ({"type": "adaptive"}, {"type": "disabled"}, {"type": "enabled", "budget_tokens": 2048},
+                 {"type": "adaptive", "display": "omitted"}, {"type": "enabled", "budget_tokens": 2048, "display": "summarized"}):
+        assert relay.check_messages_body(body_ok(thinking=good), tuple(MODELS)) is None, good
+    for bad in ({"type": "made-up"}, {"type": "adaptive", "budget_tokens": 2048}, {"type": "enabled"},
+                {"type": "enabled", "budget_tokens": 0}, {"type": "enabled", "budget_tokens": True},
+                {"type": "disabled", "display": "omitted"}, {"type": "adaptive", "display": "made-up"},
+                {}, [], "adaptive", {"type": "adaptive", "budget_tokens": "2048"}):
+        assert relay.check_messages_body(body_ok(thinking=bad), tuple(MODELS)) == "shape:thinking", bad
+    for good in ({"type": "auto"}, {"type": "any", "disable_parallel_tool_use": True},
+                 {"type": "none"}, {"type": "tool", "name": "read_file"}):
+        assert relay.check_messages_body(body_ok(tool_choice=good), tuple(MODELS)) is None, good
+    for bad in ({"type": "tool"}, {"type": "tool", "name": ""}, {"type": "auto", "name": "x"},
+                {"type": "made-up"}, {"type": "auto", "disable_parallel_tool_use": "yes"}, {}, [], {"name": "x"},
+                "adaptive", 3, None):
+        assert relay.check_messages_body(body_ok(tool_choice=bad), tuple(MODELS)) == "shape:tool_choice", bad
+    for bad in ({"effort": "made-up"}, {"effort": None}, {"effort": "high", "format": {}}, {"effort": 3}):
+        assert relay.check_messages_body(body_ok(output_config=bad), tuple(MODELS)) == "output_config", bad
+
+
+def test_a_client_tool_named_litellm_web_search_is_refused_by_its_name() -> None:
+    """Point 6."""
+    tool = {"name": "litellm_web_search", "description": "d", "input_schema": {"type": "object"}}
+    assert relay.check_messages_body(body_ok(tools=[tool]), tuple(MODELS)) == "tool"
+    for name in ("litellm_web_search ", " litellm_web_search", "LITELLM_WEB_SEARCH", "litellm-web-search",
+                 "litellm_web_searchx"):
+        # a name the API's own pattern refuses or that is simply another tool: the relay
+        # refuses the ONE name, exactly (the API's name pattern allows no space anyway)
+        assert relay.check_messages_body(body_ok(tools=[dict(tool, name=name)]), tuple(MODELS)) in ("tool", None)
+    # a server search tool under a client tool's clothes is refused by its name
+    assert relay.check_messages_body(body_ok(tools=[dict(tool, name="web_search", type="custom")]), tuple(MODELS)) is None
+    assert relay.check_messages_body(body_ok(tools=[dict(tool, name="web_search", type="web_search_20250305")]),
+                                     tuple(MODELS)) == "tool"
+    # a tool whose NAME is not a string is refused, never hashed
+    for name in ([], {}, 3, None, True):
+        assert relay.check_messages_body(body_ok(tools=[dict(tool, name=name)]), tuple(MODELS)) == "tool"
+
+
+# ---------------------------------------------------------------- repair 1g: points 5, 7, 8, 10
+
+def _launcher_parse(text: str, now: float):
+    """launcher.py's own reset parser, imported from the package (never a copy)."""
+    from lh_harness import launcher
+    return launcher._parse_provider_reset(text, now)
+
+
+@pytest.mark.parametrize("status,word", [(429, "rate_limit"), (402, "quota")])
+def test_a_used_up_quota_answers_the_fixed_word_and_a_reset_the_relay_parsed(running, router, status: int, word: str) -> None:
+    """Point 5: the relay reads the router's error body for a reset time IT
+    parses, and answers its own fixed word plus that time in the form
+    launcher._parse_provider_reset reads. The router's text never reaches the
+    worker, and Retry-After does not either."""
+    proc, sock, log = running
+    stub = router[0]
+    soon = int(time.time()) + 3600
+    stub.status = status
+    stub.reply = json.dumps({"error": {"type": "rate_limit_error", "message":
+                                       "usage limit reached|%d SECRET-ROUTER-TEXT" % soon}}).encode()
+    stub.reply_headers = {"Content-Type": "application/json", "Retry-After": "120"}
+    status_got, headers, payload = call(sock, "POST", "/v1/messages?beta=true", body_ok())
+    assert status_got == status
+    assert "retry-after" not in headers and set(headers) == {"content-type", "content-length", "connection"}
+    message = json.loads(payload)["error"]["message"]
+    assert message == "relay: %s, resets at %s" % (
+        word, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(soon)))
+    assert "SECRET-ROUTER-TEXT" not in message and "usage limit" not in message
+    # the time in the relay's answer is one the launcher's OWN parser reads, to the second
+    assert _launcher_parse(message, now=time.time()) == float(soon)
+    assert KEY not in log_text(log)
+
+
+def test_a_quota_reset_is_read_from_each_shape_the_launcher_reads(running, router) -> None:
+    proc, sock, _ = running
+    stub = router[0]
+    stub.status = 429
+    before = time.time()
+    soon = int(before) + 3600                                   # an epoch hint inside the week
+    cases = [
+        ("Retry-After: 120", 120), ("retry_after: 90", 90), ("retry-after-ms: 1500", 1.5),
+        ("Please try again in 1m30s", 90),
+        ("resets at %s" % time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(soon)), soon),
+        ("reset_at=%d" % soon, soon),
+        ("usage limit reached|%d" % soon, soon),
+    ]
+    for text, want in cases:
+        stub.reply = json.dumps({"message": text}).encode()
+        _, _, payload = call(sock, "POST", "/v1/messages", body_ok())
+        message = json.loads(payload)["error"]["message"]
+        assert message.startswith("relay: rate_limit, resets at "), (text, message)
+        # launcher.py's OWN parser reads the relay's answer back to the second
+        parsed = _launcher_parse(message, now=before)
+        assert parsed is not None, (text, message)
+        if want == soon:
+            assert parsed == float(soon), (text, parsed)
+        else:
+            assert before + want - 5 <= parsed <= before + want + 30, (text, parsed)
+
+
+def test_a_quota_reset_out_of_bounds_is_left_out_and_no_text_becomes_one(running, router) -> None:
+    proc, sock, _ = running
+    stub = router[0]
+    stub.status = 429
+    for text in ("resets at 2001-01-01T00:00:00Z", "reset_at=1000000000",        # the past
+                 "resets at 2099-01-01T00:00:00Z",                              # beyond the week
+                 "resets at 2030-02-30T00:00:00Z",                               # no such date
+                 "rate limited, nothing else", "try again in 0s", "Retry-After: 0"):
+        stub.reply = json.dumps({"message": text}).encode()
+        _, _, payload = call(sock, "POST", "/v1/messages", body_ok())
+        assert json.loads(payload)["error"]["message"] == "relay: rate_limit", text
+    # the words alone: rate_limit is a backoff cause the launcher's classifier reads
+    # as it stands (``rate_limit`` is on its retryable list); the bare word
+    # ``quota`` is NOT on any of its lists today (it reads provider_quota,
+    # insufficient_quota, "quota exceeded", "usage limit"). Said in the record
+    # as a finding for the launcher, which this repair does not touch.
+    from lh_harness import launcher
+    assert launcher._classify_failure_cause("relay: rate_limit") == "provider_rate_limit"
+    assert launcher._classify_failure_cause("relay: quota") is None
+    assert launcher._classify_failure_cause("relay: quota, resets at 2030-01-01T00:00:00Z") is None
+
+
+def test_a_non_quota_error_still_gets_the_fixed_text_and_no_reset_is_parsed(running, router) -> None:
+    proc, sock, _ = running
+    stub = router[0]
+    for status in (500, 503, 400, 401, 403, 404, 408):
+        stub.status = status
+        stub.reply = b'{"message":"reset_at=1759579200"}'
+        got, _, payload = call(sock, "POST", "/v1/messages", body_ok())
+        assert got == status
+        assert json.loads(payload)["error"]["message"] == relay.UPSTREAM_ERROR_TEXT
+
+
+def test_a_route_refusal_reads_and_discards_the_body_before_it_answers(running, router) -> None:
+    """Point 7: a refusal decided on the request line is written only after
+    the body is read and dropped, so the client reads the answer instead of a
+    reset. The body reaches nothing."""
+    proc, sock, log = running
+    stub = router[0]
+    payload = json.dumps(body_ok()).encode() * 20
+    status, _, answer = call(sock, "POST", "/mcp", raw=payload)
+    assert status == 403 and json.loads(answer)["error"]["type"] == "forbidden_error"
+    assert stub.requests == []
+    rows = log_rows(log)
+    assert [r["reason"] for r in rows if r["event"] == "refused"] == ["route refused"]
+    assert payload.decode()[:40] not in log_text(log)
+
+
+def test_a_route_refusal_reaches_a_client_that_is_still_writing_its_body(running, router) -> None:
+    """Point 7, the failure the order names: the real client streams a body
+    of many kilobytes. A relay that answers the route refusal while the write
+    is still going, and closes, makes the write fail (EPIPE or a reset) before
+    the answer is read, and the client retries the same refused call. So the
+    answer must come AFTER the whole body was taken: the client writes all of
+    it, then reads 403. On the relay before this repair this write broke."""
+    proc, sock, _ = running
+    stub = router[0]
+    payload = b"x" * (512 * 1024)                               # far more than a socket buffer holds
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(30)
+    client.connect(sock)
+    client.sendall(b"POST /mcp HTTP/1.1\r\nHost: relay\r\nContent-Type: application/json\r\n"
+                   b"Content-Length: %d\r\n\r\n" % len(payload))
+    sent = 0
+    while sent < len(payload):                                  # written in pieces, as a client does
+        sent += client.send(payload[sent:sent + 4096])
+    chunks = []
+    while True:
+        chunk = client.recv(65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    client.close()
+    assert b" 403 " in b"".join(chunks).split(b"\r\n")[0] + b" "
+    assert json.loads(b"".join(chunks).partition(b"\r\n\r\n")[2])["error"]["type"] == "forbidden_error"
+    assert stub.requests == []
+
+
+def test_a_route_refusal_without_a_body_is_answered_too(running, router) -> None:
+    proc, sock, _ = running
+    status, _, _ = call(sock, "GET", "/mcp")
+    assert status == 403
+    # a POST with a Content-Length of 0 and no body: the route refusal, no wait
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(20)
+    client.connect(sock)
+    client.sendall(b"POST /mcp HTTP/1.1\r\nHost: relay\r\nContent-Length: 0\r\n\r\n")
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = client.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    client.close()
+    assert int(data.split(b" ", 2)[1]) == 403
+    # no Content-Length at all is a framing fault, answered before any route
+    status, _, _ = call(sock, "POST", "/mcp", raw=b"")
+    assert status == 400
+
+
+def test_the_body_limit_answers_413_and_the_body_is_never_read(tmp_path: Path, router) -> None:
+    """Point 8: 413 is reached. A Content-Length over the limit is answered
+    before one byte of the body is read, so a client that announces 9 MB and
+    sends nothing still gets 413, and never 400 ``short body``."""
+    stub, base_url, ca_file = router
+    proc, sock = _start_relay(tmp_path, base_url, ca_file)
+    try:
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.settimeout(20)
+        client.connect(sock)
+        head = ("POST /v1/messages HTTP/1.1\r\nHost: relay\r\nContent-Type: application/json\r\n"
+                "Content-Length: %d\r\n\r\n" % (relay.MAX_BODY_BYTES + 1)).encode()
+        client.sendall(head)                                      # the body: nothing
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        client.close()
+        assert int(data.split(b" ", 2)[1]) == 413
+        assert stub.requests == []
+        # exactly at the limit is not over it (it is refused later, as not json)
+        status, _, _ = call(sock, "POST", "/v1/messages", raw=b"x" * relay.MAX_BODY_BYTES)
+        assert status == 403
+    finally:
+        _stop(proc)
+
+
+def test_a_short_body_is_400_and_the_limit_is_413_never_the_other_way(running, router) -> None:
+    """Point 8, the other half: a body that ends early is ``short body`` 400
+    (once the client closes its write side; while it merely stalls the request
+    deadline answers 408), and never 413."""
+    proc, sock, log = running
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(20)
+    client.connect(sock)
+    client.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: relay\r\nContent-Length: 100\r\n\r\nshort")
+    client.shutdown(socket.SHUT_WR)                             # the client ends its write side early
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = client.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    client.close()
+    assert int(data.split(b" ", 2)[1]) == 400
+    assert "short body" in log_text(log)
+
+
+@pytest.mark.parametrize("what", ["socket-is-a-folder", "socket-in-a-missing-folder", "log-in-a-missing-folder",
+                                  "log-is-a-folder"])
+def test_main_ends_in_the_fixed_word_when_the_socket_or_the_log_cannot_be_opened(tmp_path: Path, router, capsys,
+                                                                                what: str) -> None:
+    """Point 10: a socket path or log file that cannot be opened ends in the
+    fixed word on stderr and a non-zero code, with no traceback."""
+    stub, base_url, ca_file = router
+    log_path = str(tmp_path / "relay.log")
+    sock = str(tmp_path / "relay.sock")
+    if what == "socket-is-a-folder":
+        (tmp_path / "relay.sock").mkdir()
+    elif what == "socket-in-a-missing-folder":
+        sock = str(tmp_path / "no-such-folder" / "relay.sock")
+    elif what == "log-in-a-missing-folder":
+        log_path = str(tmp_path / "no-such-folder" / "relay.log")
+    else:
+        (tmp_path / "relay.log").mkdir()
+        log_path = str(tmp_path / "relay.log")
+    settings = _settings_file(tmp_path, base_url, ca_file, log_path=log_path)
+    code = relay.main([sock, str(settings)])
+    err = capsys.readouterr().err
+    assert code in (3, 4), (what, code, err)
+    assert err.startswith("isolation_unavailable: "), (what, err)
+    assert "Traceback" not in err
+
+
+def test_the_compiled_entry_point_ends_in_the_fixed_word_with_no_traceback(tmp_path: Path, router) -> None:
+    """The same through the process entry (``python -m``), where a traceback
+    would be printed by the interpreter itself."""
+    stub, base_url, ca_file = router
+    (tmp_path / "relay.sock").mkdir()
+    settings = _settings_file(tmp_path, base_url, ca_file)
+    proc = subprocess.run([sys.executable, "-m", "lh_harness.model_relay_server",
+                           str(tmp_path / "relay.sock"), str(settings)],
+                          env=_child_env(), capture_output=True, timeout=60)
+    assert proc.returncode != 0
+    err = proc.stderr.decode()
+    assert err.startswith("isolation_unavailable: ")
+    assert "Traceback" not in err
+
+
+def test_a_compacted_context_request_from_the_api_documentation_passes() -> None:
+    """FROM THE API DOCUMENTATION, NOT RECORDED: compaction could not be
+    produced with the loopback stand-in (the client blocks on its cumulative
+    token usage before it compacts). After a compaction the client sends an
+    ordinary /v1/messages request whose messages start with a user message
+    holding the summary as text blocks; no new block type or key appears. The
+    summarisation call itself is an ordinary request with its own system
+    prompt. Both are the shapes the relay already passes."""
+    fix = recorded()
+    after = [{"role": "user", "content": [
+        {"type": "text", "text": "made-up summary of the earlier conversation", "cache_control": {"type": "ephemeral"}},
+        {"type": "text", "text": "made-up continuation"}]}]
+    body = dict(fix["body_variable_set"], messages=after)
+    assert relay.check_messages_body(body, ("made-up-model",)) is None
+
+
+def test_the_relays_reset_parser_is_the_launchers_over_one_list() -> None:
+    """The relay does not import launcher.py, so its four reset patterns are
+    copies. This pins them: letter for letter, and the same answer over a
+    list of texts, so the time the relay puts in its own answer is one the
+    launcher reads."""
+    from lh_harness import launcher
+    assert [p.pattern for _, p in relay._RESET_HINTS] == [
+        launcher._RETRY_AFTER.pattern, launcher._TRY_AGAIN_IN.pattern,
+        launcher._RESET_ISO.pattern, launcher._RESET_EPOCH.pattern]
+    assert relay._DURATION_PART.pattern == launcher._DURATION_PART.pattern
+    assert relay.MAX_QUOTA_RESET_SECONDS == launcher._MAX_RESET_HORIZON_SECONDS
+    now = 1_790_000_000.0
+    soon = int(now) + 3600
+    iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(soon))
+    texts = ["Retry-After: 120", "retry-after-ms: 1500", "Please try again in 1m30s",
+             "resets at %s" % iso, "reset at %s" % iso, "reset_at=%d" % soon,
+             "usage limit reached|%d" % soon, "resets at 2001-01-01T00:00:00Z", "nothing here",
+             "try again in 0s", '{"retry_after": 90}', "resets at 2030-02-30T00:00:00Z"]
+    for text in texts:
+        assert relay._parse_reset(text, now) == launcher._parse_provider_reset(text, now), text

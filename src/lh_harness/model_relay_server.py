@@ -4,11 +4,13 @@ Started by the supervisor OUTSIDE the worker's namespaces, listening on a
 unix socket that is bound into them. It passes exactly three routes to the
 configured router over TLS with certificate check:
 
-    POST /v1/messages
-    POST /v1/messages/count_tokens
+    POST /v1/messages            (the target /v1/messages?beta=true is the same route)
+    POST /v1/messages/count_tokens (the same, with ?beta=true)
     GET  /v1/models
 
-Everything else is answered 403 and logged as METHOD and PATH.
+Everything else is answered 403 and logged as METHOD and PATH. The one
+accepted query is the one the real client sends (Claude Code 2.1.251,
+recorded against a loopback stand-in); any other query is refused.
 
 THE RELAY NEVER FORWARDS BYTES IT GOT. The body of the two POST routes is
 parsed strictly, checked (``check_messages_body``), and the relay sends its
@@ -37,12 +39,14 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import socket
 import socketserver
 import ssl
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -58,6 +62,12 @@ REQUEST_DEADLINE_SECONDS = 30.0
 MAX_LOGGED_STRING = 200
 ROUTES = {("POST", "/v1/messages"), ("POST", "/v1/messages/count_tokens"),
           ("GET", "/v1/models")}
+# The ONE query the real client sends: Claude Code posts to
+# ``/v1/messages?beta=true`` (recorded from 2.1.251, repair 1g). That exact
+# target is the same route; the query is not forwarded. Every other query is
+# refused like every other target.
+BETA_QUERY_ROUTES = {("POST", "/v1/messages?beta=true"): "/v1/messages",
+                     ("POST", "/v1/messages/count_tokens?beta=true"): "/v1/messages/count_tokens"}
 CHECKED_ROUTES = {"/v1/messages": check_messages_body,
                   "/v1/messages/count_tokens": check_count_tokens_body}
 # The worker headers the relay passes on, by lower-cased name. Everything
@@ -89,6 +99,101 @@ RESPONSE_PASSTHROUGH_HEADERS = frozenset({
 })
 MAX_LOGGED_PATH = 48
 UPSTREAM_ERROR_TEXT = "relay: the router answered with an error"
+# A used-up quota (repair 1g, point 5). The relay READS the router's own
+# error answer for ONE thing, a reset time, and answers the worker with its
+# own FIXED word and that time in the form launcher.py
+# ``_parse_provider_reset`` reads (``resets at <ISO-8601 UTC>``); the router's
+# text itself never reaches the worker. The word is one the launcher's
+# classifier reads as a backoff cause, and the time it reads as the reset.
+QUOTA_STATUSES = frozenset({402, 429})
+QUOTA_WORDS = {429: "rate_limit", 402: "quota"}
+# A reset further out than this is treated as garbage and left out (the
+# launcher's own horizon).
+MAX_QUOTA_RESET_SECONDS = 7 * 24 * 3600
+# The router's error body is read for a reset hint up to this many bytes; the
+# rest of it is discarded unread.
+MAX_QUOTA_BODY_BYTES = 64 * 1024
+# The four patterns below are launcher.py's (_RETRY_AFTER, _TRY_AGAIN_IN,
+# _RESET_ISO, _RESET_EPOCH) and _DURATION_PART is its _DURATION_PART, letter
+# for letter. The relay does not import the launcher (that pulls the whole
+# queue and supervisor stack into a process that must hold nothing of the
+# kind), so a test runs BOTH parsers over one list of texts and requires the
+# same answer, and the patterns equal: a divergence is a red test.
+_RESET_HINTS = (
+    ("retry-after", re.compile(
+        r"retry[-_ ]?after(?P<ms>[-_ ]?ms)?[\"']?\s*[:=]?\s*(?P<value>\d+(?:\.\d+)?)"
+        r"\s*(?P<unit>ms|milliseconds?|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)?(?![a-z])", re.I)),
+    ("try-again", re.compile(
+        r"try again in\s+(?P<spec>(?:\d+(?:\.\d+)?\s*(?:ms|milliseconds?|hours?|hrs?|h|minutes?|mins?|m|"
+        r"seconds?|secs?|s)(?![a-z])[\s,]*(?:and\s+)?)+)", re.I)),
+    ("iso", re.compile(
+        r"reset(?:s|_at|s_at|s at| at)?[\"']?\s*[:=]?\s*[\"']?"
+        r"(?P<ts>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)", re.I)),
+    ("epoch", re.compile(
+        r"(?:reset(?:s|_at|s_at|s at| at)?[\"']?\s*[:=]?\s*[\"']?|usage limit reached\s*\|\s*)"
+        r"(?P<epoch>\d{10})(?:\.\d+)?\b", re.I)),
+)
+_DURATION_PART = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(ms|milliseconds?|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])",
+    re.I,
+)
+
+
+def _duration_seconds(value: float, unit: str | None) -> float:
+    unit = (unit or "s").lower()
+    if unit.startswith("ms") or unit.startswith("milli"):
+        return value / 1000.0
+    if unit.startswith("h"):
+        return value * 3600.0
+    if unit.startswith("m"):
+        return value * 60.0
+    return value
+
+
+def _parse_reset(text: str, now: float) -> float | None:
+    """The latest reset time named in a router's error text, as epoch seconds.
+
+    The four shapes launcher.py reads, so the relay's own answer, which
+    carries the time parsed here, is read back by the launcher's own parser.
+    ``None`` when the text names none, or only one in the past or more than a
+    week out."""
+    candidates: list[float] = []
+    for kind, pattern in _RESET_HINTS:
+        for match in pattern.finditer(text):
+            try:
+                if kind == "retry-after":
+                    unit = "ms" if match.group("ms") else match.group("unit")
+                    candidates.append(now + _duration_seconds(float(match.group("value")), unit))
+                elif kind == "try-again":
+                    total = sum(_duration_seconds(float(p.group(1)), p.group(2)) for p in
+                                _DURATION_PART.finditer(match.group("spec")))
+                    if total > 0:
+                        candidates.append(now + total)
+                elif kind == "iso":
+                    raw = match.group("ts").replace(" ", "T")
+                    if raw.endswith(("Z", "z")):
+                        raw = raw[:-1] + "+00:00"
+                    parsed = datetime.fromisoformat(raw)
+                    if parsed.tzinfo is None:
+                        parsed = parsed.replace(tzinfo=timezone.utc)
+                    candidates.append(parsed.timestamp())
+                else:
+                    candidates.append(float(match.group("epoch")))
+            except (ValueError, OverflowError):
+                continue                                   # a date that does not exist: not a hint
+    valid = [ts for ts in candidates if now < ts <= now + MAX_QUOTA_RESET_SECONDS]
+    return max(valid) if valid else None
+
+
+def quota_answer_text(status: int, reset: float | None) -> str:
+    """The relay's answer to the worker on a used-up quota: its fixed word
+    for the status, and the reset time it parsed itself, in the form
+    ``resets at <ISO-8601 UTC>``, which ``_parse_provider_reset`` reads."""
+    word = QUOTA_WORDS.get(status, "quota")
+    if reset is None:
+        return "relay: %s" % word
+    return "relay: %s, resets at %s" % (word, datetime.fromtimestamp(reset, tz=timezone.utc)
+                                        .strftime("%Y-%m-%dT%H:%M:%SZ"))
 
 
 class RelaySettings:
@@ -99,7 +204,14 @@ class RelaySettings:
     ``models``         the model names the body may name; empty = refuse every model
     ``key_header``     how the router takes the key: "authorization" (Bearer) or "x-api-key"
     ``log_path``       one line per request, "-" for stderr
-    ``beta_values``    the anthropic-beta values the relay passes on; absent or empty = none
+    ``beta_values``    the anthropic-beta values the relay passes on; absent or empty = none.
+                       THE CLIENT DOES NOT STOP SENDING BETAS: Claude Code 2.1.251 with
+                       CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1 (how the worker runs,
+                       slice 2) still sends ``claude-code-20250219,interleaved-thinking-2025-05-14,
+                       mid-conversation-system-2026-04-07,effort-2025-11-24`` on every call, and
+                       posts to ``/v1/messages?beta=true``; with the variable unset it sends
+                       three more and a ``context_management`` key the relay refuses. So the
+                       four values go on this list, and the client that sends them passes.
     ``attribution``    headers the relay adds to every call (cost attribution), from this
                        file; absent = none added. The names must be on ATTRIBUTION_HEADERS
     ``answer_timeout`` seconds the relay waits for the router's WHOLE answer, head and
@@ -451,14 +563,23 @@ class RelayHandler(socketserver.StreamRequestHandler):
         if head is None:
             return
         method, target, headers = head
-        # The route is the exact target. A query string is not stripped and
-        # forgotten: it is refused, so nothing the worker sends is dropped on the way.
-        if (method, target) not in ROUTES:
-            self._refuse(403, "route refused", method, target)
-            return
-        path = target
+        # The route is the exact target, with the one recorded alias. A query
+        # string is not stripped and forgotten: any other is refused, so
+        # nothing the worker sends is dropped on the way.
+        path = BETA_QUERY_ROUTES.get((method, target))
+        if path is None:
+            if (method, target) in ROUTES:
+                path = target
+            else:
+                self._refuse_after_body(403, "route refused", method, target, headers, length)
+                return
         if method == "GET" and length:
             self._refuse(400, "body on a GET", method, path)
+            return
+        if length > MAX_BODY_BYTES:
+            # said before anything of it is read: the relay never holds a body
+            # over the limit, and never reads one either (the connection ends)
+            self._refuse(413, "body too large", method, path)
             return
         body = b""
         if length:
@@ -469,9 +590,6 @@ class RelayHandler(socketserver.StreamRequestHandler):
                 return
             if len(body) != length:
                 self._refuse(400, "short body", method, path)
-                return
-            if length > MAX_BODY_BYTES:
-                self._refuse(413, "body too large", method, path)
                 return
         check = CHECKED_ROUTES.get(path)
         out = body
@@ -496,6 +614,24 @@ class RelayHandler(socketserver.StreamRequestHandler):
                 self._answer(403, self._error_body("body refused: shape"))
                 return
         self._pass(method, path, out, headers)
+
+    def _refuse_after_body(self, status: int, reason: str, method: str, target: str,
+                           headers: list[tuple[str, str]], length: int | None) -> None:
+        """A refusal decided on the request LINE, before the body is read.
+
+        The client has sent, or is still sending, its body. Answering at once
+        and closing makes the client see a reset (its write fails before it
+        reads the answer) instead of the refusal, and a client that never
+        learns the refusal retries the same call. So the body is read and
+        DISCARDED first: up to the size limit, inside the request deadline
+        (the read is the same bounded ``_recv``), in the connection's own slot;
+        then the fixed answer is written. What was read reaches nothing."""
+        if length and length <= MAX_BODY_BYTES:
+            try:
+                self._read_body(length)
+            except (TimeoutError, socket.timeout, OSError):
+                pass                                       # the deadline or the client ended it
+        self._refuse(status, reason, method, target)
 
     def _pass(self, method: str, path: str, body: bytes, headers: list[tuple[str, str]]) -> None:
         settings = self._settings
@@ -591,12 +727,15 @@ class RelayHandler(socketserver.StreamRequestHandler):
             length = 0
             complete = False
             cut = "deadline"
+            kept = bytearray()                            # only for a quota status, bounded
             try:
                 while True:
                     chunk = response.read1(65536)
                     if not chunk:
                         break
                     length += len(chunk)
+                    if response.status in QUOTA_STATUSES and len(kept) < MAX_QUOTA_BODY_BYTES:
+                        kept += chunk[:MAX_QUOTA_BODY_BYTES - len(kept)]
                 complete = self._answer_complete()
             except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
                 cut = type(exc).__name__
@@ -604,8 +743,15 @@ class RelayHandler(socketserver.StreamRequestHandler):
                              "bytes_out": length})
             if not complete:
                 self._log.write({"event": "answer cut", "error": cut})
+            if response.status in QUOTA_STATUSES:
+                # the relay's OWN word and a time IT parsed; the router's
+                # text, its headers and Retry-After never reach the worker
+                reset = _parse_reset(kept.decode("utf-8", "replace"), time.time())
+                text = quota_answer_text(response.status, reset)
+            else:
+                text = UPSTREAM_ERROR_TEXT
             self._answer(response.status, json.dumps({"type": "error", "error": {
-                "type": "api_error", "message": UPSTREAM_ERROR_TEXT}}))
+                "type": "api_error", "message": text}}))
             return complete
         head = "HTTP/1.1 %d %s\r\n" % (response.status, response.reason)
         for name, value in response.getheaders():
@@ -705,12 +851,15 @@ class RelayServer(socketserver.ThreadingUnixStreamServer):
                 ).encode("latin-1") + body
 
 
-def serve(socket_path: str, settings: RelaySettings) -> None:
+def serve(socket_path: str, settings: RelaySettings, log: _Log | None = None) -> None:
     """Listen until the process is killed. The socket is made with mode 600
-    for the one user the worker runs as; the supervisor removes it at the end."""
+    for the one user the worker runs as; the supervisor removes it at the end.
+    Raises ``OSError`` when the socket path cannot be used; ``main`` turns
+    that into the fixed word."""
     if os.path.exists(socket_path):
         os.unlink(socket_path)
-    log = _Log(settings.log_path)
+    if log is None:
+        log = _Log(settings.log_path)
     server = RelayServer(socket_path, settings, log)
     os.chmod(socket_path, 0o600)
     try:
@@ -725,18 +874,30 @@ def serve(socket_path: str, settings: RelaySettings) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """``python -m lh_harness.model_relay_server <socket> <settings.json>``."""
+    """``python -m lh_harness.model_relay_server <socket> <settings.json>``.
+
+    Every way this can fail to START ends in the fixed word
+    ``isolation_unavailable`` on stderr and a non-zero code, never a
+    traceback: an unusable settings file, and a socket path or a log file
+    that cannot be opened (a folder in the way, a folder that does not
+    exist, no permission). The launcher never classifies the text (design 6)."""
     argv = list(sys.argv[1:] if argv is None else argv)
     if len(argv) != 2:
         sys.stderr.write("usage: model_relay_server <socket-path> <settings.json>\n")
         return 2
     try:
         settings = load_settings(argv[1])
+        log = _Log(settings.log_path)
     except (OSError, ValueError) as exc:
         # the reason is a fixed word plus this text; the launcher never classifies the text (design 6)
         sys.stderr.write("isolation_unavailable: relay settings refused: %s\n" % exc)
         return 3
-    serve(argv[0], settings)
+    try:
+        serve(argv[0], settings, log)
+    except OSError as exc:
+        log.close()
+        sys.stderr.write("isolation_unavailable: relay socket refused: %s\n" % exc)
+        return 4
     return 0
 
 

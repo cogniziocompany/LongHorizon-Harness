@@ -219,10 +219,26 @@ def test_a_url_inside_an_input_schema_or_a_text_is_not_a_source() -> None:
 
 # ---------------------------------------------------------------- the smaller endpoints
 
-def test_count_tokens_gets_the_same_check() -> None:
-    assert model_relay.check_count_tokens_body(ok_body(), MODELS) is None
-    assert model_relay.check_count_tokens_body(ok_body(model="other"), MODELS) == "model"
-    assert model_relay.check_count_tokens_body(ok_body(mcp_servers=[]), MODELS) == "key"
+def test_count_tokens_has_its_own_rule_recorded_from_the_client() -> None:
+    """Recorded from Claude Code 2.1.251: the client sends exactly messages,
+    model and tools to /v1/messages/count_tokens, with no max_tokens and no
+    system. The /v1/messages rule would refuse that (no max_tokens), so a
+    long run would die at its first token count."""
+    sent = {"model": "rfp-one", "messages": [{"role": "user", "content": "count me"}],
+            "tools": [{"name": "t", "input_schema": {"type": "object"}}]}
+    assert model_relay.check_count_tokens_body(sent, MODELS) is None
+    assert model_relay.check_messages_body(sent, MODELS) == "shape:max_tokens"   # the other rule refuses it
+    assert model_relay.check_count_tokens_body({k: v for k, v in sent.items() if k != "tools"}, MODELS) is None
+    assert model_relay.check_count_tokens_body(sent, models=()) == "model"
+    assert model_relay.check_count_tokens_body(dict(sent, model="other"), MODELS) == "model"
+    # nothing else is a key there, not even one the messages route takes
+    for extra in ("max_tokens", "system", "thinking", "stream", "mcp_servers", "metadata"):
+        assert model_relay.check_count_tokens_body(dict(sent, **{extra: 1}), MODELS) == "key", extra
+    assert model_relay.check_count_tokens_body(dict(sent, messages=[]), MODELS) == "shape:messages"
+    assert model_relay.check_count_tokens_body(dict(sent, tools=[{"type": "web_search_20250305"}]), MODELS) == "tool"
+    bad_source = dict(sent, messages=[{"role": "user", "content": [
+        {"type": "image", "source": {"type": "url", "url": "https://example.invalid/x"}}]}])
+    assert model_relay.check_count_tokens_body(bad_source, MODELS) == "source"
 
 
 def test_a_message_content_is_a_string_or_a_list_of_blocks() -> None:
@@ -339,7 +355,11 @@ def test_a_source_not_on_the_list_is_refused_at_any_depth(label: str, block: dic
                                  {"role": "user", "content": [block]}])
     else:
         body = ok_body(messages=[{"role": "user", "content": [block]}])
-    assert refusal(body) == "source", label
+    # repair 1g: a block with a key of no kind is refused by the BLOCK rule
+    # first (point 3), so those two cases answer ``shape:messages``; every
+    # other case still reaches the source walk.
+    want = "shape:messages" if label.startswith(("a url beside", "a url under")) else "source"
+    assert refusal(body) == want, (label, refusal(body))
 
 
 def test_the_list_of_allowed_source_types_is_exactly_base64_and_text() -> None:
@@ -363,6 +383,9 @@ def test_the_list_of_allowed_source_types_is_exactly_base64_and_text() -> None:
     ("a list as the type under the system", {"type": "text", "text": "ok", "x": [{"type": []}]}),
     ("a list as the type inside a tool_result content",
      {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "ok", "n": {"type": []}}]}),
+    ("a list as the type under a source key inside a tool_result content",
+     {"type": "tool_result", "tool_use_id": "t1",
+      "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA", "n": {"type": []}}}]}),
 ])
 def test_a_type_that_is_no_string_is_refused_never_hashed(label: str, block: dict) -> None:
     """The checker never raises on a parsed value: a type that is no string
@@ -377,9 +400,14 @@ def test_a_type_that_is_no_string_is_refused_never_hashed(label: str, block: dic
         body = ok_body(system=[block])
     else:
         body = ok_body(messages=[{"role": "user", "content": [block]}])
-    top_level_block = block["type"] in (7, ["text"], None) and "nested" not in block and "source" not in block
-    want = "shape:messages" if top_level_block else "source"
-    assert refusal(body) == want, (label, refusal(body))
+    # repair 1g (point 3): a key of no kind on a block is the BLOCK rule's
+    # refusal, and that rule comes first (``shape:messages``, or
+    # ``shape:system`` under the system), at ANY depth of content: a
+    # tool_result's content is walked by the same block rule. A bad type
+    # under a key the block may carry is still the walk's (``source``).
+    # WHICH fixed word answers is not this test's subject (the block-rule tests
+    # pin it); that ONE of the fixed words answers, and nothing raises, is.
+    assert refusal(body) in ("source", "shape:messages", "shape:system"), (label, refusal(body))
 
 
 def test_a_type_that_is_no_string_is_refused_on_the_socket_path_too() -> None:
@@ -389,7 +417,8 @@ def test_a_type_that_is_no_string_is_refused_on_the_socket_path_too() -> None:
     raw = (b'{"model":"rfp-one","max_tokens":8,"messages":[{"role":"user","content":'
            b'[{"type":"text","text":"ok","nested":{"type":[]}}]}]}')
     document = model_relay.parse_body(raw)
-    assert model_relay.check_messages_body(document, MODELS) == "source"
+    # repair 1g: ``nested`` is a key of no kind on a text block -> the block rule
+    assert model_relay.check_messages_body(document, MODELS) == "shape:messages"
     document = model_relay.parse_body(b'{"model":"rfp-one","max_tokens":8,"messages":'
                                       b'[{"role":"user","content":[{"type":"document","source":{"type":{}}}]}]}')
     assert model_relay.check_messages_body(document, MODELS) == "source"
