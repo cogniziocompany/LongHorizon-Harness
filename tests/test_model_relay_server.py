@@ -1160,6 +1160,25 @@ def test_the_answer_deadline_bounds_a_trickled_body(tmp_path: Path) -> None:
         server.server_close()
 
 
+def test_a_cut_error_answer_is_logged_cut_never_passed(tmp_path: Path) -> None:
+    """The error branch under the same rule: a 503 trickled at 0.25 s a byte
+    under a 0.5 s deadline was logged `upstream error` and then `passed`."""
+    stub = _TrickleStub()
+    stub.status, stub.reply, stub.pace = 503, b"abcde", 0.25
+    server, base_url, ca_file = _trickle_router(tmp_path, stub)
+    proc, sock = _start_relay(tmp_path, base_url, ca_file, answer_timeout=0.5)
+    try:
+        status, data, elapsed = _read_all(sock, compact(body_ok()), 8)
+        assert elapsed < 1.1 and status == 503 and relay.UPSTREAM_ERROR_TEXT.encode() in data
+        assert stub.requests                                           # the router was asked once
+        events = [row["event"] for row in log_rows(tmp_path / "relay.log")]
+        assert events == ["upstream error", "answer cut"], events      # never passed, cut named
+    finally:
+        _stop(proc)
+        server.shutdown()
+        server.server_close()
+
+
 def test_the_answer_deadline_bounds_a_trickled_head_too(tmp_path: Path) -> None:
     """The head is parsed by http.client under readline calls of its own; a
     head trickled a byte at a time is bounded by the same deadline (the

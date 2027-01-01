@@ -532,7 +532,7 @@ class RelayHandler(socketserver.StreamRequestHandler):
                 connection.endheaders(body if method == "POST" else None)
                 watchdog.append(self._start_watchdog(connection))
                 response = connection.getresponse()
-                if self._relay_response(response):
+                if self._relay_response(response):                  # its True = whole, inside the deadline
                     self._log.write({"event": "passed", "method": _log_token(method),
                                      "path": _log_token(path), "status": response.status,
                                      "bytes_in": len(body), "ms": int((time.monotonic() - started) * 1000)})
@@ -577,24 +577,28 @@ class RelayHandler(socketserver.StreamRequestHandler):
         The status line and the headers the client needs; a success body
         streams through in chunks until the router ends it or the watchdog
         ends it at the deadline. An error (every 3xx, 4xx and 5xx) reaches
-        the worker as status + fixed text."""
+        the worker as status + fixed text. True only when the answer was
+        whole: the caller writes ``passed`` on True and nothing else."""
         if response.status >= 300:
             # every 3xx and every 4xx/5xx, 300 and 304 among them: for the
             # worker each is an error. Read and discard: the router's error
             # body and headers never reach the worker, Retry-After included.
             # The watchdog ends a body that runs past the deadline; the worker
-            # gets the status and the fixed text either way.
+            # gets the status and the fixed text either way, the cut logged.
             length = 0
             while True:
                 chunk = response.read1(65536)
                 if not chunk:
                     break
                 length += len(chunk)
+            complete = self._answer_complete()
             self._log.write({"event": "upstream error", "status": response.status,
                              "bytes_out": length})
+            if not complete:
+                self._log.write({"event": "answer cut", "error": "deadline"})
             self._answer(response.status, json.dumps({"type": "error", "error": {
                 "type": "api_error", "message": UPSTREAM_ERROR_TEXT}}))
-            return True
+            return complete
         head = "HTTP/1.1 %d %s\r\n" % (response.status, response.reason)
         for name, value in response.getheaders():
             if name.lower() in RESPONSE_PASSTHROUGH_HEADERS:
@@ -645,7 +649,11 @@ class RelayServer(socketserver.ThreadingUnixStreamServer):
     The slot is taken BEFORE a thread is started, so there is never a thread
     without a place: one connection over the bound is answered at once, in
     the accept loop, with a short fixed 503 and no thread of its own. A
-    slow client holds one slot for at most the request deadline."""
+    slow client holds one slot for at most the request deadline. A NAMED
+    LIMIT, no defect: under a flood of such connections a client may see a
+    broken connection in place of the fixed 503 (the answer is written and
+    the socket closed without reading the request); nothing passes, and
+    the places come back."""
     allow_reuse_address = False
     daemon_threads = True
     OVERLOAD_STATUS = 503
