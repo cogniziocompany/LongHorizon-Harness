@@ -110,11 +110,12 @@ def test_the_body_is_not_changed_by_the_check() -> None:
 # ---------------------------------------------------------------- refused: top level
 
 def test_an_unknown_top_level_key_is_refused() -> None:
-    assert refusal(ok_body(mcp_servers=[{"type": "url", "url": "https://example.invalid/mcp"}])) == "key:mcp_servers"
-    assert refusal(ok_body(container={"id": "x"})) == "key:container"
-    assert refusal(ok_body(context_management={"edits": []})) == "key:context_management"
-    assert refusal(ok_body(betas=["x"])) == "key:betas"
-    assert refusal(ok_body(citations={"enabled": True})) == "key:citations"
+    # the reason is the relay's own FIXED word, never the client's key name:
+    # a key that holds a newline could otherwise forge a log line
+    for unknown in ("mcp_servers", "container", "context_management", "betas", "citations",
+                    "x\npassed method=/v1/models status=200"):
+        assert refusal(ok_body(**{unknown: 1})) == "key"
+    assert "mcp_servers" not in (refusal(ok_body(mcp_servers=[])) or "")
 
 
 def test_output_config_is_effort_only() -> None:
@@ -221,8 +222,7 @@ def test_a_url_inside_an_input_schema_or_a_text_is_not_a_source() -> None:
 def test_count_tokens_gets_the_same_check() -> None:
     assert model_relay.check_count_tokens_body(ok_body(), MODELS) is None
     assert model_relay.check_count_tokens_body(ok_body(model="other"), MODELS) == "model"
-    assert model_relay.check_count_tokens_body(
-        ok_body(mcp_servers=[]), MODELS) == "key:mcp_servers"
+    assert model_relay.check_count_tokens_body(ok_body(mcp_servers=[]), MODELS) == "key"
 
 
 def test_a_message_content_is_a_string_or_a_list_of_blocks() -> None:
@@ -233,3 +233,118 @@ def test_a_message_content_is_a_string_or_a_list_of_blocks() -> None:
                                                                    {"type": "text", "text": "b"}]}])) is None
     assert refusal(ok_body(messages=[{"role": "user", "content": ["a", {"type": "text", "text": "b"}]}])) == "shape:messages"
     assert refusal(ok_body(system=[{"type": "text", "text": "x"}, {"type": "text", "text": "y"}])) is None
+
+
+# ---------------------------------------------------------------- the strict parse (repair 1c)
+
+def _deep(depth: int) -> bytes:
+    return (b'{"model":"rfp-one","max_tokens":8,"messages":[{"role":"user","content":"hi"}],'
+            b'"metadata":' + b"[" * depth + b"0" + b"]" * depth + b"}")
+
+
+@pytest.mark.parametrize("label,raw", [
+    ("duplicate key at the top", b'{"model":"rfp-one","model":"rfp-two","max_tokens":8,'
+                                 b'"messages":[{"role":"user","content":"hi"}]}'),
+    ("duplicate tools, server tool first", b'{"model":"rfp-one","max_tokens":8,'
+                                           b'"messages":[{"role":"user","content":"hi"}],'
+                                           b'"tools":[{"type":"web_search_20250305","name":"web_search"}],'
+                                           b'"tools":[{"name":"local_read","input_schema":{"type":"object"}}]}'),
+    ("duplicate key nested", b'{"a":{"b":{"c":1,"c":2}}}'),
+    ("duplicate key inside an array", b'{"a":[{"x":1,"x":2}]}'),
+    ("duplicate key by escape", b'{"a":1,"\\u0061":2}'),
+    ("NaN", b'{"a":NaN}'),
+    ("Infinity", b'{"a":Infinity}'),
+    ("-Infinity", b'{"a":-Infinity}'),
+    ("a float that overflows", b'{"a":1e999}'),
+    ("depth 32", _deep(32)),
+    ("depth 1200", _deep(1200)),
+    ("depth 200000", _deep(200000)),
+    ("not utf-8", b'{"a":"\xe9"}'),
+    ("a lone high surrogate", b'{"a":"\\ud800"}'),
+    ("a lone low surrogate", b'{"a":"\\udc00"}'),
+    ("not json", b"not json at all"),
+    ("empty", b""),
+    ("an int too long to be a token count", b'{"a":' + b"9" * 4301 + b"}"),
+])
+def test_the_parse_refuses_what_another_consumer_could_read_differently(label: str, raw: bytes) -> None:
+    with pytest.raises(model_relay.BodyError) as seen:
+        model_relay.parse_body(raw)
+    reason = str(seen.value)
+    assert reason in ("duplicate key", "not a number: NaN", "not a number: Infinity",
+                      "not a number: -Infinity", "not a number", "too deep", "not utf-8", "not json"), label
+
+
+@pytest.mark.parametrize("label,raw,want", [
+    ("depth 31", _deep(31), {"metadata": None}),
+    ("a valid surrogate pair", b'{"a":"\\ud83d\\ude00"}', {"a": "\U0001F600"}),
+    ("a pair in a key", b'{"\\ud83d\\ude00":1}', {"\U0001F600": 1}),
+    ("an escaped backslash before ud800 is text", b'{"a":"\\\\ud800"}', {"a": "\\ud800"}),
+    ("brackets inside a string are not levels", b'{"a":"[[[[[]]]]]"}', {"a": "[[[[[]]]]]"}),
+    ("a four-byte utf-8 character", '{"a":"\u4e2d\u6587"}'.encode(), {"a": "\u4e2d\u6587"}),
+    ("a float in range", b'{"a":1e308}', {"a": 1e308}),
+    ("an int at the limit", b'{"a":' + b"9" * 4300 + b"}", {"a": int("9" * 4300)}),
+])
+def test_the_parse_passes_what_is_unambiguous(label: str, raw: bytes, want: dict) -> None:
+    got = model_relay.parse_body(raw)
+    if "metadata" in want:
+        assert isinstance(got, dict) and "metadata" in got
+    else:
+        assert got == want, label
+
+
+def test_the_depth_is_counted_without_recursing() -> None:
+    # a body far deeper than the interpreter's own limit is refused by the
+    # relay's rule, before the parser is asked to build anything
+    import sys
+    with pytest.raises(model_relay.BodyError) as seen:
+        model_relay.parse_body(_deep(sys.getrecursionlimit() * 20))
+    assert str(seen.value) == "too deep"
+
+
+def test_serialise_is_the_relays_own_bytes_and_never_nan() -> None:
+    value = model_relay.parse_body(b'{ "model" : "rfp-one", "max_tokens": 8, "messages": '
+                                   b'[{"role":"user","content":"h\\u0069"}] }')
+    out = model_relay.serialise(value)
+    assert out == b'{"model":"rfp-one","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}'
+    assert b"\\u" not in out and b" " not in out                 # compact, the relay's own form
+    with pytest.raises(ValueError):
+        model_relay.serialise({"a": float("nan")})             # cannot happen after the parse; still refused
+
+
+# ---------------------------------------------------------------- sources: the list of what passes (repair 1c)
+
+@pytest.mark.parametrize("label,block", [
+    ("a url beside a base64 source", {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aQ=="},
+                                      "content": [{"type": "document", "source": {"type": "url", "url": "https://example.invalid/x"}}]}),
+    ("a url under an extra key of an accepted image", {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aQ=="},
+                                                       "extra": {"source": {"type": "url", "url": "https://example.invalid/x"}}}),
+    ("a file source", {"type": "document", "source": {"type": "file", "file_id": "file_123"}}),
+    ("a bare file_id", {"type": "document", "source": {"file_id": "file_123"}}),
+    ("a source with no type", {"type": "document", "source": {"url": "https://example.invalid/x"}}),
+    ("a source of an unknown type", {"type": "image", "source": {"type": "bytes", "data": "aQ=="}}),
+    ("a base64 source that also names a url", {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aQ==", "url": "https://example.invalid/x"}}),
+    ("a base64 source with a file_id beside it", {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aQ==", "file_id": "file_1"}}),
+    ("a source that is a string", {"type": "image", "source": "https://example.invalid/x.png"}),
+    ("an image block with no source at all", {"type": "image"}),
+    ("a url inside a tool_result content", {"type": "tool_result", "tool_use_id": "t1", "content": [
+        {"type": "document", "source": {"type": "url", "url": "https://example.invalid/x"}}]}),
+    ("a url in the system blocks", None),
+])
+def test_a_source_not_on_the_list_is_refused_at_any_depth(label: str, block: dict) -> None:
+    if block is None:
+        body = ok_body(system=[{"type": "document", "source": {"type": "url", "url": "https://example.invalid/x"}}])
+    elif block["type"] == "tool_result":
+        body = ok_body(messages=[{"role": "user", "content": "hi"},
+                                 {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "t", "input": {}}]},
+                                 {"role": "user", "content": [block]}])
+    else:
+        body = ok_body(messages=[{"role": "user", "content": [block]}])
+    assert refusal(body) == "source", label
+
+
+def test_the_list_of_allowed_source_types_is_exactly_base64_and_text() -> None:
+    assert model_relay.SOURCE_TYPES == frozenset({"base64", "text"})
+    base64_block = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aQ=="}}
+    text_block = {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "hello"}}
+    assert refusal(ok_body(messages=[{"role": "user", "content": [base64_block, text_block]}])) is None
+    assert model_relay.SOURCE_KEYS == frozenset({"type", "media_type", "data"})
