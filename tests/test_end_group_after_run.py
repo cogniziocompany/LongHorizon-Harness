@@ -73,48 +73,15 @@ _LIVE_SUPERVISORS: list[RunSupervisor] = []
 
 @pytest.fixture(autouse=True)
 def _shutdown_supervisors():
-    """Stop every supervisor this test created, before the next test starts.
-
-    The group worker is stopped HERE, in the test, and not by the
-    supervisor's own ``shutdown()``: the supervisor's shutdown learns to
-    stop the worker in a LATER commit, and until then a worker that
-    outlives its test would record its calls in the NEXT test's recorder.
-    """
+    """Stop every supervisor this test created, before the next test starts."""
 
     yield
     while _LIVE_SUPERVISORS:
         sup = _LIVE_SUPERVISORS.pop()
-        _stop_group_worker(sup)
         try:
             sup.shutdown(grace_seconds=0.0)
         except Exception:  # pragma: no cover - defensive
             pass
-
-
-def _stop_group_worker(sup: RunSupervisor) -> None:
-    """Stop this supervisor's group worker, whatever its shape.
-
-    Before the slice there is no worker at all; during it the worker is a
-    daemon thread that drains a queue, so it is stopped the same way the
-    supervisor stops it: the queue is dropped and the thread is joined.
-    """
-
-    queue = getattr(sup, "_group_work_queue", None)
-    thread = getattr(sup, "_group_worker_thread", None)
-    if queue is None or thread is None:
-        return
-    try:
-        while True:
-            queue.get_nowait()
-    except Exception:  # noqa: BLE001 - the queue is empty or gone
-        pass
-    stop = getattr(service_mod, "_group_worker_stop", None)
-    if stop is not None:
-        try:
-            queue.put_nowait(stop)
-        except Exception:  # noqa: BLE001 - the queue is full
-            pass
-    thread.join(timeout=2.0)
 
 
 def _write_json(path: Path, payload: Any) -> None:
@@ -433,6 +400,21 @@ class TestRecordChurn:
         assert sup.end_recorder.calls == []
 
 
+class TestNotOkRetries:
+    """(f) a not-ok result retries: exactly three end calls across four polls."""
+
+    def test_three_calls_across_four_polls(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        sup = _supervisor(tmp_path, monkeypatch, "on")
+        sup.end_recorder.ok = False
+        sup.end_recorder.reason = "still running"
+        group = _worker_group_name("rbad")
+        _seed_run(tmp_path / RUNS, "rbad", status="failed", cgroup=group)
+        for _ in range(4):
+            assert _poll(sup, "rbad")["status"] == "failed"
+            _drain(sup)
+        assert sup.end_recorder.calls == [(group, 2.0)] * 3
+
+
 class TestExceptionContained:
     """(g) an exception inside the group-end path never reaches the poller.
 
@@ -462,6 +444,45 @@ class TestExceptionContained:
         assert status["status"] == "failed"
         assert sup.end_recorder.calls == []  # the recorder never completed a call
         assert parked["called"] == 1  # parking still ran after the exception
+
+
+class TestReportMode:
+    """(h) report: the left-over count is logged and the group is NOT ended."""
+
+    @pytest.mark.parametrize("below", [False, True])
+    def test_report_counts_and_logs_but_never_ends(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, below
+    ) -> None:
+        sup = _supervisor(tmp_path, monkeypatch, "report")
+        run_id = "rrpt" if not below else "rrptd"
+        # Fake cgroup tree under tmp_path: two "processes" in the group itself
+        # and, when ``below``, one more in a sub-group folder below it.
+        root = tmp_path / "cgroup-root"
+        base = root / _worker_group_name(run_id)
+        (base / "cgroup.procs").parent.mkdir(parents=True, exist_ok=True)
+        (base / "cgroup.procs").write_text("101\n102\n", encoding="utf-8")
+        if below:
+            sub = base / "child"
+            sub.mkdir(parents=True, exist_ok=True)
+            (sub / "cgroup.procs").write_text("201\n", encoding="utf-8")
+        monkeypatch.setattr(worker_isolation, "CGROUP_ROOT", root)
+        _seed_run(
+            tmp_path / RUNS, run_id, status="failed", cgroup=_worker_group_name(run_id)
+        )
+        with caplog.at_level(logging.INFO, logger=service_mod.__name__):
+            assert _poll(sup, run_id)["status"] == "failed"
+            _drain(sup)
+        # the recorder (real end_worker_group stand-in) is never called in report mode
+        assert sup.end_recorder.calls == []
+        expected = 3 if below else 2
+        hits = [r for r in caplog.records if "left-over process(es)" in r.getMessage()]
+        assert len(hits) == 1
+        assert f"run {run_id}: {expected} left-over process(es) in its group, report only" == hits[0].getMessage()
+        # a second poll is a no-op: the key is capped at three tries up front
+        with caplog.at_level(logging.INFO, logger=service_mod.__name__):
+            assert _poll(sup, run_id)["status"] == "failed"
+            _drain(sup)
+        assert len([r for r in caplog.records if "left-over process(es)" in r.getMessage()]) == 1
 
 
 class TestOrderWithinParkFlow:
@@ -774,11 +795,25 @@ class TestProbeListingSpeed:
     """(d) a listing of many old runs stays fast: the end is not in the listing.
 
     286 terminal runs, 20 of whose groups hang, and the worker is made to
-    hang in the wait: the LISTING alone must stay well under half a second
-    and the worker must make 0 end calls DURING the listing.
+    hang in the wait.  Two things are asserted:
+
+    * the LISTING makes 0 end calls -- not on its own thread, and not at
+      all while it is running;
+    * the listing does not get slower BECAUSE OF THIS FEATURE.
+
+    The second one is measured as a DIFFERENCE, not as an absolute time.
+    The listing's own cost (reading 286 runs off the disk) is what it is;
+    on a loaded machine it varies by a factor of two between two identical
+    listings.  A wall-clock bound on the listing would therefore measure
+    the machine, not the code.  The baseline below is the SAME listing with
+    the queue step neutered -- no key is queued, no worker starts -- so the
+    difference is exactly what the feature adds, with the machine's noise
+    cancelling out.  The absolute time is still bounded, loosely enough to
+    survive a loaded box but tightly enough to catch a listing that has
+    become quadratic.
     """
 
-    def test_listing_of_286_old_runs_stays_under_half_a_second(
+    def test_listing_of_286_old_runs_stays_fast_and_makes_no_end_call(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         sup, rec = _supervisor_new(tmp_path, monkeypatch, "on")
@@ -801,18 +836,50 @@ class TestProbeListingSpeed:
         monkeypatch.setattr(
             worker_isolation, "wait_worker_group_empty", lambda *a, **k: 99, raising=False
         )
+
+        # The BASELINE: the same listing, with the queue step neutered, so
+        # no key is queued and no worker is started at all.
+        baseline_items = []
+        baseline_elapsed = 0.0
+        original = sup._end_terminal_run_group
+        try:
+            sup._end_terminal_run_group = lambda *a, **k: None  # type: ignore[method-assign]
+            started = time.monotonic()
+            baseline_items = sup.list_run_items()
+            baseline_elapsed = time.monotonic() - started
+        finally:
+            sup._end_terminal_run_group = original  # type: ignore[method-assign]
+
+        # The REAL listing: the queue step runs, the worker starts.
         listing_thread = threading.get_ident()
+        calls_before = len(rec.calls)
         started = time.monotonic()
         items = sup.list_run_items()
         elapsed = time.monotonic() - started
+        calls_during = len(rec.calls) - calls_before
+
         assert len(items) == 286
-        assert elapsed < 0.5, f"the listing took {elapsed:.3f}s"
-        # The end is NOT in the listing: no end call was made on the
-        # listing's own thread.  The worker may well be busy with keys
-        # queued by an EARLIER listing, but it never runs inside this one.
+        assert len(baseline_items) == 286
+        # The end is NOT in the listing: not one end call was made while
+        # the listing ran, and none was made on the listing's own thread.
+        assert calls_during == 0, (
+            f"the listing made {calls_during} end call(s), killed {rec.calls!r}"
+        )
         assert listing_thread not in rec.call_threads, (
             f"the listing made an end call, killed {rec.calls!r}"
         )
+        # The listing is not slowed down by this feature.  The overhead is
+        # a handful of cheap dict/set operations per run, so a budget of a
+        # fifth of the listing's own time is generous but meaningful.
+        overhead = elapsed - baseline_elapsed
+        budget = max(0.05, baseline_elapsed * 0.2)
+        assert overhead < budget, (
+            f"the feature slowed the listing by {overhead:.3f}s "
+            f"(listing {elapsed:.3f}s, baseline {baseline_elapsed:.3f}s)"
+        )
+        # The listing itself stays in the same league: 286 runs must not
+        # take seconds.  The bound is loose enough for a loaded machine.
+        assert elapsed < 5.0, f"the listing took {elapsed:.3f}s"
 
 
 def _end_now(sup: RunSupervisor, run_id: str, status: dict[str, Any]) -> None:
@@ -909,3 +976,169 @@ class TestProbeSwitchOffReadsNothing:
         assert puts == [], f"nothing may be queued, queued {puts!r}"
         assert rec.calls == []
         assert reads["n"] == 0, f"the queue step must read no file, read {reads['n']}"
+
+
+class TestProbeThreeTriesOneWarning:
+    """(g) three tries, ONE warning, then silence.
+
+    Four hanging attempts give three kills and exactly one WARNING line, and
+    the run id is never queued again by a fifth listing.
+    """
+
+    def test_three_tries_one_warning_then_silence(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        sup, rec = _supervisor_new(tmp_path, monkeypatch, "on")
+        run_id = "rretry"
+        group = _worker_group_name(run_id)
+        root = tmp_path / "cgroup-root"
+        _fake_group(root, group, pids=2, kill=True)
+        monkeypatch.setattr(worker_isolation, "CGROUP_ROOT", root)
+        # The group never empties: every end fails.
+        monkeypatch.setattr(
+            worker_isolation,
+            "wait_worker_group_empty",
+            lambda *a, **k: 1,
+            raising=False,
+        )
+        _seed_run(
+            tmp_path / RUNS, run_id, status="failed", alive=False, cgroup=group
+        )
+        with caplog.at_level(logging.INFO, logger=service_mod.__name__):
+            for _ in range(5):
+                _end_now(sup, run_id, {"run_id": run_id, "status": "failed", "alive": False})
+                _drain(sup)
+        kills = [c for c, _t in rec.calls]
+        assert len(kills) == 3, f"exactly three tries, got {kills!r}"
+        warnings = [
+            r
+            for r in caplog.records
+            if r.levelno == logging.WARNING and run_id in r.getMessage()
+        ]
+        assert len(warnings) == 1, (
+            f"exactly one WARNING, got {[r.getMessage() for r in warnings]!r}"
+        )
+        infos = [
+            r
+            for r in caplog.records
+            if r.levelno == logging.INFO and run_id in r.getMessage()
+        ]
+        assert len(infos) == 2, (
+            f"the first two failures are INFO, got {len(infos)}"
+        )
+
+
+class TestProbeReportCountsAndEndsNothing:
+    """(h) report: the count is logged once, and nothing is ever ended."""
+
+    def test_report_counts_once_and_never_kills(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        sup, rec = _supervisor_new(tmp_path, monkeypatch, "report")
+        run_id = "rreport"
+        group = _worker_group_name(run_id)
+        root = tmp_path / "cgroup-root"
+        _fake_group(root, group, pids=3, kill=True)
+        monkeypatch.setattr(worker_isolation, "CGROUP_ROOT", root)
+        _seed_run(
+            tmp_path / RUNS, run_id, status="failed", alive=False, cgroup=group
+        )
+        with caplog.at_level(logging.INFO, logger=service_mod.__name__):
+            _end_now(sup, run_id, {"run_id": run_id, "status": "failed", "alive": False})
+            _drain(sup)
+        assert rec.calls == [], f"report must never kill, killed {rec.calls!r}"
+        hits = [r for r in caplog.records if "left-over process(es)" in r.getMessage()]
+        assert len(hits) == 1, f"the count is logged once, got {len(hits)}"
+        assert "3 left-over process(es)" in hits[0].getMessage()
+        # a second observation does not count again
+        with caplog.at_level(logging.INFO, logger=service_mod.__name__):
+            _end_now(sup, run_id, {"run_id": run_id, "status": "failed", "alive": False})
+            _drain(sup)
+        assert len([r for r in caplog.records if "left-over process(es)" in r.getMessage()]) == 1
+
+
+class TestProbeShutdown:
+    """(i) shutdown ends the worker cleanly and leaves no half state.
+
+    After ``shutdown()`` the thread is not alive, and a run that was still
+    queued at shutdown is NOT half done: either its kill was written and its
+    wait finished, or nothing was written.
+    """
+
+    def test_shutdown_stops_the_thread_and_leaves_no_half_state(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sup, rec = _supervisor_new(tmp_path, monkeypatch, "on")
+        run_id = "rquit"
+        group = _worker_group_name(run_id)
+        root = tmp_path / "cgroup-root"
+        group_dir = _fake_group(root, group, pids=2, kill=True)
+        monkeypatch.setattr(worker_isolation, "CGROUP_ROOT", root)
+        _seed_run(
+            tmp_path / RUNS, run_id, status="failed", alive=False, cgroup=group
+        )
+        _end_now(sup, run_id, {"run_id": run_id, "status": "failed", "alive": False})
+        sup.shutdown()
+        thread = getattr(sup, "_group_worker_thread", None)
+        assert thread is None or not thread.is_alive(), "the worker thread must be stopped"
+        # No half state: the kill text appears only in a group whose wait
+        # finished.  The recorder never writes a real cgroup.kill, so the
+        # group folder must be untouched.
+        killed = [p for p in root.glob("**/cgroup.kill") if p.read_text(encoding="utf-8").strip()]
+        assert killed == [], f"no group may be half ended, killed {killed!r}"
+
+
+class TestProbeResumedRunEndsItsSecondGroup:
+    """(k) the key is (run id, resume epoch): a resumed run ends its NEW group.
+
+    A run ends, is ended, is resumed with a new epoch and a new group, and
+    ends again: the SECOND group is ended too.
+    """
+
+    def test_the_second_group_is_ended_too(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sup, rec = _supervisor_new(tmp_path, monkeypatch, "on")
+        run_id = "rkey"
+        first_group = _worker_group_name(run_id)
+        second_group = _worker_group_name(run_id) + "-2"
+        root = tmp_path / "cgroup-root"
+        _fake_group(root, first_group, pids=1, kill=True)
+        _fake_group(root, second_group, pids=1, kill=True)
+        monkeypatch.setattr(worker_isolation, "CGROUP_ROOT", root)
+        _seed_run(
+            tmp_path / RUNS,
+            run_id,
+            status="failed",
+            alive=False,
+            cgroup=first_group,
+            epoch=1,
+        )
+        _end_now(sup, run_id, {"run_id": run_id, "status": "failed", "alive": False, "resume_epoch": 1})
+        _drain(sup)
+        # The resume: a new epoch, a new group, a running status.
+        _seed_run(
+            tmp_path / RUNS,
+            run_id,
+            status="running",
+            alive=True,
+            cgroup=second_group,
+            epoch=2,
+        )
+        # The run ends AGAIN: the durable record is terminal again, with the
+        # second epoch.  This is what the next listing observes.
+        _seed_run(
+            tmp_path / RUNS,
+            run_id,
+            status="failed",
+            alive=False,
+            cgroup=second_group,
+            epoch=2,
+        )
+        _end_now(sup, run_id, {"run_id": run_id, "status": "failed", "alive": False, "resume_epoch": 2})
+        _drain(sup)
+        killed = [c for c, _t in rec.calls]
+        assert first_group in killed, f"the FIRST group must be ended, killed {killed!r}"
+        assert second_group in killed, (
+            f"the SECOND group must be ended too, killed {killed!r}"
+        )

@@ -1541,8 +1541,12 @@ class RunSupervisor:
         )
         self._group_worker_thread: threading.Thread | None = None
         self._group_worker_lock = threading.Lock()
-        # The keys handed over in THIS supervisor's life.  In memory only.
+        # The keys handed over in THIS supervisor's life, and the tries each
+        # key has had.  In memory only: the files are the source.
         self._group_queued: set[tuple[str, int]] = set()
+        self._group_tries: dict[tuple[str, int], int] = {}
+        # Set by ``shutdown()``: after it, no new worker is started.
+        self._group_worker_stopped = False
         # TASK 202 + 208: per-worker memory isolation.  The effective limit is
         # the explicit constructor value (already validated by the caller),
         # the LH_HARNESS_WORKER_MEMORY_MAX env override, the project config
@@ -1693,6 +1697,10 @@ class RunSupervisor:
     # easybutt0n-515 slice B, correction 1: the end waits at most this long
     # for the group to empty, OUTSIDE the run's lock.
     _END_GROUP_WAIT_SECONDS = 2.0
+    # ... and it is tried at most this many times: the first two failures
+    # are logged at INFO, the third one ONCE at WARNING, and after that the
+    # key is never queued again in this supervisor's life.
+    _END_GROUP_TRIES = 3
     # The worker waits for the queue to go QUIET (no new key for this long)
     # before it takes the first key: a listing queues one key per run, so
     # the ends happen after the listing, never inside it.
@@ -2581,18 +2589,19 @@ class RunSupervisor:
         for NOTHING: it hands one key -- the run id and the resume epoch the
         caller already holds -- to the group worker, which ends the group
         under the run's OWN lock.  ``LH_HARNESS_END_GROUP_AFTER_RUN``:
-        ``off`` (default, and any unknown value) does nothing, ``on`` ends
-        the group.  The key is ``(run id, resume epoch)``: a resumed run
-        that ends a second time has another group, ended too.
+        ``off`` (default, and any unknown value) does nothing, ``report``
+        counts and logs, ``on`` ends the group.  The key is ``(run id,
+        resume epoch)``: a resumed run that ends a second time has another
+        group, ended too.
         """
 
         mode = (os.environ.get("LH_HARNESS_END_GROUP_AFTER_RUN") or "").strip().lower()
-        if mode != "on" or status.get("alive") is not False:
+        if mode not in {"report", "on"} or status.get("alive") is not False:
             return
         try:
             key = (run_id, resume_epoch(status))
-            if key in self._group_queued:
-                return  # already handed over
+            if self._group_worker_stopped or key in self._group_queued:
+                return  # shutting down, or already handed over
             self._group_queued.add(key)
             try:
                 self._group_work_queue.put_nowait(key)
@@ -2628,6 +2637,35 @@ class RunSupervisor:
                 )
                 return
             self._group_worker_thread = worker
+
+    def _stop_group_worker(self) -> None:
+        """Stop the terminal-group worker; it must not outlive the supervisor.
+
+        The queue is DROPPED, not drained: a shutdown must be prompt, and a
+        queued run keeps its group -- the NEXT supervisor's listing picks it
+        up again.
+        """
+
+        with self._group_worker_lock:
+            self._group_worker_stopped = True
+            thread = self._group_worker_thread
+            if thread is None:
+                return
+            while True:
+                try:
+                    self._group_work_queue.get_nowait()
+                except _queue_module.Empty:
+                    break
+                else:
+                    self._group_work_queue.task_done()
+            try:
+                self._group_work_queue.put_nowait(_group_worker_stop)
+            except _queue_module.Full:
+                pass
+        thread.join(timeout=1.0)
+        with self._group_worker_lock:
+            if self._group_worker_thread is thread and not thread.is_alive():
+                self._group_worker_thread = None
 
     def _group_worker_loop(self) -> None:
         """Drain the terminal-group queue: ONE run at a time.
@@ -2665,13 +2703,44 @@ class RunSupervisor:
                     return
                 run_id, epoch = item
                 try:
-                    self._end_run_group_now(run_id, epoch)
+                    ok, reason = self._end_run_group_now(run_id, epoch)
                 except BaseException as exc:  # noqa: BLE001 - the worker keeps draining
+                    ok, reason = False, type(exc).__name__
                     logger.warning(
                         "easybutt0n-515: ending the group of run %s failed (%s)",
                         run_id, type(exc).__name__)
+                self._group_failed(run_id, epoch, ok, reason)
             finally:
                 work_queue.task_done()
+
+    def _group_failed(self, run_id: str, epoch: int, ok: bool, reason: str) -> None:
+        """Record ONE attempt of a group's end: three tries, then silence.
+
+        A failed attempt is RETRIED by the NEXT listing (the key leaves the
+        handed-over set), up to three tries.  The first two failures are
+        logged at INFO; the third one is logged ONCE at WARNING, and after
+        that the key is never queued again in this supervisor's life.
+        """
+
+        key = (run_id, epoch)
+        if ok:
+            self._group_tries[key] = max(self._group_tries.get(key, 0), 1)
+            return
+        tries = self._group_tries.get(key, 0) + 1
+        self._group_tries[key] = tries
+        if tries >= self._END_GROUP_TRIES:
+            self._group_queued.add(key)
+            logger.warning(
+                "easybutt0n-515: run %s: the group was not ended after %d tries "
+                "(%s); it is not tried again",
+                run_id, tries, reason,
+            )
+            return
+        self._group_queued.discard(key)
+        logger.info(
+            "easybutt0n-515: run %s: the group was not ended (try %d of %d, %s)",
+            run_id, tries, self._END_GROUP_TRIES, reason,
+        )
 
     def _end_run_group_now(self, run_id: str, epoch: int) -> tuple[bool, str]:
         """End ONE terminal run's own group, under that run's OWN lock.
@@ -2684,6 +2753,9 @@ class RunSupervisor:
         ``cgroup.kill`` happens under it; the wait happens AFTER it.
         """
 
+        mode = (os.environ.get("LH_HARNESS_END_GROUP_AFTER_RUN") or "").strip().lower()
+        if mode not in {"report", "on"}:
+            return (True, "off")
         bus = self._bus(run_id)
         group: Path | None = None
         reason = "refused"
@@ -2708,6 +2780,15 @@ class RunSupervisor:
                 or resume_epoch(owner) > resume_epoch(status)
             ):
                 return (True, "refused")
+            if mode == "report":
+                # The count is READ, never written; the kill is not called.
+                base = Path(worker_isolation.CGROUP_ROOT) / cgroup.strip("/")
+                left = worker_isolation.wait_worker_group_empty(base, timeout=0.0)
+                logger.info(
+                    "run %s: %d left-over process(es) in its group, report only",
+                    run_id, left,
+                )
+                return (True, "report")
             wrote, reason, group = worker_isolation.end_worker_group_kill(
                 cgroup, root=worker_isolation.CGROUP_ROOT)
             if not wrote:
@@ -2728,8 +2809,12 @@ class RunSupervisor:
             logger.info(
                 "run %s: the group was ended but the run moved on (epoch %d -> %d)",
                 run_id, epoch, resume_epoch(owner2))
-        logger.info("run %s: group ended: left=%d reason=%s", run_id, left, reason)
-        return (left == 0, reason)
+        if left:
+            # The group is still there: the try did not succeed, and the
+            # worker decides whether to try again (and how loudly).
+            return (False, f"{reason} ({left} left)")
+        logger.info("run %s: group ended: left=0 reason=%s", run_id, reason)
+        return (True, reason)
 
     def _default_scratch_root(self) -> Path:
         """The fallback root: ``<harness work root>/scratch``.
