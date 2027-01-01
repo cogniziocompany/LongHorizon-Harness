@@ -211,6 +211,25 @@ def _discover_codex_models(
 
 _LITELLM_MODELS_TIMEOUT_SECONDS = 3.0
 
+# Start-up probe switch (easybutt0n-17).  The ``{base_url}/v1/models`` call
+# below is the one network request the workbench makes at start-up against the
+# configured proxy; an operator who does not want it (offline node, proxy that
+# must not see harness traffic before a run, slow proxy) opts out with
+# ``LH_HARNESS_SKIP_STARTUP_PROBES=1``.  Registered in ``settings_store.CATALOG``
+# so it can also be set from the admin screen.  Opt-in and default OFF: with it
+# unset the probe runs exactly as before.  Read from ``os.environ`` like every
+# other setting -- ``apply_startup_settings`` writes store values into the
+# environment ("DB over env") before anything reads them, so a store-set value
+# and a real environment variable are the same thing here.
+SKIP_STARTUP_PROBES_ENV = "LH_HARNESS_SKIP_STARTUP_PROBES"
+_TRUTHY = frozenset({"1", "true", "yes", "on", "enabled"})
+
+
+def skip_startup_probes() -> bool:
+    """Whether the start-up ``/v1/models`` probe is switched off (opt-in)."""
+
+    return os.environ.get(SKIP_STARTUP_PROBES_ENV, "").strip().lower() in _TRUTHY
+
 
 def _discover_litellm_models(
     binary: str | None,
@@ -219,14 +238,17 @@ def _discover_litellm_models(
     model list, so the workbench offers the models actually routable through
     it instead of only Anthropic's own aliases.
 
-    Returns ``(None, {})`` when no proxy is configured, or when the request
-    fails for any reason -- the caller then falls back to the hardcoded
-    Claude alias list unchanged.  This never raises.
+    Returns ``(None, {})`` when no proxy is configured, when the start-up
+    probe is switched off (``LH_HARNESS_SKIP_STARTUP_PROBES``), or when the
+    request fails for any reason -- the caller then falls back to the
+    hardcoded Claude alias list unchanged.  This never raises.
     """
 
     base_url = os.environ.get("ANTHROPIC_BASE_URL", "").strip().rstrip("/")
     api_key = os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")
     if not base_url or not api_key:
+        return None, {}
+    if skip_startup_probes():
         return None, {}
     request = urllib.request.Request(
         f"{base_url}/v1/models",

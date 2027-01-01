@@ -187,6 +187,16 @@ CATALOG: tuple[SettingSpec, ...] = (
     SettingSpec("LH_HARNESS_ASK_VAULT_CMD", "Fixed command of the open-asks vault helper", False),
     SettingSpec("LH_HARNESS_ASK_STORE_DIR", "Directory for open-asks records (default: the runs root)", False),
     SettingSpec("LH_HARNESS_WEB_DEFAULT_MODEL", "Default model for runs created from the web workbench", False),
+    # Start-up probe switch (easybutt0n-17).  Opt-in, default OFF: with it unset
+    # the workbench's start-up {ANTHROPIC_BASE_URL}/v1/models request runs as
+    # before.  Read live (no restart) by model_catalog._discover_litellm_models.
+    SettingSpec(
+        "LH_HARNESS_SKIP_STARTUP_PROBES",
+        "Skip the start-up request to the configured proxy's /v1/models model list "
+        "(default false; set 1 or true to skip -- the workbench then offers the built-in model aliases)",
+        False,
+        restart=False,
+    ),
     SettingSpec("LH_HARNESS_WORKER_MEMORY_MAX", "Per-run worker memory cap (e.g. 2G)", False),
     SettingSpec("LH_HARNESS_LOG_LEVEL", "Log level of the service", False),
     SettingSpec("SEQ_URL", "Seq log ingest URL", False),
