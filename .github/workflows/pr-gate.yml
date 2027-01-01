@@ -94,6 +94,71 @@ jobs:
             echo "::error::a Postgres test was skipped"; exit 1
           fi
 
+      # easybutt0n-493: the four cgroup files ask for a delegated cgroup of
+      # their own.  Without a delegation they SKIP (the fixture says so), so
+      # the normal test step above stays green while every cgroup case is
+      # silently skipped.  This step runs exactly those four files INSIDE a
+      # delegated cgroup and turns RED when one of them is skipped, or when
+      # fewer tests ran than the four files define: no skip may hide here.
+      #
+      # THE LAYOUT.  The cgroup cases take the PARENT of their own cgroup as
+      # the base, so pytest must sit in a CHILD of the delegated cgroup: the
+      # delegated scope is made by systemd, and the process moves into a child
+      # of it ("$c/tests") before pytest starts.  Its own junit file is used,
+      # so the skip count of this step can never be confused with the skips
+      # of the normal test step above.
+      - name: Test the cgroup cases in a delegated cgroup (no skip allowed)
+        run: |
+          set -euo pipefail
+          export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src
+          cgroup_files=(
+            tests/test_episode_registry_cgroup.py
+            tests/test_episode_registry_cgroup_end.py
+            tests/test_episode_registry_cgroup_members.py
+            tests/test_episode_registry_cgroup_settle.py
+          )
+          # How many tests the four files define: collected INSIDE the same
+          # delegated cgroup, so the count is the count of these files.
+          sudo systemd-run --wait --pipe --collect -p Delegate=yes \
+            -p User="$USER" -p WorkingDirectory="$PWD" -E PATH="$PATH" -E PYTHONPATH=src \
+            sh -c '
+              # set -e INSIDE this shell: the set -e of the outer script does
+              # not reach here, and without it a failed mkdir would go
+              # unnoticed and pytest would run in the scope itself instead of
+              # in a child of it.
+              set -e
+              c=/sys/fs/cgroup$(sed -n s/^0:://p /proc/self/cgroup)
+              mkdir "$c/tests"
+              echo $$ > "$c/tests/cgroup.procs"
+              python -m pytest -p no:cacheprovider -q --collect-only "$@" \
+                > .pr-gate/cgroup-collect.txt 2>&1
+              python -m pytest -p no:cacheprovider -q -rfsx \
+                --junitxml=.pr-gate/cgroup-junit.xml "$@"
+            ' sh "${cgroup_files[@]}"
+          # The counts are read from the junit file this step wrote, and the
+          # number of tests the files define is read from the collection.
+          # The python one-liners are on ONE line: this step's script is
+          # indented, and a multi-line -c string would carry that indentation
+          # into the program and raise IndentationError.
+          ran="$(python -c 'import xml.etree.ElementTree as ET;r=ET.parse(".pr-gate/cgroup-junit.xml").getroot();print(sum(int(s.get("tests",0)) for s in (r.findall("testsuite") or [r])))')"
+          skipped="$(python -c 'import xml.etree.ElementTree as ET;r=ET.parse(".pr-gate/cgroup-junit.xml").getroot();print(sum(int(s.get("skipped",0)) for s in (r.findall("testsuite") or [r])))')"
+          defined="$(grep -oE '[0-9]+ tests? collected' .pr-gate/cgroup-collect.txt \
+            | grep -oE '[0-9]+' | tail -n 1)"
+          defined="${defined:-0}"
+          echo "cgroup delegated run: ${ran} ran, ${skipped} skipped, ${defined} defined by the four files"
+          if grep -l 'type="pytest.skip"' .pr-gate/cgroup-junit.xml; then
+            echo "::error::a cgroup test was skipped inside the delegated cgroup"
+            exit 1
+          fi
+          if [ "$skipped" -ne 0 ]; then
+            echo "::error::${skipped} cgroup test(s) were skipped inside the delegated cgroup"
+            exit 1
+          fi
+          if [ "$ran" -lt "$defined" ]; then
+            echo "::error::only ${ran} cgroup tests ran, but the four files define ${defined}"
+            exit 1
+          fi
+
       - name: Upload test report artifact
         if: always()
         uses: actions/upload-artifact@v4
