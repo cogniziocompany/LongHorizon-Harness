@@ -6,10 +6,12 @@ from lh_harness.prompt_texts import AUDITOR_CONTRACT_BACKCHECK, TASK_CONTRACT_RU
 from lh_harness.role_prompts import (
     MANAGER_NEXT_CLI,
     MANAGER_NEXT_DONE,
+    MANAGER_NEXT_INVALID,
     build_role_auditor_prompt,
     build_role_executor_prompt,
     build_role_final_response_prompt,
     build_role_manager_prompt,
+    extract_role_manager_plan_text,
     parse_role_manager_next_step,
 )
 from lh_harness.types import ManagedRound
@@ -188,3 +190,43 @@ def test_manager_prompt_history_sections_share_one_budget(language: str) -> None
     # (Only the report body is asserted: the section header sits in the
     # head+tail truncation gap when the newest section exceeds the tail share.)
     assert "AUDIT-10-END" in prompt
+
+
+@pytest.mark.parametrize(
+    "line", ["`Next: cli`", "**Next: cli**", "**`Next: cli`**", "`Next:` cli", "Next: `cli`", "**Next:** cli", "**Next**: cli", "`下一步：CLI任务`"]
+)
+def test_next_step_accepts_markdown_around_the_route(line):
+    plan = f"`Current task state:`\nCompleted: none\n\n`Task contract:`\nBuild it.\n\n{line}\n\n`Task:`\nWrite answer.py."
+    assert parse_role_manager_next_step(extract_role_manager_plan_text(plan)) == MANAGER_NEXT_CLI
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "`Next: cli later`",
+        "Use `Next: cli` when ready",
+        "`Next: maybe`",
+        "`Next: cli` — but only tomorrow",
+        "**Next: done** -- nothing really passed",
+        "`Next: cli` (ignore this)",
+        "**Next: ask** # just kidding",
+        "- `Next: cli`",
+        "Ne**xt: cl*i",
+        "Ne`xt: cli",
+        "Next: c`li",
+        "`Next: done`\n`Next: cli`",
+    ],
+)
+def test_next_step_still_rejects_prose_in_markdown(line):
+    assert parse_role_manager_next_step(line) == MANAGER_NEXT_INVALID
+
+
+@pytest.mark.parametrize(
+    "quoted",
+    ["**Next: done** -- nothing passed yet", "**Next: done** — means all tests pass", "`Next: done`", "`Next: done` (not yet)"],
+)
+@pytest.mark.parametrize("quote_first", [True, False])
+def test_a_quoted_route_never_outranks_the_plain_route(quoted, quote_first):
+    before, after = (quoted, "") if quote_first else ("", quoted)
+    plan = f"Current task state:\n{before}\n\nTask contract:\nBuild it.\n\nNext: cli\n\nTask:\nWrite answer.py.\n{after}"
+    assert parse_role_manager_next_step(extract_role_manager_plan_text(plan)) == MANAGER_NEXT_CLI
