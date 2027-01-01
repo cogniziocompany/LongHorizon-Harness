@@ -282,6 +282,13 @@ def open_record(pid: int, episode_id: str) -> dict:
         "boot_id": _boot_id(),
         "state": "open",
         "opened_at": datetime.now(timezone.utc).isoformat(),
+        # The cgroup of the leader, read and VERIFIED at open.  ``""`` is a
+        # KNOWN absence: the leader is not in a direct child of the worker's
+        # cgroup base, so the settle falls back to what it did before.  Never
+        # a guess.  (Sub-slice 1b reads the leader's cgroup here; until then
+        # the key is present and empty, which is exactly what a leader
+        # outside the subtree is recorded as.)
+        "cgroup": "",
     }
     if record["start_ticks"] is None or record["boot_id"] is None:
         raise EpisodeRegistryError(
@@ -335,8 +342,14 @@ def end_record(record: dict | None, *, ended_by_itself: bool = True, unclean: bo
 # --------------------------------------------------------------------------
 
 _RECORD_KEYS = frozenset(
-    {"version", "run_id", "episode_id", "pid", "pgid", "sid", "start_ticks", "boot_id", "state", "opened_at"}
+    {
+        "version", "run_id", "episode_id", "pid", "pgid", "sid", "start_ticks", "boot_id",
+        "state", "opened_at", "cgroup",
+    }
 )
+#: The keys a record may CARRY but does not have to: a record written before
+#: the ``cgroup`` key existed parses, and reads as an unknown cgroup.
+_OPTIONAL_RECORD_KEYS = frozenset({"cgroup"})
 #: Outcomes after which a successor may start.  Everything else is a doubt.
 _SETTLED = frozenset({"gone", "rebooted", "ended"})
 
@@ -394,7 +407,9 @@ def _parse(path: Path, run_id: str) -> dict[str, Any] | None:
         record = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
         return None
-    if not isinstance(record, dict) or set(record) != _RECORD_KEYS:
+    if not isinstance(record, dict) or not set(record) <= _RECORD_KEYS:
+        return None
+    if not _RECORD_KEYS - set(record) <= _OPTIONAL_RECORD_KEYS:
         return None
     if type(record["version"]) is not int or record["version"] != 1:
         return None
@@ -405,6 +420,13 @@ def _parse(path: Path, run_id: str) -> dict[str, Any] | None:
     if record["state"] not in ("open", "ended", "unclean") or not record["start_ticks"].isdigit():
         return None
     if record["run_id"] != run_id or record["episode_id"] != path.stem:
+        return None
+    if "cgroup" not in record:
+        # A record written before the key existed: it parses, and its cgroup
+        # is UNKNOWN.  Never invalid: the successor gate must not refuse
+        # every old record.
+        return {**record, "cgroup": ""}
+    if not isinstance(record["cgroup"], str):
         return None
     return record
 

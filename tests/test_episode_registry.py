@@ -184,7 +184,7 @@ async def test_b_registry_on_runs_and_lifecycle(tmp_path: Path) -> None:
     assert records[0] == record["episode_id"] + ".json"
     assert set(record) == {
         "version", "run_id", "episode_id", "pid", "pgid", "sid",
-        "start_ticks", "boot_id", "state", "opened_at",
+        "start_ticks", "boot_id", "state", "opened_at", "cgroup",
     }
     assert record["version"] == 1
     assert record["run_id"] == "run-b"
@@ -370,8 +370,8 @@ def _worker(directory: str, run_id: str, command: str, sleep_seconds: float):
                 stream.close()
 
 
-def _record(episode_id, run_id, pid, pgid, sid, start_ticks="1", boot_id=None, state="open"):
-    return {
+def _record(episode_id, run_id, pid, pgid, sid, start_ticks="1", boot_id=None, state="open", cgroup=""):
+    record = {
         "version": 1,
         "run_id": run_id,
         "episode_id": episode_id,
@@ -383,6 +383,13 @@ def _record(episode_id, run_id, pid, pgid, sid, start_ticks="1", boot_id=None, s
         "state": state,
         "opened_at": "2026-12-29T00:00:00+00:00",
     }
+    # The ``cgroup`` key is OPTIONAL (D2): a record written before the key
+    # existed parses and reads as an unknown cgroup.  A default factory
+    # record therefore keeps the ten-key shape it always had, and only a
+    # record that NAMES a cgroup carries the key.
+    if cgroup:
+        record["cgroup"] = cgroup
+    return record
 
 
 def _write_records(directory: Path, records: list) -> list[str]:
