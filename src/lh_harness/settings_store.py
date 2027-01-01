@@ -281,6 +281,18 @@ CATALOG: tuple[SettingSpec, ...] = (
         False,
         restart=False,
     ),
+    # Run workspace removal at run close-out (easybutt0n-17 PoC).  Follows
+    # the same opt-in shape as the retention flags above: ``off`` (default)
+    # means the close-out never runs; ``dry-run`` logs exactly what it would
+    # delete and deletes nothing; ``on`` deletes a terminal run's clean,
+    # fully-pushed workspace.  Never a credential.
+    SettingSpec(
+        "LH_WORKSPACE_CLOSEOUT",
+        "Remove a run's workspace at run close-out: off (default) | dry-run | on. "
+        "dry-run logs exactly what it would delete and deletes nothing",
+        False,
+        restart=False,
+    ),
 )
 CATALOG_BY_NAME = {spec.name: spec for spec in CATALOG}
 
