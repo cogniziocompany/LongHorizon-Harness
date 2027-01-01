@@ -1,0 +1,265 @@
+"""easybutt0n-493 job A, slice 2b: the settle COUNTS the run's cgroup.
+
+With a cgroup, the members are the kernel's own list (``cgroup.procs``), not
+the recorded process group and session.  A command the agent started in a NEW
+session and a NEW process group is therefore FOUND and COUNTED: it has pid =
+pgid = sid of its own, so the recorded pgid/sid do not name it, but it is in
+the run's cgroup.
+
+THE FIXTURE is the one of ``test_episode_registry_cgroup_settle.py``: the test
+points ``worker_isolation._WORKER_PARENT_CGROUP`` at a NEW directory of the
+test's own, one level BELOW the service's base, and removes it.  The
+``worker-<nonce>`` child of it is made by the build's own
+``_prepare_child_cgroup`` and entered by the build's own ``_enter_cgroup``.
+When ``cgroup_subtree_writable()`` is false on that NEW directory (CI without
+delegation) the fixture SKIPS every cgroup case with a reason naming the
+missing delegation, never a pass.
+
+THE SHAPE.  The AGENT is a python child inside the run's cgroup and in a
+session of its own, so the record's pgid and sid name it; the agent's COMMAND
+is started in a session of its own, so the command has pid = pgid = sid of its
+own and is in the run's cgroup while being in NO recorded group.  Both are
+children of the TEST, so the test can signal them and only them.  Every
+process carries the test's nonce in its argv, which is how the test proves
+what it ends.
+
+THE SIGNALS.  A test signals NOTHING but its own children: only exact pids
+of its own children, through its own ``Popen`` object.  Before every cleanup
+kill the test reads ``/proc/<pid>/cmdline`` and asserts its own nonce is in
+it.  A process that cannot be proven the test's own is LEFT ALONE and named
+in the failure.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+import pytest
+
+from lh_harness import worker_isolation as wi
+from lh_harness.utils import episode_registry as reg
+
+#: The cgroup this process occupies, from the ``0::`` line of ``/proc/self/cgroup``.
+_OWN_CGROUP = wi.own_cgroup_path()
+
+#: The service's own cgroup base: the PARENT of this process's cgroup, where the
+#: delegated controllers live.  The test's fixture base is created ONE level or
+#: more BELOW it, never in it and never in the base itself.
+_SERVICE_BASE = _OWN_CGROUP.rstrip("/").rsplit("/", 1)[0] if _OWN_CGROUP else None
+
+#: The real boot id of this host; a record that names another boot is another story.
+_REAL_BOOT_ID = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def _cmdline(pid: int) -> str:
+    """The argv of a pid, as text; empty when it is gone."""
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return ""
+    return raw.replace(b"\0", b" ").decode("utf-8", errors="replace")
+
+
+def _assert_ours(pid: int, nonce: str) -> None:
+    """The nonce of this test must be in the argv of the pid, or it is not ours."""
+    cmdline = _cmdline(pid)
+    assert nonce in cmdline, (
+        f"pid {pid} does not carry this test's nonce {nonce} (argv: {cmdline!r}); it is LEFT ALONE"
+    )
+
+
+def _procs_of(cgroup: str) -> list[int]:
+    """The pids the kernel lists in ``cgroup.procs`` of that path."""
+    try:
+        raw = (wi.CGROUP_ROOT / cgroup.strip("/") / "cgroup.procs").read_text()
+    except OSError:
+        return []
+    return [int(line) for line in raw.split() if line.strip()]
+
+
+@contextlib.contextmanager
+def _fixture(nonce: str):
+    """A worker INSIDE the run's cgroup; yields the worker and the cgroup path.
+
+    The fixture base is a NEW directory of this test's own, one level BELOW
+    the service's base; the ``worker-<nonce>`` child of it is made by the
+    build's own ``_prepare_child_cgroup`` and entered by the build's own
+    ``_enter_cgroup``.
+    """
+    if not _SERVICE_BASE:
+        pytest.skip("no cgroup v2 delegation: /proc/self/cgroup names no 0:: path")
+    base_path = f"{_SERVICE_BASE.rstrip('/')}/eb493-fixture-{nonce}"
+    base_dir = wi.CGROUP_ROOT / base_path.strip("/")
+    base_dir.mkdir(parents=True, exist_ok=True)
+    previous = wi._WORKER_PARENT_CGROUP
+    wi._WORKER_PARENT_CGROUP = base_path
+    proc = None
+    child = None
+    try:
+        if not wi.cgroup_subtree_writable(base_path):
+            pytest.skip(
+                "no cgroup v2 delegation: the fixture's own directory is not writable, "
+                "so no cgroup case can run here (a skip is not a pass)"
+            )
+        child = wi._prepare_child_cgroup(f"eb493-{nonce}", "2G")
+        assert child.startswith(f"{base_path}/worker-"), child
+        code = (
+            "import sys, time\n"
+            f"sys.argv.append('--op2-nonce={nonce}')\n"
+            "print('READY', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+
+        def _enter() -> None:
+            # The AGENT is in a session of its own, so the record's pgid and
+            # sid name it and the settle can end it and nothing else.
+            os.setsid()
+            wi._enter_cgroup(child)
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            preexec_fn=_enter,
+        )
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and proc.poll() is None:
+            if nonce in (_cmdline(proc.pid) or ""):
+                break
+            time.sleep(0.02)
+        assert proc.poll() is None, "the fixture worker died before it was ready"
+        yield proc, child
+    finally:
+        if proc is not None:
+            if proc.poll() is None:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    _assert_ours(proc.pid, nonce)
+                    proc.kill()
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=5)
+            for stream in (proc.stdout, proc.stderr):
+                with contextlib.suppress(Exception):
+                    stream.close()
+        wi._WORKER_PARENT_CGROUP = previous
+        if child:
+            child_dir = wi.CGROUP_ROOT / child.strip("/")
+            with contextlib.suppress(OSError):
+                if not (child_dir / "cgroup.procs").read_text().split():
+                    child_dir.rmdir()
+                else:
+                    raise AssertionError(f"the fixture cgroup {child} still holds processes")
+        with contextlib.suppress(OSError):
+            base_dir.rmdir()
+
+
+@contextlib.contextmanager
+def _command_in_own_session(nonce: str, child: str):
+    """A command in a session of its own, inside the run's cgroup.
+
+    The child calls ``os.setsid()`` itself, so its pid = pgid = sid of its
+    own: exactly the shape of a real agent's command.  It is in the run's
+    cgroup and in NO recorded group.  The nonce rides in its argv, which is
+    how the test proves what it ends.
+    """
+    code = "import sys, time\nsys.argv.append('--op2-nonce=" + nonce + "')\ntime.sleep(30)\n"
+
+    def _enter() -> None:
+        os.setsid()
+        wi._enter_cgroup(child)
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        preexec_fn=_enter,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and proc.poll() is None:
+            if nonce in (_cmdline(proc.pid) or ""):
+                break
+            time.sleep(0.02)
+        assert proc.poll() is None, "the command died before it was ready"
+        raw = Path(f"/proc/{proc.pid}/stat").read_text(errors="replace")
+        fields = raw[raw.rfind(")") + 2 :].split()
+        # The tail starts at field 3 (state), so field 5 (pgrp) is index 2 and
+        # field 6 (session) is index 3.
+        assert fields[2] == str(proc.pid), f"the command is not its own group: {fields[2]}"
+        assert fields[3] == str(proc.pid), f"the command is not its own session: {fields[3]}"
+        yield proc
+    finally:
+        if proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                _assert_ours(proc.pid, nonce)
+                proc.kill()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=5)
+        for stream in (proc.stdout, proc.stderr):
+            with contextlib.suppress(Exception):
+                stream.close()
+
+
+def _ticks(pid: int) -> str:
+    raw = Path(f"/proc/{pid}/stat").read_text(errors="replace")
+    return raw[raw.rfind(")") + 2 :].split()[19]
+
+
+def _write_record(directory: Path, episode_id: str, run_id: str, leader: int, cgroup: str) -> Path:
+    """Write an OPEN record of the build's own shape, naming ``cgroup``."""
+    directory.mkdir(parents=True, exist_ok=True)
+    reg._start_index(directory)
+    reg._announce(directory, episode_id)
+    record = {
+        "version": 1,
+        "run_id": run_id,
+        "episode_id": episode_id,
+        "pid": leader,
+        "pgid": leader,
+        "sid": leader,
+        "start_ticks": _ticks(leader),
+        "boot_id": _REAL_BOOT_ID,
+        "state": "open",
+        "opened_at": "2026-12-29T00:00:00+00:00",
+        "cgroup": cgroup,
+    }
+    path = directory / f"{episode_id}.json"
+    path.write_text(json.dumps(record))
+    return path
+
+
+def _entry(report, episode_id: str) -> dict:
+    hits = [entry for entry in report.entries if entry["episode_id"] == episode_id]
+    assert len(hits) == 1, f"exactly one entry expected for {episode_id}: {report}"
+    return hits[0]
+
+
+def test_k1_a_command_in_its_own_session_is_found_and_counted(tmp_path: Path) -> None:
+    """K1: the agent AND its command, the command in a session of its own.
+
+    The command has pid = pgid = sid of its own, so the RECORDED pgid/sid do
+    not name it: only the run's cgroup does.  The settle must find it and
+    count it.
+    """
+    nonce = uuid.uuid4().hex[:12]
+    with _fixture(nonce) as (worker, child):
+        with _command_in_own_session(nonce, child) as command:
+            directory = tmp_path / "k1"
+            episode = uuid.uuid4().hex
+            _write_record(directory, episode, "run-k1", worker.pid, child)
+            # The command is in the run's cgroup and in NO recorded group.
+            assert command.pid in _procs_of(child)
+            report = reg.settle_lost_episodes(
+                directory, "run-k1", grace_seconds=0.2, timeout_seconds=0.5
+            )
+            entry = _entry(report, episode)
+            assert entry.get("count") == 2, f"the command was not counted: {entry}"
+            assert entry.get("scope") == "cgroup", f"the entry does not say the cgroup: {entry}"
