@@ -174,7 +174,7 @@ def _leader_cgroup(pid: int) -> str:
     return path or ""
 
 
-def _cgroup_procs(path: str) -> list[int] | None:
+def _read_cgroup_procs(path: str) -> list[int] | None:
     """The kernel's own list of the pids in that cgroup; None when unreadable.
 
     ``cgroup.procs`` is read to EOF and every line is an int.  This is the
@@ -198,6 +198,28 @@ def _cgroup_procs(path: str) -> list[int] | None:
         except ValueError:
             return None
     return pids
+
+
+def _cgroup_procs(path: str) -> list[int] | None:
+    """The ENUMERATION reader: the members of that cgroup for the settle.
+
+    It is called ONCE for a cgroup in a settle and its answer is shared by
+    every record of that run, so two records of one run can never count
+    different members.  The read-back after the end asks a DIFFERENT
+    question and uses :func:`_cgroup_procs_now`.
+    """
+    return _read_cgroup_procs(path)
+
+
+def _cgroup_procs_now(path: str) -> list[int] | None:
+    """The kernel's list of that cgroup, read RIGHT NOW.
+
+    The read-back after the end asks a new question: does the cgroup hold
+    anybody still?  It is a SEPARATE read from the enumeration, so the
+    enumeration of a run stays ONE reading shared by all its records, and
+    two consecutive readings that are equal and empty can be waited for.
+    """
+    return _read_cgroup_procs(path)
 
 
 def _cgroup_root() -> str:
@@ -277,20 +299,6 @@ class _CgroupReading:
         if path not in self._readings:
             self._readings[path] = _cgroup_procs(path)
         return self._readings[path]
-
-
-def _cgroup_left(reading: _CgroupReading, path: str, members: list[int]) -> int:
-    """How many of ``members`` are still there when the settle is done.
-
-    The cgroup is read ONCE for the settle, so the count left is NOT a
-    second reading of ``cgroup.procs``: it is the LIVELINESS of the members
-    of the first reading.  A member that ended since then is not counted as
-    left, and a member that is still there is, even though it has moved on
-    to another cgroup -- the run's cgroup named it, and the settle asks
-    about the processes it found.
-    """
-    del reading, path
-    return sum(1 for pid in members if _is_alive(pid))
 
 
 def durable_write_json(path: object, payload: dict) -> None:
@@ -569,6 +577,20 @@ def _read_process(pid: int | str) -> _Process | None:
     return _Process(int(pid), int(fields[1]), int(fields[2]), int(fields[3]), fields[19], fields[0] in ("Z", "X"))
 
 
+def _process_of(pid: int) -> _Process:
+    """The process of that pid, for the signal line.
+
+    The kernel's list of a cgroup gives NUMBERS.  A number alone is not
+    enough to signal: the signal line re-proves the process by its start
+    ticks, and those come from ``/proc``.  A pid that is gone by the time
+    it is read has no start ticks and is therefore never signalled.
+    """
+    now = _read_process(pid)
+    if now is None:
+        raise _ScanError(f"a member of the run's cgroup could not be read ({pid})")
+    return now
+
+
 def _is_alive(pid: int) -> bool:
     """Whether a pid is a process that is still running.
 
@@ -750,6 +772,33 @@ def _survey(record: dict[str, Any], patience_seconds: float = 5.0) -> tuple[str,
         time.sleep(0.01)
 
 
+def _still_there(record: dict[str, Any], member: _Process) -> bool:
+    """Whether ``member`` is still the process the settle means, RIGHT NOW.
+
+    The pid is held by a pidfd, so the number cannot be reused under us, but
+    the PROCESS behind the number may have ended and its number given to
+    another one.  Two facts are re-read AFTER the pidfd is open:
+
+    * the process is still there, with the SAME start ticks as when it was
+      found -- the same way to say "this is the same process";
+    * and it is still where it was: the cgroup it was found in names it
+      (``/proc/<pid>/cgroup`` read at this moment), or, for a record that
+      knows NO cgroup, the recorded group and session still name it.
+
+    The cgroup replaces the group/session ONLY for a record that names a
+    cgroup: a member found by the cgroup alone is in NO recorded group, so
+    the group/session would skip it and the signal would never reach it.
+    The cgroup is read HERE, never out of a list read earlier.
+    """
+    now = _read_process(member.pid)
+    if now is None or now.start_ticks != member.start_ticks:
+        return False
+    cgroup = record.get("cgroup") or ""
+    if cgroup:
+        return _cgroup_of_pid(member.pid) == cgroup
+    return _belongs(record, now)
+
+
 def _signal(record: dict[str, Any], members: Iterable[_Process], number: int) -> None:
     """Signal exactly these processes; a refused signal is a doubt."""
     for member in members:
@@ -761,8 +810,8 @@ def _signal(record: dict[str, Any], members: Iterable[_Process], number: int) ->
             raise _ScanError(f"a process could not be held ({type(exc).__name__})") from None
         try:
             # The number is only now fixed to one process: compare AFTER that.
-            now = _read_process(member.pid)
-            if now is None or now.start_ticks != member.start_ticks or not _belongs(record, now):
+            if not _still_there(record, member):
+                # A member that ended in this window is skipped quietly.
                 continue
             signal.pidfd_send_signal(handle, number)
         except ProcessLookupError:
@@ -771,6 +820,58 @@ def _signal(record: dict[str, Any], members: Iterable[_Process], number: int) ->
             raise _ScanError(f"a signal was refused ({type(exc).__name__})") from None
         finally:
             os.close(handle)
+
+
+def _cgroup_empty(path: str) -> bool:
+    """Whether the run's cgroup holds NOBODY, read from the kernel.
+
+    ``cgroup.procs`` is read to EOF.  TWO CONSECUTIVE readings that are
+    equal AND empty are required: a fork behind the reader would show up in
+    the second reading, so a single empty reading is not proof.
+    """
+    previous = _cgroup_procs_now(path)
+    if previous is None:
+        return False
+    if previous:
+        return False
+    current = _cgroup_procs_now(path)
+    return current is not None and current == previous
+
+
+def _end_cgroup(
+    record: dict[str, Any],
+    path: str,
+    members: list[_Process],
+    grace_seconds: float,
+    timeout_seconds: float,
+) -> str:
+    """End the members of the run's cgroup by EXACT pid, and read back.
+
+    The end is: SIGTERM to those exact pids, wait ``grace_seconds``, SIGKILL
+    to those exact pids, and then read the kernel's own ``cgroup.procs``
+    again until it is EMPTY.  Empty: ``ended``.  Not empty when the timeout
+    is over: ``survived``, and the record stays open.
+
+    The members are the ones the KERNEL listed, and each one is re-proved
+    by :func:`_still_there` at the moment the signal is sent, so a pid that
+    was given out to another process is never signalled.
+    """
+    start = time.monotonic()
+    signalled_term = False
+    signalled_kill = False
+    while True:
+        if _cgroup_empty(path):
+            return "ended"
+        elapsed = time.monotonic() - start
+        if elapsed >= timeout_seconds:
+            return "survived"
+        if not signalled_term:
+            _signal(record, members, signal.SIGTERM)
+            signalled_term = True
+        elif elapsed >= grace_seconds and not signalled_kill:
+            _signal(record, members, signal.SIGKILL)
+            signalled_kill = True
+        time.sleep(0.02)
 
 
 def _end(record: dict[str, Any], grace_seconds: float, timeout_seconds: float) -> str:
@@ -852,13 +953,32 @@ def _settle_one(
                 # process group and session: a command the agent started in
                 # a session of its own is in it and is counted.
                 entry = {**entry, "scope": "cgroup", "count": len(members)}
-            outcome = _survey(record)[0]
-            if outcome == "proven":
-                outcome = _end(record, grace_seconds, timeout_seconds)
+                # The leader identity as today (D4e): the recorded process
+                # must still be the one the record names.
+                leader = _read_process(record["pid"])
+                if leader is not None and leader.start_ticks != record["start_ticks"]:
+                    return {**entry, "outcome": "reused"}
+                # The END is by exact pid, and the read back is the kernel's
+                # own list: a member of the cgroup is ended even when it is
+                # in no recorded group, and the run is over only when the
+                # cgroup holds nobody.
+                outcome = _end_cgroup(
+                    record,
+                    cgroup,
+                    [_process_of(pid) for pid in members],
+                    grace_seconds,
+                    timeout_seconds,
+                )
+            else:
+                outcome = _survey(record)[0]
+                if outcome == "proven":
+                    outcome = _end(record, grace_seconds, timeout_seconds)
     except _ScanError as exc:
         return {**entry, "outcome": "unreadable", "detail": str(exc)}
     if cgroup and members:
-        entry = {**entry, "left": _cgroup_left(reading or _CgroupReading(), cgroup, members)}
+        # The number LEFT is read from the KERNEL after the end: the pids
+        # the cgroup still lists.  Not a number written by hand.
+        entry = {**entry, "left": len(_cgroup_procs_now(cgroup) or [])}
     if outcome in _SETTLED:
         try:
             durable_write_json(path, {**record, "state": "ended"})

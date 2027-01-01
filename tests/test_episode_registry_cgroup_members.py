@@ -347,10 +347,12 @@ def test_k1b_the_count_left_is_the_members_still_there(tmp_path: Path) -> None:
     """K1b: ``count`` is the members at the FIRST reading, ``left`` the ones
     that are still there when the settle is done.
 
-    The settle ends the recorded group: the agent ends, and the command --
-    which is in the run's cgroup but in NO recorded group -- stays.  So
-    ``left`` is one smaller than ``count``: the two are not the same number
-    and the settle must not report the first reading twice.
+    The two are read at DIFFERENT moments and are not the same number: the
+    first reading is the kernel's list of the run's cgroup BEFORE the end,
+    the second is the same list read back AFTER it.  Since slice 3 the
+    settle ends EVERY member of the cgroup, the command -- which is in the
+    run's cgroup but in NO recorded group -- among them, so ``left`` is 0
+    while ``count`` is still the two members of the first reading.
     """
     nonce = uuid.uuid4().hex[:12]
     with _fixture(nonce) as (worker, child):
@@ -363,8 +365,11 @@ def test_k1b_the_count_left_is_the_members_still_there(tmp_path: Path) -> None:
             )
             entry = _entry(report, episode)
             assert entry.get("count") == 2, f"the members were not counted: {entry}"
-            assert entry.get("left") == 1, f"the members still there were not counted: {entry}"
-            assert command.poll() is None, "the command ended with the agent"
+            assert entry.get("left") == 0, f"the members still there were not counted: {entry}"
+            assert entry.get("outcome") == "ended", f"the run was not ended: {entry}"
+            # The command is in the run's cgroup and in NO recorded group: it
+            # is ended by the cgroup, not by the recorded group.
+            assert command.poll() is not None, "the command is still running"
 
 
 def test_k5b_a_member_that_moved_out_is_unreadable_and_nothing_is_signalled(

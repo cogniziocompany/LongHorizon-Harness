@@ -357,6 +357,7 @@ def test_k2b_a_command_in_its_own_session_is_signalled_and_ended(tmp_path: Path)
                 episode = uuid.uuid4().hex
                 _write_record(directory, episode, "run-k2b", worker.pid, child)
                 # The agent is gone: only the cgroup names the command now.
+                _assert_ours(worker.pid, nonce)
                 worker.kill()
                 worker.wait(timeout=5)
                 assert command.pid in _procs_of(child)
