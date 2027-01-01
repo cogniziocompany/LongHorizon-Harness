@@ -503,7 +503,14 @@ class _AuditorEnvWrapper:
         timeout: int = 30,
         tee_path: str | None = None,
     ) -> Any:
-        self.child_env = build_auditor_subprocess_env(episode_id=self._episode_id)
+        # easybutt0n-579: the auditor's temp files go where the run's go.
+        # The worker's own environment carries TMPDIR/TMP/TEMP = the run's
+        # scratch (set per run by the supervisor); passing it as the source
+        # puts the auditor's mktemp folders inside the folder the scratch
+        # rule owns, instead of the service's temp directory.  Only the
+        # base and model variables are read from it (build_auditor_subprocess_env
+        # never carries a credential from the source): the scrub is unchanged.
+        self.child_env = build_auditor_subprocess_env(source=dict(os.environ), episode_id=self._episode_id)
         exec_fn = getattr(self._env, "exec", None)
         params = inspect.signature(exec_fn).parameters
         if "child_env" in params:

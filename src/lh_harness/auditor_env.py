@@ -69,7 +69,12 @@ _AUDITOR_BASE_ENV: tuple[str, ...] = (
     "LANG",
     "LC_ALL",
     "TZ",
+    # easybutt0n-579: all three spellings, as the worker gets them (service.py
+    # sets TMPDIR/TMP/TEMP to the run's scratch).  Carrying TMPDIR alone left a
+    # tool that honours TMP or TEMP writing to the service's temp directory.
     "TMPDIR",
+    "TMP",
+    "TEMP",
     "SHELL",
     "TERM",
 )
