@@ -263,3 +263,81 @@ def test_k1_a_command_in_its_own_session_is_found_and_counted(tmp_path: Path) ->
             entry = _entry(report, episode)
             assert entry.get("count") == 2, f"the command was not counted: {entry}"
             assert entry.get("scope") == "cgroup", f"the entry does not say the cgroup: {entry}"
+
+
+def _until(check, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if check():
+            return True
+        time.sleep(0.05)
+    return bool(check())
+
+
+def test_k2_an_agent_gone_and_its_command_alive_is_counted(tmp_path: Path) -> None:
+    """K2: the agent is gone, the command is alive, re-parented to init.
+
+    The agent's death does not take the command with it: the command is in
+    the run's cgroup and nowhere else, so the cgroup still names it and the
+    settle still counts it.
+    """
+    nonce = uuid.uuid4().hex[:12]
+    with _fixture(nonce) as (worker, child):
+        with _command_in_own_session(nonce, child) as command:
+            directory = tmp_path / "k2"
+            episode = uuid.uuid4().hex
+            _write_record(directory, episode, "run-k2", worker.pid, child)
+            # The AGENT dies; the command outlives it, re-parented to init.
+            with contextlib.suppress(ProcessLookupError, OSError):
+                _assert_ours(worker.pid, nonce)
+                worker.kill()
+            with contextlib.suppress(Exception):
+                worker.wait(timeout=5)
+            assert _until(lambda: command.poll() is None, 2.0), "the command died with the agent"
+            report = reg.settle_lost_episodes(
+                directory, "run-k2", grace_seconds=0.2, timeout_seconds=0.5
+            )
+            entry = _entry(report, episode)
+            assert entry.get("count") == 1, f"the living command was not counted: {entry}"
+
+
+def test_k5_two_records_of_one_run_count_the_same_members(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """K5: two open records of ONE worker, one run: the multi-role shape.
+
+    The worker's cgroup is one per RUN, so the settle ends every open episode
+    of the run together.  Both records name ONE cgroup and both count the
+    SAME members; that is never a reason to refuse.
+
+    The cgroup is read ONCE for the run: it is one cgroup, and a second
+    reading could name different members than the first.  The reads of
+    ``cgroup.procs`` are counted by stubbing the build's own reader, which
+    answers with the kernel's own list and counts the calls.
+    """
+    reads: list[str] = []
+    real = reg._cgroup_procs
+
+    def _counting(path: str) -> list[int] | None:
+        reads.append(path)
+        return real(path)
+
+    monkeypatch.setattr(reg, "_cgroup_procs", _counting)
+    nonce = uuid.uuid4().hex[:12]
+    with _fixture(nonce) as (worker, child):
+        with _command_in_own_session(nonce, child) as command:
+            directory = tmp_path / "k5"
+            one, two = uuid.uuid4().hex, uuid.uuid4().hex
+            _write_record(directory, one, "run-k5", worker.pid, child)
+            _write_record(directory, two, "run-k5", worker.pid, child)
+            report = reg.settle_lost_episodes(
+                directory, "run-k5", grace_seconds=0.2, timeout_seconds=0.5
+            )
+            first, second = _entry(report, one), _entry(report, two)
+            assert first.get("outcome") != "refused", f"K5 refused: {first}"
+            assert second.get("outcome") != "refused", f"K5 refused: {second}"
+            assert first.get("count") == second.get("count"), (
+                f"the two records of ONE run counted differently: {first} and {second}"
+            )
+            assert first.get("count") == 2, f"the members were not counted: {first}"
+            assert len(reads) == 1, f"the run's cgroup was read {len(reads)} times: {reads}"
