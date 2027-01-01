@@ -240,9 +240,10 @@ def _reason(result, index: int) -> tuple[str, str]:
     decision = result.verdicts[index].decision
     return (decision.status, decision.reason)
 
-def _foreign() -> str:
-    """A receipt naming ANOTHER family, action and holder: a changed receipt."""
-    return json.dumps({"ok": True, "action_id": str(uuid.uuid4()), "family": "infraops", "holder": "someoneelse"})
+def _foreign(**fields: str) -> str:
+    """A receipt naming ANOTHER family, action and holder: a changed receipt.  ``fields`` REPLACES a field with the row's OWN value, so a test can change exactly one and leave the other two the row's."""
+    base = {"family": "infraops", "action_id": str(uuid.uuid4()), "holder": "someoneelse"}
+    return json.dumps({"ok": True, **(base | fields)})
 
 def _statements(store: effect_lease.LeaseStore) -> list[int]:
     """Count the store's own statements: its connection is wrapped to count every ``execute``."""
@@ -262,6 +263,31 @@ def _statements(store: effect_lease.LeaseStore) -> list[int]:
             yield _Counting(conn)
     store._conn = _conn
     return counter
+
+def _durable(store: effect_lease.LeaseStore) -> tuple:
+    """The WHOLE durable state of the store: the bytes of the main file and of the WAL, then a complete logical copy of every table and column.  A write in WAL mode lands in the WAL and leaves the main file byte-identical, so the main file alone proves nothing; the ``-shm`` index moves on a plain read and is left out.  A missing WAL is a defined state, read as empty."""
+    def _file(suffix: str) -> bytes:
+        path = Path(store.path + suffix)
+        return path.read_bytes() if path.exists() else b""
+    with contextlib.closing(sqlite3.connect(f"file:{store.path}?mode=ro", uri=True)) as conn:
+        logical = {t: sorted(map(repr, conn.execute(f"SELECT * FROM {t}"))) for (t,) in
+                   conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    return (_file(""), _file("-wal"), tuple(sorted(logical.items())))
+
+class _NoWriter:
+    """Wraps a store and FAILS the test when an outcome writer or a replay is called through it.  The bounded path is handed THIS wrapper, never the bare store, so its only two reads (``undecided_page``, ``look_up_action``) and any write it might attempt all pass the gate.  A write that bypassed the store's methods would be caught by ``_durable``, not here: the two witnesses are independent."""
+    def __init__(self, store: effect_lease.LeaseStore) -> None:
+        self._store = store
+        self.path = store.path
+        self.reads: list[str] = []
+    def __getattr__(self, name: str):
+        if name in ("record_outcome", "replay", "run_effect", "record_action", "acquire", "release", "takeover", "renew"):
+            def _refused(*args, **kwargs):
+                pytest.fail(f"the bounded path called {name}")
+            return _refused
+        if name in ("undecided_page", "look_up_action"):
+            self.reads.append(name)
+        return getattr(self._store, name)
 
 def test_a_real_accepted_action_holds_as_live_unavailable(tmp_path: Path) -> None:
     """The PRODUCTION shape: the real gate accepts an action and the bounded verdict for that row is ``HOLD`` / ``live_unavailable``."""
@@ -284,16 +310,38 @@ def test_a_non_repeatable_unknown_row_holds_by_the_tickets_rule(tmp_path: Path) 
     other = _walk(store, repeatable_of=_YES, max_pages=4, page_size=2)
     assert _reason(other, 0) == ("HOLD", "receipt_mismatch")
 
-def test_a_receipt_of_another_action_holds_and_names_the_mismatch(tmp_path: Path) -> None:
-    """A correlating receipt reads ``live_unavailable``.  Change the STORED receipt on disk to name another family, action and holder: the SAME row then holds as ``receipt_mismatch``.  That is a fault, and it surfaces."""
+@pytest.mark.parametrize("changed", ["family", "action_id", "holder"])
+def test_a_receipt_wrong_in_one_field_alone_holds_and_names_the_mismatch(tmp_path: Path, changed: str) -> None:
+    """Exact identity, one field at a time.  The stored receipt is changed in exactly ONE of family, action id or holder and the other two stay the row's own: the SAME row then holds as ``receipt_mismatch``.  A decider that compared only the other two fields would let this row through as ``live_unavailable``, so each case is red under a decider that ignores exactly that field."""
     store = _store(tmp_path)
     action_id = str(uuid.uuid4())
     _correlating(store, action_id)
-    first = _walk(store, max_pages=4, page_size=2)
-    assert _reason(first, 0) == ("HOLD", "live_unavailable")
-    _plant(store, action_id, _foreign())
-    second = _walk(store, max_pages=4, page_size=2)
-    assert (_ids(second), _reason(second, 0)) == ([action_id], ("HOLD", "receipt_mismatch"))
+    assert _reason(_walk(store, max_pages=4, page_size=2), 0) == ("HOLD", "live_unavailable")
+    own = {"family": "overseer", "action_id": action_id, "holder": "overseer1"}
+    _plant(store, action_id, _foreign(**{k: v for k, v in own.items() if k != changed}))
+    with contextlib.closing(sqlite3.connect(store.path)) as conn:
+        stored = json.loads(conn.execute("SELECT receipt_json FROM lease_action").fetchone()[0])
+    assert [k for k in own if stored[k] != own[k]] == [changed]      # exactly one field is wrong
+    result = _walk(store, max_pages=4, page_size=2)
+    assert (_ids(result), _reason(result, 0)) == ([action_id], ("HOLD", "receipt_mismatch"))
+
+def test_the_real_gate_refuses_a_non_holder_and_leaves_no_row_to_decide(tmp_path: Path) -> None:
+    """The REAL gate refuses a caller that is not the holder, and the refusal leaves nothing to decide: ``NotHolder`` is raised BEFORE the action is recorded, so the bounded walk finds no row of the refused call and the store is unchanged.  The HOLDER's own call is accepted, and THAT row is the one a walk decides."""
+    store = _store(tmp_path)
+    gate = effect_lease.LeaseGate(store)
+    record = store.acquire("overseer", "overseer1", reason="c3b")
+    watched, before = _NoWriter(store), _durable(store)
+    refused = str(uuid.uuid4())
+    with pytest.raises(effect_lease.NotHolder) as caught:
+        gate.check(caller="someoneelse", family="overseer", observed_epoch=record.epoch, action_id=refused, now=100.0)
+    assert caught.value.reason == "not_holder"
+    assert store.look_up_action(family="overseer", caller="someoneelse", action_id=refused) is None
+    assert (_ids(_walk(watched, max_pages=4, page_size=2)), _durable(store)) == ([], before)
+    held = str(uuid.uuid4())
+    assert gate.check(caller="overseer1", family="overseer", observed_epoch=record.epoch, action_id=held, now=100.0).accept is True
+    result = _walk(watched, max_pages=4, page_size=2)
+    assert (_ids(result), _reason(result, 0)) == ([held], ("HOLD", "live_unavailable"))
+    assert watched.reads and set(watched.reads) <= {"undecided_page", "look_up_action"}
 
 def test_a_corrupt_receipt_is_masked_as_live_unavailable(tmp_path: Path) -> None:
     """A corrupt stored receipt is NEVER seen by the decider: ``look_up_action`` answers None on a ``json.loads`` failure, so the fault reads exactly like an honest row and the verdict is ``live_unavailable``, never an invalid receipt.  This test FIXES the masking so the holder knows it; this job does not fix the store."""
@@ -318,7 +366,7 @@ def test_the_reasons_stay_apart_row_by_row_in_one_walk(tmp_path: Path) -> None:
     assert result.complete is True
 
 def test_a_digest_conflict_never_makes_a_second_undecided_row(tmp_path: Path) -> None:
-    """The same action id recorded with DIFFERENT arguments raises ``ActionConflict``: one row, no second.  The bounded call decides that one row and the row count does not move."""
+    """The same action id recorded with DIFFERENT arguments raises ``ActionConflict``: one row, no second.  The bounded call decides that ONE row, reads its status AND reason, and the row count does not move."""
     store = _store(tmp_path)
     action_id = str(uuid.uuid4())
     store.record_action(family="overseer", caller="overseer1", action_id=action_id, now=100.0, receipt={"ok": True}, arguments={"x": 1})
@@ -328,7 +376,7 @@ def test_a_digest_conflict_never_makes_a_second_undecided_row(tmp_path: Path) ->
         store.record_action(family="overseer", caller="overseer1", action_id=action_id, now=100.0, receipt={"ok": True}, arguments={"x": 2})
     assert len(store.undecided_actions()) == before == 1
     result = _walk(store, max_pages=4, page_size=2)
-    assert (len(result.verdicts), result.verdicts[0].action_id) == (1, action_id)
+    assert [_ids(result), _reason(result, 0)] == [[action_id], ("HOLD", "receipt_mismatch")]
     assert len(store.undecided_actions()) == before == 1
 
 def test_family_is_the_rows_own_and_the_caller_cannot_choose_one(tmp_path: Path) -> None:
@@ -343,34 +391,61 @@ def test_family_is_the_rows_own_and_the_caller_cannot_choose_one(tmp_path: Path)
     assert [r["action_id"] for r in store.undecided_page(family="overseer", limit=10)["rows"]] == [action_id]
 
 def test_the_sql_work_of_one_call_is_pages_plus_rows(tmp_path: Path) -> None:
-    """One bounded call is ``pages`` page SELECTs plus ONE ``look_up_action`` SELECT per returned row.  The statements grow with PAGES and ROWS, never with the STORE: a 1200-row store and a 6-row store cost the same."""
+    """One bounded call is ``pages`` page SELECTs plus ONE ``look_up_action`` SELECT per returned row.  The statements grow with PAGES and ROWS, never with the STORE: the SAME small caps on a 1200-row store and on a 6-row store cost the SAME 9 statements."""
     def _filled(store, count):
         for i in range(count):
             store.record_action(family="overseer", caller="overseer1", action_id=str(uuid.uuid4()), now=100.0 + i, receipt={"ok": True})
+    def _capped(store, stop: str):
+        statements = _statements(store)
+        result = _walk(store, max_pages=3, page_size=2)
+        # the SAME 9 statements whatever the store holds; ``stop`` is the list's own answer
+        assert (result.pages, result.stop, len(result.verdicts), statements[0]) == (3, stop, 6, 9)
+        return result
     big = _store(tmp_path / "big")
     _filled(big, 1200)
     statements = _statements(big)
     result = _walk(big, max_pages=8, page_size=500)
     assert (result.pages, len(result.verdicts), statements[0]) == (3, 1200, 1203)
+    # the 1200-row store under the SAME small caps as the 6-row store: 9 statements, cut at the cap
+    capped_big = _capped(big, "page_cap")
     small = _store(tmp_path / "small")
     _filled(small, 6)
-    statements = _statements(small)
-    result = _walk(small, max_pages=3, page_size=2)
-    assert (result.pages, len(result.verdicts), statements[0]) == (3, 6, 9)
+    capped_small = _capped(small, "complete")
+    # the big store's walk was cut on a cursor and its other 1194 rows were never touched
+    assert (capped_big.complete, capped_big.next is not None, capped_small.next) == (False, True, None)
+    assert len(big.undecided_actions(limit=5000)) == 1200
 
 def test_nothing_is_written_on_any_path(tmp_path: Path) -> None:
-    """Every path of the bounded caller is run here, with a corrupt row among them: every outcome stays NULL, every row's outcome is ``unknown``, and the row count is exactly what was recorded."""
+    """Every path of the bounded caller runs through a store that FAILS on any outcome writer or replay, with the WHOLE durable state (main bytes, WAL bytes, every table and column) compared before and after EACH path, and the reasons read.  A decider that wrote ``outcome_reason`` and left ``outcome`` NULL would pass a NULL/count check; it does not pass this one."""
     store = _store(tmp_path)
-    good, corrupt, other = (str(uuid.uuid4()) for _ in range(3))
+    good, corrupt, other, late = (str(uuid.uuid4()) for _ in range(4))
     for i, action_id in enumerate((good, corrupt, other)):
         _correlating(store, action_id, now=100.0 + i)
     _plant(store, corrupt, "not json")
-    recorded = len(store.undecided_actions())
-    assert recorded == 3
-    for repeatable in (_YES, lambda row: row["action_id"] == other):
-        result = _walk(store, repeatable_of=repeatable, max_pages=4, page_size=2)
-        assert len(result.verdicts) == 3
-    assert _outcomes(store) == [None, None, None]
-    for action_id in (good, corrupt, other):
-        assert store.outcome_of(family="overseer", caller="overseer1", action_id=action_id) == "unknown"
-    assert len(store.undecided_actions()) == recorded == 3
+    watched = _NoWriter(store)
+    before = _durable(store)
+    def _run(label: str, **kwargs) -> list[tuple[str, str]]:
+        result = _walk(watched, **kwargs)
+        assert _durable(store) == before, f"{label}: the bounded path wrote to the store"
+        return [_reason(result, i) for i in range(len(result.verdicts))]
+    # the three reasons, in store order, on a whole walk and on a cut one
+    expect = [("HOLD", "live_unavailable"), ("HOLD", "live_unavailable"), ("HOLD", "live_unavailable")]
+    assert _run("complete", repeatable_of=_YES, max_pages=4, page_size=2) == expect
+    assert _run("page cap", repeatable_of=_YES, max_pages=1, page_size=2) == expect[:2]
+    assert _run("non repeatable", repeatable_of=lambda row: False, max_pages=4, page_size=2) == [("HOLD", "unknown_non_idempotent")] * 3
+    # the time cap: before the first page (nothing read) and between pages (a partial answer)
+    after = (100.0, "overseer", "overseer1", good)
+    assert _run("time cap, nothing read", max_pages=4, max_seconds=5.0, page_size=2, after=after, clock=_Clock(10.0, step=100.0)) == []
+    assert _run("time cap, between pages", repeatable_of=_YES, max_pages=4, max_seconds=5.0, page_size=2, clock=_Clock(0.0, step=3.0)) == expect[:2]
+    # a row inserted BEHIND the cursor by the caller, then a fresh walk: the insert is the caller's, the walk still writes nothing
+    _correlating(store, late, now=1.0)
+    before = _durable(store)
+    assert _run("fresh walk after the caller's own insert", repeatable_of=_YES, max_pages=8, page_size=2) == [("HOLD", "live_unavailable")] * 4
+    # the store's refusal reaches the caller as itself, and writes nothing on the way
+    with pytest.raises(ValueError):
+        _walk(watched, page_size=0)
+    assert _durable(store) == before
+    # every store call the bounded path made was one of its two reads: no writer, no replay
+    assert set(watched.reads) == {"undecided_page", "look_up_action"}
+    assert watched.reads.count("undecided_page") < watched.reads.count("look_up_action")
+    assert _outcomes(store) == [None] * 4 and len(store.undecided_actions()) == 4
