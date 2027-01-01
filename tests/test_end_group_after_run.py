@@ -25,6 +25,7 @@ pytest + stdlib only.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -308,3 +309,77 @@ class TestExceptionContained:
         assert status["status"] == "failed"
         assert sup.end_recorder.calls == []  # the recorder never completed a call
         assert parked["called"] == 1  # parking still ran after the exception
+
+
+class TestReportMode:
+    """(h) report: the left-over count is logged and the group is NOT ended."""
+
+    @pytest.mark.parametrize("below", [False, True])
+    def test_report_counts_and_logs_but_never_ends(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, below
+    ) -> None:
+        sup = _supervisor(tmp_path, monkeypatch, "report")
+        run_id = "rrpt" if not below else "rrptd"
+        # Fake cgroup tree under tmp_path: two "processes" in the group itself
+        # and, when ``below``, one more in a sub-group folder below it.
+        root = tmp_path / "cgroup-root"
+        base = root / "worker-r"
+        (base / "cgroup.procs").parent.mkdir(parents=True, exist_ok=True)
+        (base / "cgroup.procs").write_text("101\n102\n", encoding="utf-8")
+        if below:
+            sub = base / "child"
+            sub.mkdir(parents=True, exist_ok=True)
+            (sub / "cgroup.procs").write_text("201\n", encoding="utf-8")
+        monkeypatch.setattr(worker_isolation, "CGROUP_ROOT", root)
+        _seed_run(tmp_path / RUNS, run_id, status="failed", cgroup="worker-r")
+        with caplog.at_level(logging.INFO, logger=service_mod.__name__):
+            assert _poll(sup, run_id)["status"] == "failed"
+        # the recorder (real end_worker_group stand-in) is never called in report mode
+        assert sup.end_recorder.calls == []
+        expected = 3 if below else 2
+        hits = [r for r in caplog.records if "left-over process(es)" in r.getMessage()]
+        assert len(hits) == 1
+        assert f"run {run_id}: {expected} left-over process(es) in its group, report only" == hits[0].getMessage()
+        # a second poll is a no-op: the key is capped at three tries up front
+        with caplog.at_level(logging.INFO, logger=service_mod.__name__):
+            assert _poll(sup, run_id)["status"] == "failed"
+        assert len([r for r in caplog.records if "left-over process(es)" in r.getMessage()]) == 1
+
+
+class TestOrderWithinParkFlow:
+    """(i) order inside the terminal observation: end the group, park, scratch."""
+
+    def test_end_then_park_then_scratch(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        sup = _supervisor(tmp_path, monkeypatch, "on")
+        run_id = "rord"
+        _seed_run(
+            tmp_path / RUNS,
+            run_id,
+            status="failed",
+            cgroup="worker-ord",
+            # a non-git directory: park runs through the real ``park_workspace``
+            workspace=str(tmp_path / "ws-rord"),
+        )
+        order: list[str] = []
+
+        def spy_end(cgroup_path: str | None, *, timeout: float = 5.0) -> Any:
+            order.append("end")
+            return sup.end_recorder(cgroup_path, timeout=timeout)
+
+        monkeypatch.setattr(worker_isolation, "end_worker_group", spy_end)
+        orig_park = service_mod.park_workspace
+
+        def spy_park(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            order.append("park")
+            return orig_park(*args, **kwargs)
+
+        monkeypatch.setattr(service_mod, "park_workspace", spy_park)
+        orig_scratch = RunSupervisor._cleanup_terminal_run_scratch
+
+        def spy_scratch(self, *args: Any, **kwargs: Any) -> None:
+            order.append("scratch")
+            return orig_scratch(self, *args, **kwargs)
+
+        monkeypatch.setattr(RunSupervisor, "_cleanup_terminal_run_scratch", spy_scratch, raising=False)
+        assert _poll(sup, run_id)["status"] == "failed"
+        assert order == ["end", "park", "scratch"]
