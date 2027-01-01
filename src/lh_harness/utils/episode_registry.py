@@ -183,7 +183,7 @@ def _cgroup_procs(path: str) -> list[int] | None:
     in this cgroup.
     """
     try:
-        raw = Path(_cgroup_root(), path.strip("/") / "cgroup.procs").read_text(
+        raw = (Path(_cgroup_root()) / path.strip("/") / "cgroup.procs").read_text(
             encoding="utf-8", errors="replace"
         )
     except OSError:
@@ -205,8 +205,10 @@ def _cgroup_root() -> str:
     return "/sys/fs/cgroup"
 
 
-def _cgroup_doubt(record: dict[str, Any], path: str, claimed: set[str]) -> str | None:
-    """What the recorded cgroup says about itself; None when it may be used.
+def _cgroup_doubt(
+    record: dict[str, Any], path: str, claimed: set[str]
+) -> tuple[str | None, list[int]]:
+    """What the recorded cgroup says about itself, and the members it names.
 
     The five checks of D4, in this order, all BEFORE any signal:
 
@@ -219,6 +221,11 @@ def _cgroup_doubt(record: dict[str, Any], path: str, claimed: set[str]) -> str |
     * (d) the service's own pid is NOT in that ``cgroup.procs`` -- else
       ``refused``: the settle would be ending itself.
 
+    The second value is the kernel's OWN list of the members: the pids the
+    kernel keeps for that cgroup, in whatever session or process group they
+    are.  It is read ONCE and handed back, so the doubt and the count are
+    made of the same reading.
+
     ``claimed`` holds the cgroup paths named by the records of OTHER runs.
     Several open records of the SAME run naming one cgroup is the normal
     multi-role shape, never a reason to refuse.
@@ -226,30 +233,43 @@ def _cgroup_doubt(record: dict[str, Any], path: str, claimed: set[str]) -> str |
     try:
         from lh_harness import worker_isolation
     except ImportError:  # pragma: no cover - the module is always present
-        return "unreadable"
+        return "unreadable", []
     base = worker_isolation._worker_cgroup_base()
     if not _direct_child_of(base, path):
-        return "refused"
+        return "refused", []
     if path in claimed:
-        return "refused"
+        return "refused", []
     pids = _cgroup_procs(path)
     if pids is None:
-        return "unreadable"
+        return "unreadable", []
     for pid in pids:
         if _cgroup_of_pid(pid) != path:
             # A member that is not in the cgroup that named it: the list and
             # the kernel disagree, so the settle cannot say what it looks at.
-            return "unreadable"
-    subtree = Path(_cgroup_root(), path.strip("/") / "cgroup.subtree_control")
+            return "unreadable", []
+    subtree = Path(_cgroup_root()) / path.strip("/") / "cgroup.subtree_control"
     try:
         enabled = subtree.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
-        return "unreadable"
+        return "unreadable", []
     if enabled:
-        return "refused"
+        return "refused", []
     if os.getpid() in pids:
-        return "refused"
-    return None
+        return "refused", []
+    return None, pids
+
+
+def _cgroup_left(path: str, members: list[int]) -> int:
+    """How many of ``members`` are still in the run's cgroup; zero when unknown.
+
+    The count is read back from the kernel's own list, so a member that
+    ended between the first reading and this one is not counted as left.
+    """
+    now = _cgroup_procs(path)
+    if now is None:
+        return 0
+    alive = set(now)
+    return sum(1 for pid in members if pid in alive)
 
 
 def durable_write_json(path: object, payload: dict) -> None:
@@ -774,24 +794,31 @@ def _settle_one(
     if record["state"] == "unclean":
         return {"episode_id": record["episode_id"], "pid": record["pid"], "pgid": record["pgid"], "outcome": "unclean"}
     entry = {"episode_id": record["episode_id"], "pid": record["pid"], "pgid": record["pgid"]}
+    cgroup = record.get("cgroup") or ""
+    members: list[int] = []
     try:
         if boot_id is None:
             raise _ScanError("the boot id is not readable")
         if record["boot_id"] != boot_id:
             outcome = "rebooted"
         else:
-            cgroup = record.get("cgroup") or ""
             if cgroup:
                 # The cgroup is judged BEFORE anything else, and a doubt
                 # about it is a doubt about the whole settle: no signal.
-                doubt = _cgroup_doubt(record, cgroup, claimed or set())
+                doubt, members = _cgroup_doubt(record, cgroup, claimed or set())
                 if doubt is not None:
                     return {**entry, "outcome": doubt}
+                # The membership is the KERNEL'S list, not the recorded
+                # process group and session: a command the agent started in
+                # a session of its own is in it and is counted.
+                entry = {**entry, "scope": "cgroup", "count": len(members)}
             outcome = _survey(record)[0]
             if outcome == "proven":
                 outcome = _end(record, grace_seconds, timeout_seconds)
     except _ScanError as exc:
         return {**entry, "outcome": "unreadable", "detail": str(exc)}
+    if cgroup and members:
+        entry = {**entry, "left": _cgroup_left(cgroup, members)}
     if outcome in _SETTLED:
         try:
             durable_write_json(path, {**record, "state": "ended"})
