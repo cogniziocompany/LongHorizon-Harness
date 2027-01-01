@@ -585,17 +585,25 @@ class RelayHandler(socketserver.StreamRequestHandler):
             # body and headers never reach the worker, Retry-After included.
             # The watchdog ends a body that runs past the deadline; the worker
             # gets the status and the fixed text either way, the cut logged.
+            # Its shutdown may come out of the read as an error and not as a
+            # clean end: caught here as the success branch catches it, so it
+            # never reaches the caller's handler as a 502.
             length = 0
-            while True:
-                chunk = response.read1(65536)
-                if not chunk:
-                    break
-                length += len(chunk)
-            complete = self._answer_complete()
+            complete = False
+            cut = "deadline"
+            try:
+                while True:
+                    chunk = response.read1(65536)
+                    if not chunk:
+                        break
+                    length += len(chunk)
+                complete = self._answer_complete()
+            except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+                cut = type(exc).__name__
             self._log.write({"event": "upstream error", "status": response.status,
                              "bytes_out": length})
             if not complete:
-                self._log.write({"event": "answer cut", "error": "deadline"})
+                self._log.write({"event": "answer cut", "error": cut})
             self._answer(response.status, json.dumps({"type": "error", "error": {
                 "type": "api_error", "message": UPSTREAM_ERROR_TEXT}}))
             return complete

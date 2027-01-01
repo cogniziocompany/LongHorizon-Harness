@@ -1179,6 +1179,55 @@ def test_a_cut_error_answer_is_logged_cut_never_passed(tmp_path: Path) -> None:
         server.server_close()
 
 
+class _RaisingResponse:
+    """A router answer whose body read raises on the first call: the watchdog's
+    shutdown as it comes out of read1 when it is not a clean end."""
+
+    status = 503
+    reason = "Service Unavailable"
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+        self.reads = 0
+
+    def read1(self, _size: int) -> bytes:
+        self.reads += 1
+        raise self.error
+
+
+@pytest.mark.parametrize("error", [
+    OSError("shutdown out of read1"),
+    http.client.IncompleteRead(b"partial"),
+    ssl.SSLError("shutdown out of read1"),
+])
+def test_an_error_answer_cut_by_a_failing_read_is_503_and_answer_cut(tmp_path: Path, error: Exception) -> None:
+    """The watchdog's shutdown comes out of read1 as an OSError, an
+    HTTPException or an SSLError and not as a clean end. In the error branch
+    that read had no handler, so the caller's did: `upstream failed` and a
+    502 in place of the router's 503 (PR Gate 53182444424). No clock here:
+    the read raises on its first call, so the outcome is the same whatever
+    way the shutdown arrives."""
+    handler = object.__new__(relay.RelayHandler)                     # no socket, no server
+    handler._log = relay._Log(str(tmp_path / "relay.log"))           # type: ignore[attr-defined]
+    handler._answer_until = float("inf")                             # type: ignore[attr-defined]
+    answered: list[tuple[int, str]] = []
+    handler._answer = lambda status, text="": answered.append((status, text))  # type: ignore[method-assign]
+    response = _RaisingResponse(error)
+    try:
+        complete = handler._relay_response(response)                # type: ignore[arg-type]
+    finally:
+        handler._log.close()
+    assert complete is False, "a cut error answer is never complete"
+    assert response.reads == 1
+    assert answered == [(503, json.dumps({"type": "error", "error": {
+        "type": "api_error", "message": relay.UPSTREAM_ERROR_TEXT}}))]   # the router's status, the fixed text
+    rows = [row for row in log_rows(tmp_path / "relay.log")]
+    assert [row["event"] for row in rows] == ["upstream error", "answer cut"], rows
+    assert rows[0]["status"] == 503 and rows[0]["bytes_out"] == 0
+    assert rows[1]["error"] == type(error).__name__                 # the cut named, as the success branch names it
+    assert "failed" not in log_text(tmp_path / "relay.log") and '"passed"' not in log_text(tmp_path / "relay.log")
+
+
 def test_the_answer_deadline_bounds_a_trickled_head_too(tmp_path: Path) -> None:
     """The head is parsed by http.client under readline calls of its own; a
     head trickled a byte at a time is bounded by the same deadline (the
