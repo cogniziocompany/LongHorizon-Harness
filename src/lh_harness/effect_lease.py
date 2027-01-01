@@ -56,6 +56,8 @@ DEFAULT_TTL_SECONDS = 60.0
 _ACTION_ID_RE = re.compile(r"^[0-9a-fA-F-]{32,64}$")
 _REASON_MAX = 128
 
+# An undecided action is read in pages of at most this many rows.
+_UNDECIDED_LIMIT_MAX = 5000
 # The two outcomes an accepted action can have once its effect is over.  A
 # NULL outcome means UNKNOWN: the process may have died between the effect and
 # the record, so the effect may or may not have happened.
@@ -799,6 +801,43 @@ class LeaseStore:
                 f"SELECT {column} FROM lease_action WHERE family = ? AND caller = ? AND action_id = ?",
                 (family, caller, action_id)).fetchone()
         return None if row is None else row[column]
+
+    # ------------------------------------------------------- reconciliation --
+    def undecided_actions(
+        self, *, family: str | None = None, repeatable: bool = True,
+        limit: int = 500,
+    ) -> list[dict[str, object]]:
+        """List the accepted actions whose outcome was never written,
+        oldest first: what a process that died between an effect and its
+        record leaves behind.  Every other reader needs the action id
+        first; this one answers "which actions are open at all".
+
+        Each row IS the ``claim`` shape of
+        ``effect_reconciliation.reconcile_effect`` (easybutt0n-177): the
+        recorded outcome (``None`` here, by construction) and the caller's
+        repeatability declaration, which the STORE does not know and must
+        be given.  It reads, decides nothing and replays nothing.  A row
+        is not a fault: a live effect may still be running.
+        """
+        if family is not None and family not in FAMILIES:
+            raise UnknownFamily(family)
+        if type(repeatable) is not bool:
+            raise ValueError("repeatable must be exactly bool")
+        if type(limit) is not int or not 1 <= limit <= _UNDECIDED_LIMIT_MAX:
+            raise ValueError(f"limit must be an int from 1 to {_UNDECIDED_LIMIT_MAX}")
+        sql = ("SELECT family, caller, action_id, accepted_at, outcome FROM lease_action "
+               "WHERE outcome IS NULL")
+        params: tuple[object, ...] = ()
+        if family is not None:
+            sql += " AND family = ?"
+            params = (family,)
+        sql += " ORDER BY accepted_at, family, caller, action_id LIMIT ?"
+        with self._conn() as conn:
+            rows = conn.execute(sql, params + (limit,)).fetchall()
+        return [{"family": r["family"], "caller": r["caller"], "action_id": r["action_id"],
+                 "accepted_at": r["accepted_at"], "outcome": r["outcome"],
+                 "repeatable": repeatable} for r in rows]
+
 
 # ----------------------------------------------------------------- the gate --
 
