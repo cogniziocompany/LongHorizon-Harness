@@ -2528,6 +2528,9 @@ class RunSupervisor:
 
         if not is_terminal_status(status.get("status")):
             return
+        # easybutt0n-515 slice B: first the left-over processes, then the
+        # workspace and the scratch they may still be writing to.
+        self._end_terminal_run_group(run_id, status)
         try:
             self._park_workspace(run_id)
         except Exception:  # pragma: no cover - defensive
@@ -2535,6 +2538,53 @@ class RunSupervisor:
         # easybutt0n-17 (CT110 part B): the same terminal observation that
         # parks the workspace also releases the run's own /tmp scratch.
         self._cleanup_terminal_run_scratch(run_id, status)
+
+    def _end_terminal_run_group(self, run_id: str, status: dict[str, Any]) -> None:
+        """End what an ended run left running in its own cgroup (easybutt0n-515).
+
+        ``LH_HARNESS_END_GROUP_AFTER_RUN``: ``off`` (default, also for any
+        unknown value) does nothing, ``report`` counts and logs, ``on`` ends
+        the group.  Never raises into the poller and never changes the run's
+        status.  The record and the status are read a second time right before
+        the end: a resumed run has another group and must not lose it.
+        """
+
+        mode = (os.environ.get("LH_HARNESS_END_GROUP_AFTER_RUN") or "").strip().lower()
+        if mode not in {"report", "on"} or status.get("alive") is not False:
+            return
+        try:
+            bus = self._bus(run_id)
+
+            def recorded() -> str:
+                record = (bus.read_owner() or {}).get("memory_isolation")
+                if not isinstance(record, dict):
+                    return ""
+                if record.get("mechanism") != worker_isolation.MECHANISM_CGROUP:
+                    return ""
+                return str(record.get("cgroup") or "")
+
+            cgroup = recorded()
+            if not cgroup:
+                return
+            tries = self.__dict__.setdefault("_ended_groups", {})
+            key = (run_id, cgroup)
+            if tries.get(key, 0) >= 3:
+                return
+            if recorded() != cgroup or not is_terminal_status((bus.read_status() or {}).get("status")):
+                return
+            if mode == "report":
+                tries[key] = 3
+                base = Path(worker_isolation.CGROUP_ROOT) / cgroup.strip("/")
+                left = sum(len(p.read_text(encoding="utf-8").split()) for p in base.glob("**/cgroup.procs"))
+                logger.info("run %s: %d left-over process(es) in its group, report only", run_id, left)
+                return
+            result = worker_isolation.end_worker_group(cgroup, timeout=2.0)
+            tries[key] = 3 if result.ok else tries.get(key, 0) + 1
+            if result.before or not result.ok:
+                log = logger.info if result.ok else logger.warning
+                log("run %s: group ended=%s before=%d left=%d reason=%s", run_id, result.ok, result.before, result.left, result.reason)
+        except Exception:  # noqa: BLE001 - cleanup must never break the poller
+            logger.exception("ending the group failed unexpectedly for run %s", run_id)
 
     def _default_scratch_root(self) -> Path:
         """The fallback root: ``<harness work root>/scratch``.
