@@ -1,6 +1,6 @@
 """Scratch cleanup protects real work (easybutt0n-579).
 
-Proven by execution before this file was written, on a copy of ct110's
+Proven by execution before this file was written, on a measured
 population (284 run folders, 2,022 git folders: 1,994 pytest fixtures with
 an ``init`` commit and no remote, a few two-commit repositories without a
 remote, one corrupt ``.git``): at the base, live mode removed every one of
@@ -88,6 +88,14 @@ def _repo(path: Path, *, commits: int = 1, remote: str | None = None, msg: str =
         _git(path, "remote", "add", "origin", remote)
 
 
+def _pushed_github_repo(path: Path, origin: Path) -> None:
+    """A clean, pushed repository whose configured URL names GitHub."""
+    subprocess.run(["git", "init", "--bare", "-q", str(origin)], env=GIT_ENV, check=True)
+    _repo(path, remote=str(origin))
+    _git(path, "push", "-q", "origin", "HEAD")
+    _git(path, "remote", "set-url", "origin", GITHUB)
+
+
 def _live(**over: str):
     return config_from_values({cfg_mod.SETTING_SCRATCH_CLEANUP_ENABLED: "true", cfg_mod.SETTING_SCRATCH_CLEANUP_DRY_RUN: "false", **over})
 
@@ -129,20 +137,92 @@ class TestProtectedGit:
         assert r.state == STATE_PROTECTED_GIT
         assert (repo / "uncommitted.txt").exists()
 
+    def test_a_stash_protects_even_when_head_is_pushed_and_the_tree_is_clean(self, tmp_path: Path) -> None:
+        runs, scratch = tmp_path / "runs", tmp_path / "scratch"
+        sd = _seed(runs, scratch, "rstash")
+        repo = sd / "repo"
+        _pushed_github_repo(repo, tmp_path / "origin.git")
+        (repo / "f0.txt").write_text("the only copy is in the stash")
+        _git(repo, "stash", "push", "-q", "-m", "only copy")
+        assert _git(repo, "status", "--porcelain").stdout == ""
+        r = cleanup_run_scratch("rstash", runs_root=runs, scratch_root=scratch, config=_live())
+        assert r.state == STATE_PROTECTED_GIT
+        assert "only copy" in _git(repo, "stash", "list").stdout
+
+    def test_a_commit_reachable_only_from_a_detached_head_protects(self, tmp_path: Path) -> None:
+        runs, scratch = tmp_path / "runs", tmp_path / "scratch"
+        sd = _seed(runs, scratch, "rdetached")
+        repo = sd / "repo"
+        _pushed_github_repo(repo, tmp_path / "origin.git")
+        _git(repo, "checkout", "-q", "--detach", "HEAD")
+        (repo / "detached.txt").write_text("only on HEAD")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "detached only")
+        r = cleanup_run_scratch("rdetached", runs_root=runs, scratch_root=scratch, config=_live())
+        assert r.state == STATE_PROTECTED_GIT
+        assert (repo / "detached.txt").exists()
+
+    def test_a_non_current_branch_without_a_remote_branch_protects(self, tmp_path: Path) -> None:
+        runs, scratch = tmp_path / "runs", tmp_path / "scratch"
+        sd = _seed(runs, scratch, "rbranch")
+        repo = sd / "repo"
+        _pushed_github_repo(repo, tmp_path / "origin.git")
+        base = _git(repo, "branch", "--show-current").stdout.strip()
+        _git(repo, "checkout", "-q", "-b", "local-only")
+        (repo / "side.txt").write_text("only on the side branch")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "side only")
+        _git(repo, "checkout", "-q", base)
+        r = cleanup_run_scratch("rbranch", runs_root=runs, scratch_root=scratch, config=_live())
+        assert r.state == STATE_PROTECTED_GIT
+        assert _git(repo, "rev-parse", "--verify", "local-only").returncode == 0
+
+    def test_an_index_lock_protects_because_git_work_may_be_in_progress(self, tmp_path: Path) -> None:
+        runs, scratch = tmp_path / "runs", tmp_path / "scratch"
+        sd = _seed(runs, scratch, "rlock")
+        repo = sd / "repo"
+        _pushed_github_repo(repo, tmp_path / "origin.git")
+        git_dir = Path(_git(repo, "rev-parse", "--absolute-git-dir").stdout.strip())
+        git_dir.joinpath("index.lock").write_text("another git process")
+        r = cleanup_run_scratch("rlock", runs_root=runs, scratch_root=scratch, config=_live())
+        assert r.state == STATE_PROTECTED_GIT
+        assert git_dir.joinpath("index.lock").exists()
+
+    def test_a_stash_inside_a_submodule_protects_the_whole_folder(self, tmp_path: Path) -> None:
+        runs, scratch = tmp_path / "runs", tmp_path / "scratch"
+        sd = _seed(runs, scratch, "rsubmodule")
+        source = tmp_path / "sub-source"
+        _repo(source)
+        origin = tmp_path / "super-origin.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(origin)], env=GIT_ENV, check=True)
+        super_repo = sd / "super"
+        _repo(super_repo, remote=str(origin))
+        _git(super_repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(source), "sub")
+        _git(super_repo, "add", "-A")
+        _git(super_repo, "commit", "-q", "-m", "add submodule")
+        _git(super_repo, "push", "-q", "origin", "HEAD")
+        _git(super_repo, "remote", "set-url", "origin", GITHUB)
+        sub = super_repo / "sub"
+        _git(sub, "remote", "set-url", "origin", GITHUB)
+        (sub / "f0.txt").write_text("stashed inside the submodule")
+        _git(sub, "stash", "push", "-q", "-m", "submodule only")
+        assert _git(super_repo, "status", "--porcelain").stdout == ""
+        repos, why = prot.find_repos(sd)
+        assert why == "" and sub in repos
+        r = cleanup_run_scratch("rsubmodule", runs_root=runs, scratch_root=scratch, config=_live())
+        assert r.state == STATE_PROTECTED_GIT
+        assert "submodule only" in _git(sub, "stash", "list").stdout
+
     def test_github_remote_with_everything_pushed_does_not_protect(self, tmp_path: Path) -> None:
         runs, scratch = tmp_path / "runs", tmp_path / "scratch"
         sd = _seed(runs, scratch, "rpushed")
-        origin = tmp_path / "origin.git"
-        subprocess.run(["git", "init", "--bare", "-q", str(origin)], env=GIT_ENV, check=True)
-        repo = sd / "repo"
-        _repo(repo, remote=str(origin))
-        _git(repo, "push", "-q", "origin", "HEAD")
+        _pushed_github_repo(sd / "repo", tmp_path / "origin.git")
         r = cleanup_run_scratch("rpushed", runs_root=runs, scratch_root=scratch, config=_live())
         assert r.state == STATE_REMOVED
         assert not sd.exists()
 
     def test_a_repository_without_a_remote_is_a_fixture_and_does_not_protect(self, tmp_path: Path) -> None:
-        """1,994 of these on ct110: pytest's init-commit repositories."""
+        """The measured population holds 1,994 of these pytest fixtures."""
         runs, scratch = tmp_path / "runs", tmp_path / "scratch"
         sd = _seed(runs, scratch, "rfix")
         _repo(sd / "pytest-of-harness" / "pytest-0" / "test_00")
@@ -168,6 +248,38 @@ class TestProtectedGit:
         r = cleanup_run_scratch("rbroken", runs_root=runs, scratch_root=scratch, config=_live())
         assert r.state == STATE_PROTECTED_UNREAD
         assert (broken / ".git" / "HEAD").exists()
+
+    def test_an_unreadable_directory_protects_instead_of_reading_clear(self, tmp_path: Path) -> None:
+        if os.geteuid() == 0:
+            pytest.skip("root can read the directory without the permission error under test")
+        runs, scratch = tmp_path / "runs", tmp_path / "scratch"
+        sd = _seed(runs, scratch, "runread")
+        blocked = sd / "blocked"
+        blocked.mkdir()
+        blocked.joinpath("only-copy.txt").write_text("unseen work")
+        blocked.chmod(0)
+        try:
+            verdict = inspect_tree(sd)
+        finally:
+            blocked.chmod(0o700)
+        assert verdict.protected and verdict.state == STATE_PROTECTED_UNREAD
+        assert "cannot read a directory" in verdict.reason
+
+    def test_git_ownership_or_safe_directory_refusal_protects(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        runs, scratch = tmp_path / "runs", tmp_path / "scratch"
+        sd = _seed(runs, scratch, "rowner")
+        _repo(sd / "repo", remote=GITHUB)
+        real = prot._run_git
+
+        def refused(repo: Path, *args: str):
+            if args == ("rev-parse", "--git-dir"):
+                return subprocess.CompletedProcess(args, 128, "", "fatal: detected dubious ownership in repository")
+            return real(repo, *args)
+
+        monkeypatch.setattr(prot, "_run_git", refused)
+        r = cleanup_run_scratch("rowner", runs_root=runs, scratch_root=scratch, config=_live())
+        assert r.state == STATE_PROTECTED_UNREAD
+        assert sd.exists()
 
     def test_a_git_failure_in_a_readable_repository_protects(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         runs, scratch = tmp_path / "runs", tmp_path / "scratch"
@@ -246,16 +358,31 @@ class TestLoggedOncePerState:
             cleanup_run_scratch("rb", runs_root=runs, scratch_root=scratch, config=_dry())
         assert len(_lines(caplog, "would remove")) == 2
 
-    def test_the_verdict_is_cached_per_path_and_mtime(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_the_dry_run_log_look_is_cached_per_path_and_mtime(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         runs, scratch = tmp_path / "runs", tmp_path / "scratch"
-        sd = _seed(runs, scratch, "rcache")
-        _repo(sd / "repo", remote=GITHUB)
+        _seed(runs, scratch, "rcache")
         calls = []
         real = sm.inspect_tree
         monkeypatch.setattr(sm, "inspect_tree", lambda p: (calls.append(p), real(p))[1])
         for _ in range(3):
-            cleanup_run_scratch("rcache", runs_root=runs, scratch_root=scratch, config=_live())
+            cleanup_run_scratch("rcache", runs_root=runs, scratch_root=scratch, config=_dry())
         assert len(calls) == 1
+
+    def test_live_removal_rechecks_a_cached_dry_run_verdict(self, tmp_path: Path) -> None:
+        runs, scratch = tmp_path / "runs", tmp_path / "scratch"
+        sd = _seed(runs, scratch, "rstale")
+        repo = sd / "deep" / "nested" / "repo"
+        _pushed_github_repo(repo, tmp_path / "origin.git")
+        root_mtime = sd.stat().st_mtime_ns
+        dry = cleanup_run_scratch("rstale", runs_root=runs, scratch_root=scratch, config=_dry())
+        assert dry.state == STATE_WOULD_REMOVE
+        (repo / "only.txt").write_text("committed after the dry run")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "the only copy")
+        assert sd.stat().st_mtime_ns == root_mtime, "the nested commit must not invalidate the root-mtime cache"
+        live = cleanup_run_scratch("rstale", runs_root=runs, scratch_root=scratch, config=_live())
+        assert live.state == STATE_PROTECTED_GIT
+        assert (repo / "only.txt").exists(), "a remembered clear verdict must never remove the only copy"
 
 
 # =============================================================== helpers

@@ -7,8 +7,9 @@ file.  The whole folder is then kept and named once in the log.
 
 Fail closed: git that cannot be read protects.  A repository without a
 remote is a fixture to this rule (pytest's ``init``-commit repositories,
-1,994 of them on ct110) and does not protect; ``protect.md`` in the spec
-folder says what a real repository without a remote costs us.
+1,994 of them in the measured population) and does not protect;
+``protect.md`` in the spec folder says what a real repository without a
+remote costs us.
 
 Cost: ``git remote`` (~1 ms, no network) is the only call a fixture pays,
 and a repository without a github remote is never asked more.
@@ -60,20 +61,31 @@ def _run_git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
 def find_repos(tree: Path) -> tuple[list[Path], str]:
     """Repository roots under ``tree`` (``tree`` itself included).
 
-    Returns ``(repos, why_unread)``.  The walk never enters a repository's
-    own tree once it is found, never follows a link, prunes dependency and
-    cache folders, and is bounded by ``MAX_DEPTH`` and ``MAX_REPOS``.  A
-    bound that cut the search short yields a non-empty ``why_unread``, and
-    an unreadable directory likewise: the caller protects on it.
+    Returns ``(repos, why_unread)``.  The walk never follows a link or
+    enters git metadata, prunes dependency and cache folders, and is
+    bounded by ``MAX_DEPTH`` and ``MAX_REPOS``.  It enters a repository's
+    working tree only when ``.gitmodules`` declares that another repository
+    may be nested there.  A bound or an unreadable directory yields a
+    non-empty ``why_unread``: the caller protects on it.
     """
 
     repos: list[Path] = []
+    walk_errors: list[str] = []
+
+    def walk_error(exc: OSError) -> None:
+        walk_errors.append(f"{exc.filename or tree}: {exc.strerror or exc}")
+
     base = len(tree.parts)
-    for dirpath, dirnames, filenames in os.walk(tree, followlinks=False, onerror=lambda e: None):
+    for dirpath, dirnames, filenames in os.walk(tree, followlinks=False, onerror=walk_error):
+        if walk_errors:
+            return repos, f"cannot read a directory: {walk_errors[0]}"
         here = Path(dirpath)
         if ".git" in dirnames or ".git" in filenames:
             repos.append(here)
-            dirnames[:] = []
+            if ".gitmodules" in filenames:
+                dirnames[:] = [d for d in dirnames if d != ".git" and d not in PRUNE]
+            else:
+                dirnames[:] = []
         else:
             dirnames[:] = [d for d in dirnames if d not in PRUNE]
         if len(repos) >= MAX_REPOS:
@@ -83,6 +95,8 @@ def find_repos(tree: Path) -> tuple[list[Path], str]:
             return repos, f"deeper than {MAX_DEPTH}; not read to the end"
         if too_deep:
             dirnames[:] = []
+    if walk_errors:
+        return repos, f"cannot read a directory: {walk_errors[0]}"
     return repos, ""
 
 
@@ -98,7 +112,8 @@ def _github_remote(repo: Path) -> tuple[bool, str]:
     ``url.<x>.insteadOf`` rewrites, so a github remote behind a mirror
     rewrite would read as the mirror.  A readable repository with NO remote
     is a fixture to this rule (pytest's ``init``-commit repositories, 1,994
-    on ct110): it answers ``(False, "")`` and is asked nothing more.
+    in the measured population): it answers ``(False, "")`` and is asked
+    nothing more.
     ``why_unknown`` non-empty means git did not answer: no remote can be
     proved absent, so the caller protects.
     """
@@ -118,20 +133,47 @@ def _github_remote(repo: Path) -> tuple[bool, str]:
 
 
 def _work_only_here(repo: Path) -> bool | None:
-    """True: a commit on no remote branch, or a changed file.  False: neither.  None: git failed."""
+    """True: local-only refs, a detached HEAD, a lock or a change.  None: unknown.
+
+    ``--all`` includes every local branch and ``refs/stash``; adding HEAD
+    also includes a commit reachable only from a detached HEAD.  An unborn
+    HEAD is retried with ``--all`` alone so other local refs are not lost.
+    """
 
     try:
-        unpushed = _run_git(repo, "rev-list", "--count", "HEAD", "--not", "--remotes")
-        if unpushed.returncode == 0:
-            try:
-                if int(unpushed.stdout.strip() or "0") > 0:
-                    return True
-            except ValueError:
-                return None
-        elif "ambiguous argument" not in unpushed.stderr and "bad revision" not in unpushed.stderr:
-            return None  # a real failure, not an unborn branch
+        unpushed = _run_git(repo, "rev-list", "--count", "HEAD", "--all", "--not", "--remotes")
+        if unpushed.returncode != 0 and (
+            "ambiguous argument" in unpushed.stderr or "bad revision" in unpushed.stderr
+        ):
+            unpushed = _run_git(repo, "rev-list", "--count", "--all", "--not", "--remotes")
+        if unpushed.returncode != 0:
+            return None
+        try:
+            if int(unpushed.stdout.strip() or "0") > 0:
+                return True
+        except ValueError:
+            return None
+
+        # --no-optional-locks lets status read through an index lock.  The
+        # lock itself means an operation may be in progress: unknown = keep.
+        lock = _run_git(repo, "rev-parse", "--git-path", "index.lock")
+        lock_lines = lock.stdout.splitlines()
+        if lock.returncode != 0 or len(lock_lines) != 1 or not lock_lines[0].strip():
+            return None
+        lock_path = Path(lock_lines[0].strip())
+        if not lock_path.is_absolute():
+            lock_path = repo / lock_path
+        try:
+            os.lstat(lock_path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return None
+        else:
+            return True
+
         dirty = _run_git(repo, "status", "--porcelain")
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
     if dirty.returncode != 0:
         return None

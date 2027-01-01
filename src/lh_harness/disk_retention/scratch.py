@@ -83,8 +83,8 @@ DEFAULT_SCRATCH_CLEANUP_ENABLED = False
 DEFAULT_SCRATCH_CLEANUP_DRY_RUN = True
 DEFAULT_SCRATCH_GRACE_HOURS = 4
 # easybutt0n-579: each folder is LOGGED once per state, not at every listing.
-# The listing runs this gate per terminal row, 52 listings in ten minutes on
-# ct110: 284 rows x 52 = 14,768 identical lines.  Keyed by (run id, state).
+# In the measured population, 284 rows listed 52 times in ten minutes would
+# otherwise produce 14,768 identical lines.  Keyed by (run id, state).
 _LOGGED: set[tuple[str, str]] = set()
 # The verdict of the git look, per scratch path: a repeated listing must not
 # walk 2,000 repositories again.  Cleared when the path's mtime changes.
@@ -386,9 +386,13 @@ def cleanup_run_scratch(
 
     # Gate 4 (easybutt0n-579): a repository whose work exists only here
     # protects the WHOLE folder.  Runs in dry-run too, so a dry run reports
-    # what the real word would keep.  Cached per path + mtime: a listing
-    # re-asks every terminal row, and the look walks up to 2,000 repos.
+    # what the real word would keep.  The cache cheapens repeated log looks;
+    # it can never authorize removal because a nested commit need not change
+    # the scratch root's mtime.  Inspect again immediately before every live
+    # removal, after a dry run and on the first live listing alike.
     verdict = _cached_verdict(resolved_candidate)
+    if not cfg.scratch_cleanup_dry_run and not verdict.protected:
+        verdict = inspect_tree(resolved_candidate)
     if verdict.protected:
         _log_once(
             run_id,
