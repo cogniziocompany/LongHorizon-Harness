@@ -63,6 +63,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .config import DEFAULT_CONFIG, DiskRetentionConfig
+from .protect import STATE_PROTECTED_GIT, STATE_PROTECTED_UNREAD, ProtectVerdict, inspect_tree
 from ..supervisor.lifecycle import TERMINAL_STATUSES, canonical_lifecycle_status
 
 logger = logging.getLogger(__name__)
@@ -81,23 +82,46 @@ STATE_ERROR = "error"
 DEFAULT_SCRATCH_CLEANUP_ENABLED = False
 DEFAULT_SCRATCH_CLEANUP_DRY_RUN = True
 DEFAULT_SCRATCH_GRACE_HOURS = 4
+# easybutt0n-579: each folder is LOGGED once per state, not at every listing.
+# The listing runs this gate per terminal row, 52 listings in ten minutes on
+# ct110: 284 rows x 52 = 14,768 identical lines.  Keyed by (run id, state).
+_LOGGED: set[tuple[str, str]] = set()
+# The verdict of the git look, per scratch path: a repeated listing must not
+# walk 2,000 repositories again.  Cleared when the path's mtime changes.
+_VERDICTS: dict[str, tuple[float, ProtectVerdict]] = {}
+
+
+def _log_once(run_id: str, state: str, message: str, *args: object, level: int = logging.INFO) -> None:
+    key = (run_id, state)
+    if key in _LOGGED:
+        return
+    _LOGGED.add(key)
+    logger.log(level, message, *args)
 
 
 @dataclass
 class ScratchCleanupReport:
     """What one run's scratch cleanup decided and did.
 
-    ``state`` is one of the ``STATE_*`` constants; ``reason`` is a short
-    human-readable explanation suitable for a log line.
+    ``state`` is one of the ``STATE_*`` constants (plus the two protect
+    states ``protected_git`` and ``protected_unread``); ``reason`` is a
+    short human-readable explanation suitable for a log line.
     """
 
     run_id: str
     state: str
     reason: str = ""
     scratch_dir: str = ""
+    repo: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {"run_id": self.run_id, "state": self.state, "reason": self.reason, "scratch_dir": self.scratch_dir}
+        return {
+            "run_id": self.run_id,
+            "state": self.state,
+            "reason": self.reason,
+            "scratch_dir": self.scratch_dir,
+            "repo": self.repo,
+        }
 
 
 def _validate_run_id(run_id: str) -> str:
@@ -267,6 +291,7 @@ def cleanup_run_scratch(
     ``runs_root/<run_id>/control/``: ``status.json`` for the lifecycle and
     ``finished_at``, ``owner.json`` for the recorded ``scratch_dir``.  This
     function never enumerates the scratch root or the temp directory.
+
     """
 
     cfg = config or DEFAULT_CONFIG
@@ -305,7 +330,9 @@ def cleanup_run_scratch(
     if not terminal:
         return ScratchCleanupReport(run_id, STATE_KEPT_LIVE, "run is not terminal", str(scratch_dir))
     if not expired:
-        logger.info(
+        _log_once(
+            run_id,
+            STATE_DEFERRED_GRACE,
             "run-scratch cleanup: %s for run %s is inside the grace window (%.1f h of %d h); deferred",
             scratch_dir,
             run_id,
@@ -357,9 +384,27 @@ def cleanup_run_scratch(
     if not stat.S_ISDIR(st.st_mode):
         return ScratchCleanupReport(run_id, STATE_ERROR, "scratch dir is not a directory", str(scratch_dir))
 
+    # Gate 4 (easybutt0n-579): a repository whose work exists only here
+    # protects the WHOLE folder.  Runs in dry-run too, so a dry run reports
+    # what the real word would keep.  Cached per path + mtime: a listing
+    # re-asks every terminal row, and the look walks up to 2,000 repos.
+    verdict = _cached_verdict(resolved_candidate)
+    if verdict.protected:
+        _log_once(
+            run_id,
+            verdict.state,
+            "run-scratch cleanup: keeping %s for run %s: %s (%s)",
+            scratch_dir,
+            run_id,
+            verdict.reason,
+            verdict.repo or "no single repository named",
+        )
+        return ScratchCleanupReport(run_id, verdict.state, verdict.reason, str(scratch_dir), verdict.repo)
+
     if cfg.scratch_cleanup_dry_run:
-        _would_remove(run_id, scratch_dir)
+        _log_once(run_id, STATE_WOULD_REMOVE, "run-scratch cleanup: would remove %s for run %s (dry-run)", scratch_dir, run_id)
         return ScratchCleanupReport(run_id, STATE_WOULD_REMOVE, "dry-run: nothing removed", str(scratch_dir))
+
 
     try:
         _remove_scratch_tree(resolved_candidate)
@@ -368,6 +413,24 @@ def cleanup_run_scratch(
         return ScratchCleanupReport(run_id, STATE_ERROR, f"failed to remove scratch dir: {exc}", str(scratch_dir))
     logger.info("run-scratch cleanup: removed %s for run %s", scratch_dir, run_id)
     return ScratchCleanupReport(run_id, STATE_REMOVED, "removed", str(scratch_dir))
+
+
+def _cached_verdict(path: Path) -> ProtectVerdict:
+    """The git look once per (path, mtime): a listing re-asks every terminal
+    row, and the look walks up to 2,000 repositories.
+    """
+
+    try:
+        mtime = os.lstat(path).st_mtime
+    except OSError as exc:
+        return ProtectVerdict(True, STATE_PROTECTED_UNREAD, f"cannot stat the scratch tree: {exc}")
+    key = str(path)
+    hit = _VERDICTS.get(key)
+    if hit is not None and hit[0] == mtime:
+        return hit[1]
+    verdict = inspect_tree(path)
+    _VERDICTS[key] = (mtime, verdict)
+    return verdict
 
 
 def sweep_orphan_scratch(
