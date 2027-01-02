@@ -205,7 +205,9 @@ def _acceptor(handle: ListenerHandle) -> None:
             if code in (errno.EMFILE, errno.ENFILE):
                 time.sleep(0.05)  # the table is full: wait it out
                 continue
-            return  # the listening socket was closed: the acceptor ends
+            if handle.sock.fileno() == -1 or code in (errno.EBADF, errno.EINVAL):
+                return  # the listening socket was closed: the acceptor ends
+            time.sleep(0.05)  # anything else (ENOBUFS, EPROTO) is not an end
         worker = threading.Thread(target=_forward, args=(handle, conn), daemon=True)
         with handle._lock:
             handle._conns.append((conn, None, worker))
@@ -225,99 +227,52 @@ def _forward(handle: ListenerHandle, worker: socket.socket) -> None:
     on to its own EOF.  A worker that finished sending still gets its answer.
     """
     relay = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    relay.settimeout(5.0)
     with handle._lock:
-        for entry in handle._conns:
-            if entry[0] is worker:
-                handle._conns[handle._conns.index(entry)] = (worker, relay, entry[2])
+        handle._conns = [(w, relay, t) if w is worker else (w, r, t) for w, r, t in handle._conns]
     try:
+        # The five seconds bound the CONNECT only: a slow relay that reads
+        # nothing is not cut off five seconds later.
+        relay.settimeout(5.0)
         relay.connect(handle.socket_path)
-    except OSError:
-        # A relay that is gone closes the worker's side AT ONCE.
-        _close(worker)
-        _close(relay)
-        _drop_connection(handle, worker, None, None)
-        return
-    # The five seconds bound the CONNECT only.  A slow relay that reads
-    # nothing is not cut off five seconds later: the timeout is cleared.
-    relay.settimeout(None)
-    try:
+        relay.settimeout(None)
         worker.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    except OSError:
-        pass
-    poller = select.poll()
-    poller.register(worker, select.POLLIN)
-    poller.register(relay, select.POLLIN)
-    sides = {worker.fileno(): worker, relay.fileno(): relay}
-    worker_open, relay_open = True, True
-    try:
-        while worker_open or relay_open:
-            for fd, _event in poller.poll(1.0):
-                src = sides.get(fd)
-                if src is None:
-                    continue
-                try:
-                    data = src.recv(65536)
-                except OSError:
-                    data = b""
-                if data:
-                    target = relay if src is worker else worker
-                    try:
-                        target.sendall(data)
-                    except OSError:
-                        if src is worker:
-                            worker_open = False
-                        else:
-                            relay_open = False
-                    continue
-                # An EOF on this side: hand it on as a half close and let
-                # the OTHER direction carry on to its own EOF.
-                other = relay if src is worker else worker
-                try:
-                    other.shutdown(socket.SHUT_WR)
-                except OSError:
-                    pass
-                # This side has nothing more to read: stop watching it, so
-                # the poll does not spin on a closed side.
-                try:
-                    poller.unregister(src)
-                except (KeyError, OSError, ValueError):
-                    pass
-                if src is worker:
-                    worker_open = False
-                else:
-                    relay_open = False
+        _pipe(worker, relay)
+    except (OSError, ValueError):
+        pass  # a side that is gone, or a stop from outside: both are closed below
     finally:
-        # The RELAY side goes first: that ends the copy without the worker's
-        # socket being closed before it has seen the worker's EOF.  A socket
-        # that closes FIRST keeps the local port in TIME_WAIT, so the worker
-        # side is shut down and closed only after the copy has ended.
         _close(relay)
-        _drain_eof(worker)
         _close(worker)
-        _drop_connection(handle, worker, relay, threading.current_thread())
+        _drop_connection(handle, worker, threading.current_thread())
 
 
-def _drop_connection(handle, worker, relay, thread) -> None:
-    """Take an ended connection off the handle's lists.
+def _pipe(worker: socket.socket, relay: socket.socket) -> None:
+    """Until both sides have said EOF. A side that cannot take any more bytes ends the pair by its OSError."""
+    other = {worker.fileno(): (worker, relay), relay.fileno(): (relay, worker)}
+    poller = select.poll()
+    for fd in other:
+        poller.register(fd, select.POLLIN)
+    while other:
+        for fd, _event in poller.poll():
+            source, target = other[fd]
+            data = source.recv(65536)
+            if data:
+                target.sendall(data)
+                continue
+            # EOF: told to the other side, whose own direction goes on.
+            poller.unregister(fd)
+            del other[fd]
+            try:
+                target.shutdown(socket.SHUT_WR)
+            except OSError as exc:
+                if exc.errno != errno.ENOTCONN:
+                    raise
 
-    ``threads`` holds the acceptor and one thread per OPEN connection, live
-    only: a connection that ended is not one of them any more.
-    """
+
+def _drop_connection(handle: ListenerHandle, worker: socket.socket, thread: threading.Thread) -> None:
+    """Take an ended connection off both lists: they hold what is OPEN."""
     with handle._lock:
         handle._conns = [c for c in handle._conns if c[0] is not worker]
-        if thread is not None:
-            handle.threads = [t for t in handle.threads if t is not thread]
-
-
-def _drain_eof(worker: socket.socket) -> None:
-    """Read the worker's side until it says EOF, so the close is passive."""
-    try:
-        worker.settimeout(1.0)
-        while worker.recv(65536):
-            pass
-    except OSError:
-        pass
+        handle.threads = [t for t in handle.threads if t is not thread]
 
 
 def serves(handle: ListenerHandle) -> None:

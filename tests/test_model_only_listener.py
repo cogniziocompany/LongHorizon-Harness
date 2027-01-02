@@ -2162,3 +2162,151 @@ def test_a_dumpable_read_back_that_is_not_zero_is_refused(mol, relay_dir: Path) 
             _connect(port, timeout=2.0)
     finally:
         relay.close()
+
+
+# ------------------------------------------------------- what an idle, a refused and a broken connection leave behind
+
+def _start_plain(mol, path: str):
+    class Table:
+        def prctl(self, option, value):
+            return 0
+
+        def list_own_fds(self):
+            return ()
+
+    return mol.start_listener(path, 0, lambda: None, syscalls=Table())
+
+
+def _wait(check, seconds: float = 5.0) -> bool:
+    import time
+
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if check():
+            return True
+        time.sleep(0.01)
+    return check()
+
+
+def _unix_server(tmp, serve):
+    import os
+    import socket
+    import threading
+
+    path = os.path.join(tmp, "s")
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(path)
+    server.listen(16)
+
+    def quiet(conn):
+        try:
+            serve(conn)
+        except OSError:
+            pass  # the peer of a broken connection
+
+    def run():
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            threading.Thread(target=quiet, args=(conn,), daemon=True).start()
+
+    threading.Thread(target=run, daemon=True).start()
+    return path, server
+
+
+def _short_dir():
+    import tempfile
+
+    return tempfile.TemporaryDirectory(prefix="r", dir="/tmp")
+
+
+def test_an_open_connection_that_says_nothing_costs_no_processor_time(mol):
+    import socket
+    import time
+
+    with _short_dir() as tmp:
+        path, server = _unix_server(tmp, lambda conn: time.sleep(10))
+        handle = _start_plain(mol, path)
+        clients = [socket.create_connection(("127.0.0.1", handle.port)) for _ in range(20)]
+        try:
+            assert _wait(lambda: len(handle._conns) == 20 and all(r is not None for _, r, _ in handle._conns))
+            time.sleep(0.2)
+            before = time.process_time()
+            time.sleep(1.5)
+            assert time.process_time() - before < 0.1
+        finally:
+            for client in clients:
+                client.close()
+            mol.stop_listener(handle)
+            server.close()
+
+
+def test_a_connection_to_a_dead_relay_leaves_no_thread_behind(mol):
+    import socket
+
+    with _short_dir() as tmp:
+        handle = _start_plain(mol, tmp + "/nobody")
+        try:
+            for _ in range(30):
+                client = socket.create_connection(("127.0.0.1", handle.port))
+                assert client.recv(1) == b""
+                client.close()
+            assert _wait(lambda: len(handle.threads) == 1 and not handle._conns), (handle.threads, handle._conns)
+        finally:
+            mol.stop_listener(handle)
+
+
+def test_a_relay_that_stops_reading_ends_the_connection_at_once(mol):
+    import socket
+
+    with _short_dir() as tmp:
+        path, server = _unix_server(tmp, lambda conn: (conn.recv(1), conn.close()))
+        handle = _start_plain(mol, path)
+        client = socket.create_connection(("127.0.0.1", handle.port))
+        client.settimeout(5)
+        try:
+            try:
+                for _ in range(200):
+                    client.sendall(b"x" * 65536)
+            except OSError:
+                pass
+            assert _wait(lambda: len(handle.threads) == 1 and not handle._conns)
+        finally:
+            client.close()
+            mol.stop_listener(handle)
+            server.close()
+
+
+def test_the_acceptor_goes_on_after_an_error_that_is_not_its_end(mol):
+    import errno
+    import socket
+
+    with _short_dir() as tmp:
+        path, server = _unix_server(tmp, lambda conn: (conn.sendall(b"hello"), conn.close()))
+        handle = _start_plain(mol, path)
+        real = handle.sock
+        answers = [OSError(errno.ENOBUFS, "no buffer"), OSError(errno.EPROTO, "protocol")]
+
+        class Sock:
+            def accept(self):
+                if answers:
+                    raise answers.pop()
+                return real.accept()
+
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+        handle.sock = Sock()
+        try:
+            for _ in range(4):
+                client = socket.create_connection(("127.0.0.1", handle.port))
+                client.settimeout(5)
+                assert client.recv(5) == b"hello"
+                client.close()
+            assert not answers
+        finally:
+            handle.sock = real
+            mol.stop_listener(handle)
+            server.close()
