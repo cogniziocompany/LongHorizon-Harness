@@ -947,8 +947,6 @@ def test_caps_gone_after_the_real_drop() -> None:
     """
     if not _user_namespaces_are_usable():
         pytest.skip("a user namespace is not usable on this host")
-    if not _node_machinery_is_here():
-        pytest.skip("the harness's node layout is not on this host")
 
     # THE CONTROL, VOID UNLESS: before the drop the process that asks
     # still holds its capabilities, so ``caps_gone`` names a pid.  Which
@@ -1017,9 +1015,8 @@ def test_caps_gone_names_the_launcher_itself_before_the_drop() -> None:
 def _user_namespaces_are_usable() -> bool:
     """Whether a user namespace can be made on this host.
 
-    The node run needs the harness's own node machinery on top of that,
-    which only a node has.  Where it is not there the test has nothing to
-    prove, so it skips with the reason rather than failing.
+    Where it cannot, the test has nothing to prove, so it skips with the
+    reason rather than failing.
     """
     import shutil
 
@@ -1035,16 +1032,6 @@ def _user_namespaces_are_usable() -> bool:
     except OSError:
         return False
     return completed.returncode == 0
-
-
-def _node_machinery_is_here() -> bool:
-    """Whether the node's own layout is under this host.
-
-    The node tests need the harness's node directories: the relay's folder
-    and the node's own service layout.  A host that is not a node has none
-    of them, and the test skips with the reason.
-    """
-    return os.path.isdir("/home/harness/work") and os.path.isdir("/var/lib/lh-harness")
 
 
 # --------------------------------------------------------------------------
