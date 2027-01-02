@@ -107,6 +107,12 @@ class _Real:
     def setrlimit(self, resource: int, soft: int, hard: int) -> None:
         pass  # the listener raises no limit of its own
 
+    def listen(self, sock: socket.socket, backlog: int) -> None:
+        # The real listen.  The table entry is a MARKER that stands on the
+        # recorder's list: THE ORDER IS THE PROOF, and the proof is the
+        # list, so the listen has to be ON the list beside the calls.
+        sock.listen(backlog)
+
 
 _REAL = _Real()
 
@@ -174,7 +180,9 @@ def start_listener(socket_path: str, port: int, drop, syscalls=_REAL) -> Listene
         # demanded to be 0 and a different value closes the socket.
         if syscalls.prctl(PR_GET_DUMPABLE, 0) != 0:
             raise OSError("prctl(PR_GET_DUMPABLE) is not 0")
-        sock.listen(128)
+        # LISTEN LAST.  It goes through the table so that it stands on the
+        # recorder's list: THE ORDER IS THE PROOF, and the list is the proof.
+        syscalls.listen(sock, 128)
     except BaseException as exc:
         _refuse(sock, exc)
     handle = ListenerHandle(os.getpid(), bound_port, sock, [], own_fds, socket_path)

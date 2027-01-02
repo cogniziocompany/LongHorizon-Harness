@@ -122,6 +122,10 @@ class Recorder:
     def setrlimit(self, resource: int, soft: int, hard: int) -> None:
         self.calls.append(("setrlimit", resource, soft, hard))
 
+    def listen(self, sock, backlog: int) -> None:
+        self.calls.append(("listen", backlog))
+        sock.listen(backlog)
+
     # -- the drop ----------------------------------------------------------
 
     def drop(self) -> None:
@@ -366,8 +370,8 @@ def test_order_is_bind_then_drop_then_listing_then_prctl_then_listen(
         try:
             names = [c[0] for c in recorder.calls]
             # The bind itself is not in the table, so the listener records the
-            # order of what it CAN record: drop, listing, prctl.  The bind is
-            # proven by the socket and by the port the OS gave.
+            # order of what it CAN record: drop, listing, prctl, listen.  The
+            # bind is proven by the socket and by the port the OS gave.
             assert names.index("drop") < names.index("list_own_fds")
             assert names.index("list_own_fds") < names.index("prctl")
             assert names.count("drop") == 1
@@ -379,9 +383,19 @@ def test_order_is_bind_then_drop_then_listing_then_prctl_then_listen(
             prctl_calls = [c for c in recorder.calls if c[0] == "prctl"]
             assert prctl_calls == [("prctl", 4, 0), ("prctl", 3, 0)]
 
-            # NOTHING comes after the prctl but the acceptor's start: the
+            # LISTEN IS LAST, and it is ON the recorder's list, so this is
+            # the ONLY oracle for the order: the undumpable call placed
+            # AFTER the listen (M2) and the listing placed after the flag
+            # (M5) both show here, and neither can be seen by a test that
+            # reads the fd folder, because that reads after both calls.
+            assert names.count("listen") == 1
+            assert names.index("prctl") < names.index("listen")
+            assert names.index("list_own_fds") < names.index("listen")
+
+            # NOTHING comes after the listen but the acceptor's start: the
             # recorder's list ends there.
-            assert recorder.calls[-1][0] == "prctl"
+            assert recorder.calls[-1][0] == "listen"
+            assert recorder.calls[-1] == ("listen", 128)
 
             # The bind: one socket, on the loopback, with the port the OS gave.
             assert handle.port > 0
@@ -435,6 +449,7 @@ def test_drop_that_raises_in_a_child_interpreter_exits_non_zero(
         "    def prctl(self, o, v): return 0\n"
         "    def list_own_fds(self): return (0, 1, 2)\n"
         "    def setrlimit(self, r, s, h): return None\n"
+        "    def listen(self, sock, backlog): sock.listen(backlog)\n"
         "def drop():\n"
         "    raise RuntimeError('boom')\n"
         "try:\n"
@@ -486,7 +501,14 @@ def test_a_connection_before_listen_is_refused_not_queued(mol, relay_dir: Path) 
     gate = threading.Event()
     relay = StandInRelay(relay_dir)
     handle_box: list = []
-    port_box: list = []
+
+    # The port is CHOSEN BY THE TEST, so the test knows the listener's own
+    # bound port before ``start_listener`` has answered its handle.  The
+    # listener binds it and then BLOCKS in ``drop``, so the connect below
+    # goes to the very port the listener holds.  A connect to some OTHER
+    # free port would be refused whether the listener had listened or not,
+    # and would prove nothing.
+    port = _free_port()
 
     def blocked_drop() -> None:
         recorder.calls.append(("drop",))
@@ -494,7 +516,7 @@ def test_a_connection_before_listen_is_refused_not_queued(mol, relay_dir: Path) 
 
     def run_listener() -> None:
         handle_box.append(
-            mol.start_listener(relay.path, 0, blocked_drop, syscalls=recorder)
+            mol.start_listener(relay.path, port, blocked_drop, syscalls=recorder)
         )
 
     thread = threading.Thread(target=run_listener, name="blocked-listener")
@@ -512,8 +534,6 @@ def test_a_connection_before_listen_is_refused_not_queued(mol, relay_dir: Path) 
 
         # The listener has bound a port but has NOT listened on it: a connect
         # there is refused, and refused again.  Nothing is queued.
-        port = _free_port()
-        port_box.append(port)
         for _ in range(2):
             with pytest.raises(ConnectionRefusedError):
                 _connect(port, timeout=2.0)
@@ -523,6 +543,8 @@ def test_a_connection_before_listen_is_refused_not_queued(mol, relay_dir: Path) 
         assert handle_box, "the listener never returned its handle"
         handle = handle_box[0]
         try:
+            # It is the SAME port the test chose: the listener kept it.
+            assert handle.port == port
             # Now it listens, and the relay sees EXACTLY ONE connection: the
             # new one.  The refused ones were never queued.
             client = _connect(handle.port)
@@ -613,6 +635,10 @@ class Recorder:
         self.calls.append(("setrlimit", resource, soft, hard))
 
 
+
+    def listen(self, sock, backlog):
+        self.calls.append(("listen", backlog))
+        sock.listen(backlog)
 recorder = Recorder()
 handle = mol.start_listener(relay_path, 0, lambda: recorder.calls.append(("drop",)),
                             syscalls=recorder)
@@ -1268,6 +1294,10 @@ class Syscalls:
         self.calls.append(("setrlimit", resource, soft, hard))
 
 
+
+    def listen(self, sock, backlog):
+        self.calls.append(("listen", backlog))
+        sock.listen(backlog)
 def _status_fields(pid):
     fields = {{}}
     try:
@@ -1986,6 +2016,7 @@ def test_the_acceptor_survives_a_refused_connection_and_waits_out_a_full_table(
             "    def prctl(self, o, v): return 0\n"
             "    def list_own_fds(self): return (0, 1, 2)\n"
             "    def setrlimit(self, r, s, h): return None\n"
+        "    def listen(self, sock, backlog): sock.listen(backlog)\n"
             "def drop():\n"
             "    pass\n"
             "soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)\n"
