@@ -335,10 +335,15 @@ def test_relative_relay_socket_is_refused(tmp_path, mola) -> None:
 
 
 def test_missing_separator_is_refused(tmp_path, mola) -> None:
-    """No ``--`` means no worker argv: refused."""
+    """No ``--`` means no worker argv: refused.
+
+    ONLY the separator is dropped here: the tokens of the worker's own argv
+    stay on the line, so the refusal is about the missing separator and not
+    about an empty worker argv.  That is the difference from the case below.
+    """
 
     argv = _full_argv(tmp_path)
-    del argv[argv.index("--") :]
+    del argv[argv.index("--")]
 
     reason = mola.refusal(argv)
     _assert_refusal(reason, names=("--",))
@@ -504,23 +509,36 @@ def test_planted_home_and_path_and_git_config_reach_no_value(tmp_path, mola, mon
 
 
 def test_worker_env_extra_reads_no_key_of_os_environ(tmp_path, mola, monkeypatch) -> None:
-    """``worker_env_extra`` reads no key of ``os.environ``."""
+    """``worker_env_extra`` reads no key of ``os.environ``.
+
+    Only the reads made DURING the call are counted: pytest reads the
+    environment itself (LANG, COLUMNS, CI and the like) around the call, and
+    those reads are not the module's.
+    """
 
     reads: list[str] = []
+    watching = False
 
     class _Spy(dict):
         def __getitem__(self, key):
-            reads.append(key)
+            if watching:
+                reads.append(key)
             return dict.__getitem__(self, key)
 
         def get(self, key, default=None):  # pragma: no cover - not expected
-            reads.append(key)
+            if watching:
+                reads.append(key)
             return dict.get(self, key, default)
 
     real = dict(os.environ)
     monkeypatch.setattr(os, "environ", _Spy(real))
 
-    env = mola.worker_env_extra(mola.parse_args(_full_argv(tmp_path)))
+    args = mola.parse_args(_full_argv(tmp_path))
+    watching = True
+    try:
+        env = mola.worker_env_extra(args)
+    finally:
+        watching = False
 
     assert reads == [], f"worker_env_extra read {reads}"
     assert env["PATH"] == FIXED_PATH
@@ -612,7 +630,6 @@ def test_bind_list_has_the_rows_in_the_described_order(tmp_path, mola) -> None:
     assert str(tmp_path / "user-site") in insides
     assert str(tmp_path / "workspace") in insides
     assert str(tmp_path / "workspace" / ".git") in insides
-    assert str(tmp_path / "workspace" / "output") in insides
     assert "/etc/passwd" in insides
     assert "/etc/group" in insides
     assert "/etc/localtime" in insides
@@ -639,16 +656,36 @@ def test_bind_list_never_binds_the_scratch_folder_itself(tmp_path, mola) -> None
 
 
 def test_outside_and_inside_are_equal_except_for_tmp(tmp_path, mola) -> None:
-    """Every row but the ``--tmp`` one keeps its path inside and outside."""
+    """The rows that carry a real path keep it inside and outside.
+
+    The scope of this rule is the rows the design applies it to: a ``ro`` or
+    ``rw`` row of a real path keeps that path inside and outside.  Three
+    kinds are exempt and are checked by their own tests:
+
+    * the ``--tmp`` row, whose inside is ``/tmp`` (the design's one exception);
+    * the four ``/usr`` link rows, whose outside is the host's own path under
+      the root that was asked about, never the name they carry inside;
+    * the ``ro`` relay socket row, whose inside is ``/run-relay/relay.sock``.
+    """
 
     args = mola.parse_args(_full_argv(tmp_path))
     binds = mola.bind_list(args, root=_fake_root(tmp_path))
 
+    link_insides = {"/bin", "/sbin", "/lib", "/lib64"}
+    checked = 0
     for bind in binds:
+        if bind.kind not in {"ro", "rw"}:
+            continue
         if bind.inside == "/tmp":
             assert bind.outside == str(tmp_path / "scratch" / "tmp")
+        elif bind.inside in link_insides:
+            assert bind.outside == str(tmp_path / "fake-root" / bind.inside.lstrip("/"))
+        elif bind.inside == "/run-relay/relay.sock":
+            assert bind.outside == str(tmp_path / "run-relay" / "relay.sock")
         else:
             assert bind.inside == bind.outside
+        checked += 1
+    assert checked
 
 
 def test_the_tmp_row_comes_before_every_path_that_can_lie_under_tmp(tmp_path, mola) -> None:
@@ -832,15 +869,21 @@ def test_etc_is_bound_file_by_file_and_nothing_else(tmp_path, mola) -> None:
         assert name not in etc
 
 
-def test_the_run_output_is_the_output_folder_under_the_workspace(tmp_path, mola) -> None:
-    """The run's ``output/`` under the workspace is bound read-write."""
+def test_there_is_no_output_folder_bind_row(tmp_path, mola) -> None:
+    """NO output-folder row: the correction removes it.
+
+    The run's output lives under the workspace, and the workspace is bound
+    read-write, so a separate ``output/`` row would only re-bind a folder
+    that is already bound.  The list is the one the mounts use, so a row that
+    is not wanted must not be in it.
+    """
 
     args = mola.parse_args(_full_argv(tmp_path))
     binds = mola.bind_list(args, root=_fake_root(tmp_path))
 
-    row = [b for b in binds if b.inside == str(tmp_path / "workspace" / "output")]
-    assert len(row) == 1
-    assert row[0].kind == "rw"
+    insides = [bind.inside for bind in binds]
+    assert str(tmp_path / "workspace" / "output") not in insides
+    assert not any(inside.endswith("/output") for inside in insides)
 
 
 def test_there_is_no_run_output_argument(tmp_path, mola) -> None:
@@ -879,6 +922,20 @@ def test_the_relay_socket_row_is_read_only(tmp_path, mola) -> None:
     assert "nodev" in row[0].flags
 
 
+def test_the_relay_socket_row_stands_directly_before_the_run_relay_row(tmp_path, mola) -> None:
+    """The relay socket row stands DIRECTLY before the ``run-relay`` row.
+
+    The socket is bound into the folder the launcher makes, so its row must
+    come first: a mount of a file needs the folder it lands in.
+    """
+
+    args = mola.parse_args(_full_argv(tmp_path))
+    binds = mola.bind_list(args, root=_fake_root(tmp_path))
+
+    insides = [bind.inside for bind in binds]
+    assert insides.index("/run-relay/relay.sock") == insides.index("/run-relay") - 1
+
+
 # ---------------------------------------------------------------------------
 # top_folders
 # ---------------------------------------------------------------------------
@@ -911,6 +968,38 @@ def test_top_folders_is_a_plain_tuple_of_plain_strings(tmp_path, mola) -> None:
     assert type(tops) is tuple
     for name in tops:
         assert type(name) is str
+
+
+def test_top_folders_is_computed_from_the_list_and_not_a_constant(tmp_path, mola) -> None:
+    """The value is COMPUTED from the list: a hard-coded constant turns this red.
+
+    This is the half of M6 that the runtime-type test above cannot see.  A
+    build that returns a fixed tuple -- however plain it is -- gives the same
+    answer for every list, so two lists with different inside paths must give
+    two different answers, and the answer must be the first part of the
+    inside paths.
+    """
+
+    Bind = mola.Bind
+    first = [
+        Bind(inside="/usr", outside="/usr", flags=("ro",), kind="ro"),
+        Bind(inside="/tmp", outside="/scratch/tmp", flags=("rw",), kind="rw"),
+    ]
+    second = [
+        Bind(inside="/opt", outside="/opt", flags=("ro",), kind="ro"),
+        Bind(inside="/srv", outside="/srv", flags=("rw",), kind="rw"),
+    ]
+
+    assert mola.top_folders(first) == ("tmp", "usr")
+    assert mola.top_folders(second) == ("opt", "srv")
+    # A hard-coded constant would answer the same for both lists.
+    assert mola.top_folders(first) != mola.top_folders(second)
+
+    # And the value follows the inside path, not the outside one.
+    third = [
+        Bind(inside="/inside-only", outside="/outside-only", flags=("ro",), kind="ro"),
+    ]
+    assert mola.top_folders(third) == ("inside-only",)
 
 
 def test_top_folders_does_not_repeat_a_part(tmp_path, mola) -> None:
@@ -1034,6 +1123,35 @@ def test_a_made_row_is_never_compared(tmp_path, mola) -> None:
     ]
 
     assert mola.binds_in_order(binds) is None
+
+
+def test_a_link_row_is_never_compared(tmp_path, mola) -> None:
+    """A ``link`` row is not compared either: only ro, rw and dev rows are.
+
+    The four ``/usr`` links are MADE, not mounted, so they cannot cover
+    anything: ``/usr`` is a link row and ``/usr/bin`` is a row of its own.
+    """
+
+    binds = [
+        _bind_type("/usr", None, "link", ()),
+        _bind_type("/usr/bin", None, "ro", ("ro", "nosuid", "nodev")),
+    ]
+
+    assert mola.binds_in_order(binds) is None
+
+
+def test_a_dev_row_is_compared(tmp_path, mola) -> None:
+    """A ``dev`` row IS compared: it is one of the three compared kinds."""
+
+    binds = [
+        _bind_type("/dev/null", None, "dev", ("nosuid",)),
+        _bind_type("/dev", None, "dev", ("nosuid",)),
+    ]
+
+    reason = mola.binds_in_order(binds)
+    assert reason is not None
+    assert "/dev/null" in reason
+    assert "/dev" in reason
 
 
 def test_the_tmp_row_first_with_a_workspace_under_tmp_is_accepted(tmp_path, mola) -> None:
