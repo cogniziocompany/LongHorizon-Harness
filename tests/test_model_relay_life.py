@@ -823,6 +823,42 @@ def test_a_process_that_ignores_sigterm_is_killed_without_its_process_object():
         proc.wait(timeout=10)
 
 
+@pytest.mark.parametrize("unreadable", ["_start_ticks", "_boot_id"])
+def test_what_cannot_be_read_after_the_first_signal_is_not_an_end(monkeypatch, tmp_path, unreadable: str):
+    proc = _sleeper("import signal, time; signal.signal(15, signal.SIG_IGN); print('on', flush=True); time.sleep(60)")
+    sent: list[int] = []
+    real = life.signal.pidfd_send_signal
+
+    def send(pidfd, number):
+        sent.append(int(number))
+        real(pidfd, number)
+        monkeypatch.setattr(life, unreadable, lambda *_: None)
+
+    try:
+        assert proc.stdout.readline() == b"on\n"
+        handle = _handle_of(proc)
+        monkeypatch.setattr(life.signal, "pidfd_send_signal", send)
+        assert life.stop_relay(handle, wait=0.5) == life.ENDED
+        assert sent == [15, 9]
+        assert proc.wait(timeout=5) == -9
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def test_a_process_that_no_signal_ends_is_still_alive_and_keeps_its_socket(monkeypatch, tmp_path):
+    proc = _sleeper()
+    path = tmp_path / "s"
+    path.touch()
+    try:
+        monkeypatch.setattr(life.signal, "pidfd_send_signal", lambda *_: None)
+        assert life.stop_relay(_handle_of(proc, socket_path=str(path)), wait=0.1) == life.STILL_ALIVE
+        assert path.exists() and proc.poll() is None
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
 @pytest.mark.parametrize("with_process", [True, False])
 @pytest.mark.parametrize("wrong", [{"start_ticks": "999999999"}, {"boot_id": "another-boot"}, {"start_ticks": None}, {"boot_id": None}])
 def test_only_equal_ticks_and_an_equal_boot_are_signalled(wrong: dict, with_process: bool):

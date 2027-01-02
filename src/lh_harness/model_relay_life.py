@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -432,6 +433,8 @@ def _stop_by_pid(handle: RelayHandle, wait: float) -> str:
     try:
         if not _is_ours(handle):
             return ENDED if _gone(handle.pid) else NOT_OURS
+        ended = select.poll()
+        ended.register(pidfd, select.POLLIN)
         for number in (signal.SIGTERM, signal.SIGKILL):
             try:
                 signal.pidfd_send_signal(pidfd, number)
@@ -439,11 +442,10 @@ def _stop_by_pid(handle: RelayHandle, wait: float) -> str:
                 return ENDED
             except OSError:
                 return STILL_ALIVE
-            deadline = time.monotonic() + wait
-            while time.monotonic() < deadline:
-                if _gone(handle.pid) or not _is_ours(handle):
-                    return ENDED
-                time.sleep(0.02)
+            # Readable = this very process has exited, a zombie too. Nothing of
+            # /proc is asked: what cannot be read there is not an end.
+            if ended.poll(wait * 1000):
+                return ENDED
         return STILL_ALIVE
     finally:
         os.close(pidfd)
