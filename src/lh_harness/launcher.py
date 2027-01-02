@@ -31,6 +31,7 @@ from typing import Any, Callable
 from .safe_subprocess import child_env, git_argv
 from .config import DEFAULT_NODE_MAX_RUNS, PROJECT_CONFIG_PATH, load_run_defaults
 from .contention import ContentionGroup, detect_contention, groups_to_json
+from .isolation_failure import is_isolation_unavailable
 from .lost_processes import successor_doubt
 from .queue import (
     DEFAULT_QUOTA_BACKOFF_MINUTES,
@@ -389,6 +390,13 @@ def _classify_failure_cause(text: str) -> str | None:
 
     lowered = (text or "").lower()
     if not lowered:
+        return None
+    # easybutt0n-440: a run that could not be blocked ends with the FIXED
+    # WORD ``isolation_unavailable``: the block could not be made before the
+    # worker started, or the relay died after it ran.  The word alone
+    # refuses, so the run never gets a successor; the sub-step behind the
+    # colon is detail and is never classified.
+    if is_isolation_unavailable(lowered):
         return None
     # easybutt0n-440: an UNREADABLE finish policy is never retryable, and
     # this check comes FIRST, before every other rule.
