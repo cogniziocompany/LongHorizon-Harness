@@ -200,16 +200,21 @@ def _read_cgroup_procs(path: str) -> list[int] | None:
     return pids
 
 
-def _cgroup_children(path: str) -> bool | None:
-    """Whether the cgroup has a cgroup of its own below it; None when unreadable.
+def _cgroup_below(path: str) -> str | None:
+    """The doubt when somebody may sit BELOW this cgroup; None when nobody can.
 
-    The kernel lists a member only in the ONE cgroup it sits in.  Somebody in
-    a child cgroup is therefore missing in the ``cgroup.procs`` of its parent.
+    The kernel lists a member only in the ONE cgroup it sits in, so somebody in
+    a child cgroup is missing in the ``cgroup.procs`` of its parent.  A cgroup
+    below, or controllers handed downward, is ``refused``; ``unreadable`` when
+    either can not be read.
     """
+    folder = Path(_cgroup_root()) / path.strip("/")
     try:
-        return any(entry.is_dir() for entry in (Path(_cgroup_root()) / path.strip("/")).iterdir())
+        handed_down = (folder / "cgroup.subtree_control").read_text(encoding="utf-8", errors="replace").strip()
+        below = any(entry.is_dir() for entry in folder.iterdir())
     except OSError:
-        return None
+        return "unreadable"
+    return "refused" if handed_down or below else None
 
 
 def _cgroup_procs(path: str) -> list[int] | None:
@@ -244,7 +249,7 @@ def _cgroup_doubt(
 ) -> tuple[str | None, list[int]]:
     """What the recorded cgroup says about itself, and the members it names.
 
-    The five checks of D4, in this order, all BEFORE any signal:
+    The checks of D4, in this order, all BEFORE any signal:
 
     * (a) the path is a DIRECT CHILD of the worker's cgroup base, and is
       named by NO record of ANOTHER run -- else ``refused``;
@@ -281,19 +286,9 @@ def _cgroup_doubt(
             # A member that is not in the cgroup that named it: the list and
             # the kernel disagree, so the settle cannot say what it looks at.
             return "unreadable", []
-    subtree = Path(_cgroup_root()) / path.strip("/") / "cgroup.subtree_control"
-    try:
-        enabled = subtree.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        return "unreadable", []
-    if enabled:
-        return "refused", []
-    below = _cgroup_children(path)
-    if below is None:
-        return "unreadable", []
-    if below:
-        # Its members are not in the list above, so the list is not everybody.
-        return "refused", []
+    below = _cgroup_below(path)
+    if below is not None:
+        return below, []
     if os.getpid() in pids:
         return "refused", []
     return None, pids
@@ -824,7 +819,7 @@ def _cgroup_empty(path: str) -> bool:
         return False
     current = _cgroup_procs_now(path)
     # Nobody listed is not nobody there: a child cgroup hides its own members.
-    return current is not None and current == previous and _cgroup_children(path) is False
+    return current is not None and current == previous and _cgroup_below(path) is None
 
 
 def _end_cgroup(
@@ -837,6 +832,7 @@ def _end_cgroup(
     when it is first seen; once ``grace_seconds`` are over, whoever is still
     listed gets SIGKILL on every pass.  Empty: ``ended``.  Not empty when the
     timeout is over: ``survived``, and the record stays open.
+    A cgroup below it, asked on every pass: ``refused``, the record stays open.
 
     Each member is re-proved by :func:`_still_there` at the moment the signal
     is sent, so a pid given out to another process is never signalled.
@@ -852,8 +848,9 @@ def _end_cgroup(
         pids = _cgroup_procs_now(path) or []
         if os.getpid() in pids:
             raise _ScanError("the service itself is in the run's cgroup")
-        if _cgroup_children(path) is not False:
-            raise _ScanError("the run's cgroup has a cgroup below it, its list is not everybody")
+        doubt = _cgroup_below(path)
+        if doubt is not None:
+            return doubt
         members = [now for now in map(_read_process, pids) if now is not None]
         if elapsed >= grace_seconds:
             _signal(record, members, signal.SIGKILL)
