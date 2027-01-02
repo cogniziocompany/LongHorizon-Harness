@@ -904,6 +904,15 @@ def main(argv: list[str] | None = None) -> int:
     traceback: an unusable settings file, and a socket path or a log file
     that cannot be opened (a folder in the way, a folder that does not
     exist, no permission). The launcher never classifies the text (design 6)."""
+    # The FIRST act of this process, before anything is read: it becomes
+    # undumpable, so there is no window in which the model key is in its
+    # memory and a core dump of it is still possible.
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(4, 0, 0, 0, 0)   # PR_SET_DUMPABLE
+    except Exception:
+        pass
     argv = list(sys.argv[1:] if argv is None else argv)
     if len(argv) != 2:
         sys.stderr.write("usage: model_relay_server <socket-path> <settings.json>\n")
