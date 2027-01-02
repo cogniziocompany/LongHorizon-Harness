@@ -641,7 +641,7 @@ def test_bind_list_has_the_rows_in_the_described_order(tmp_path, mola) -> None:
     assert "/run-relay/relay.sock" in insides
     assert "/run-relay" in insides
     assert "/proc" in insides
-    assert "/devpts" in insides
+    assert "/dev/pts" in insides
 
 
 def test_bind_list_never_binds_the_scratch_folder_itself(tmp_path, mola) -> None:
@@ -799,7 +799,7 @@ def test_devpts_carries_nosuid_noexec(tmp_path, mola) -> None:
     args = mola.parse_args(_full_argv(tmp_path))
     binds = mola.bind_list(args, root=_fake_root(tmp_path))
 
-    devpts = [b for b in binds if b.inside == "/devpts"]
+    devpts = [b for b in binds if b.inside == "/dev/pts"]
     assert len(devpts) == 1
     assert "nosuid" in devpts[0].flags
     assert "noexec" in devpts[0].flags
@@ -811,7 +811,7 @@ def test_devpts_carries_the_data_string_and_no_gid(tmp_path, mola) -> None:
     args = mola.parse_args(_full_argv(tmp_path))
     binds = mola.bind_list(args, root=_fake_root(tmp_path))
 
-    devpts = [b for b in binds if b.inside == "/devpts"]
+    devpts = [b for b in binds if b.inside == "/dev/pts"]
     assert len(devpts) == 1
     row = devpts[0]
     data = getattr(row, "data", None)
@@ -840,7 +840,7 @@ def test_the_tail_order_is_dev_devpts_relay_socket_run_relay_proc(tmp_path, mola
     last_dev = insides.index("/dev/urandom")
     assert first_dev < last_dev
     # devpts stands directly behind the five dev rows.
-    assert insides.index("/devpts") == last_dev + 1
+    assert insides.index("/dev/pts") == last_dev + 1
     # The relay socket stands directly before the run-relay row.
     assert insides.index("/run-relay/relay.sock") == insides.index("/run-relay") - 1
     # And proc is last of the tail.
@@ -1039,7 +1039,7 @@ def test_top_folders_matches_the_real_bind_list(tmp_path, mola) -> None:
     assert "etc" in tops
     assert "dev" in tops
     assert "proc" in tops
-    assert "devpts" in tops
+    assert "devpts" not in tops, "devpts lies under dev"
     assert "run-relay" in tops
     assert "bin" in tops
     assert "sbin" in tops
@@ -1118,7 +1118,7 @@ def test_a_made_row_is_never_compared(tmp_path, mola) -> None:
     binds = [
         _bind_type("/proc", None, "made", ()),
         _bind_type("/proc/self", None, "ro", ("ro", "nosuid", "nodev")),
-        _bind_type("/devpts", None, "made", ("nosuid", "noexec")),
+        _bind_type("/dev/pts", None, "made", ("nosuid", "noexec")),
         _bind_type("/devpts/0", None, "rw", ("rw",)),
     ]
 
@@ -1459,3 +1459,59 @@ def test_the_control_direct_dup2_loses_the_go_pipe(tmp_path, mola) -> None:
     assert report["go_written"] == "False", report["_stdout"]
     # Nothing above 4 is left either way.
     assert "stray EBADF" in report["_stdout"], report["_stdout"]
+
+
+# --------------------------------------------------------------------------
+# What the first build let through
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("option", ["--proof-fd", "--go-fd", "--parent-user-ns"])
+@pytest.mark.parametrize("value", ["abc", "", "-1", "3 ", "\u0663", "1" * 30])
+def test_a_number_that_is_none_is_refused_and_never_raises(tmp_path, mola, option, value) -> None:
+    argv = _full_argv(tmp_path)
+    argv[argv.index(option) + 1] = value
+    assert mola.refusal(argv) == f"launch: {option}"
+    assert mola.parse_args(argv) is None
+
+
+@pytest.mark.parametrize("option", ["--role", "--user"])
+def test_an_empty_text_is_refused(tmp_path, mola, option) -> None:
+    argv = _full_argv(tmp_path)
+    argv[argv.index(option) + 1] = ""
+    assert mola.refusal(argv) == f"launch: {option}"
+
+
+def test_a_stray_value_is_refused_without_being_said(tmp_path, mola) -> None:
+    argv = _full_argv(tmp_path)
+    argv.insert(argv.index("--role"), "/made-up/secret/path")
+    assert mola.refusal(argv) == "launch: unknown argument"
+
+
+def test_a_doubled_option_is_refused(tmp_path, mola) -> None:
+    argv = _full_argv(tmp_path)
+    at = argv.index("--")
+    assert mola.refusal(argv[:at] + ["--role", "other"] + argv[at:]) == "launch: --role"
+
+
+def test_the_line_without_the_interpreter_is_read_alike(tmp_path, mola) -> None:
+    argv = _full_argv(tmp_path)
+    assert mola.parse_args(argv[2:]) == mola.parse_args(argv)
+
+
+def _with_facts(argv: list[str], value: str) -> list[str]:
+    at = argv.index("--")
+    return argv[:at] + ["--facts", value] + argv[at:]
+
+
+def test_facts_are_kept_as_given_and_empty_when_absent(tmp_path, mola) -> None:
+    argv = _full_argv(tmp_path)
+    assert mola.parse_args(argv).facts == ""
+    assert mola.parse_args(_with_facts(argv, '{"a": 1}')).facts == '{"a": 1}'
+
+
+@pytest.mark.parametrize("value", ["", "x", "[1]", "3", "null", '{"a": "' + "y" * 100_000 + '"}', "[" * 50_000])
+def test_bad_facts_are_refused_without_their_value(tmp_path, mola, value) -> None:
+    argv = _with_facts(_full_argv(tmp_path), value)
+    assert mola.refusal(argv) == "launch: --facts"
+    assert mola.parse_args(argv) is None

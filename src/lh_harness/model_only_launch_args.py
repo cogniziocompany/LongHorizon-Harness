@@ -11,7 +11,9 @@ package is not bound into the view.
 from __future__ import annotations
 
 import fcntl
+import json
 import os
+import re
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
@@ -30,6 +32,10 @@ VIEW_TMP = "/tmp"
 # The data string the devpts row carries: the namespace's own pseudo terminal
 # filesystem, with no gid.
 DEVPTS_DATA = "newinstance,ptmxmode=0666"
+
+# The longest --facts: one argument of a command line may hold 128 KiB, and the
+# whole ``sh -c`` string counts as one.
+FACTS_MAX_BYTES = 100_000
 
 # The flags of the read-only rows and of the read-write rows.
 RO_FLAGS = ("ro", "nosuid", "nodev")
@@ -51,6 +57,7 @@ class Args(NamedTuple):
     relay_socket: str
     parent_user_ns: int
     worker_argv: list[str]
+    facts: str = ""
 
 
 @dataclass(frozen=True)
@@ -100,7 +107,36 @@ _OPTIONS = (
     ("--relay-socket", "relay_socket", "path"),
     ("--parent-user-ns", "parent_user_ns", "int"),
 )
-_FIELDS = {option: (field, kind) for option, field, kind in _OPTIONS}
+_OPTIONAL = (("--facts", "facts", "facts"),)
+_FIELDS = {option: (name, kind) for option, name, kind in _OPTIONS + _OPTIONAL}
+
+
+def _option_tokens(head: list[str]) -> list[str]:
+    """What stands behind the program, ``-I`` and the started file.
+
+    At most three leading tokens, so the full line and the line without the
+    interpreter are both read.
+    """
+
+    for index, token in enumerate(head[:4]):
+        if token.startswith("--"):
+            return head[index:]
+    return head[3:]
+
+
+def _bad_value(kind: str, value: str) -> bool:
+    if kind == "path":
+        return not os.path.isabs(value)
+    if kind == "int":
+        return not (value.isascii() and value.isdigit() and len(value) <= 18)
+    if kind == "facts":
+        if len(value.encode("utf-8", "surrogateescape")) > FACTS_MAX_BYTES:
+            return True
+        try:
+            return not isinstance(json.loads(value), dict)
+        except (ValueError, RecursionError):
+            return True
+    return not value
 
 
 def _refuse_reason(argv: list[str]) -> str | None:
@@ -113,24 +149,23 @@ def _refuse_reason(argv: list[str]) -> str | None:
     if not worker_argv:
         return "--"
 
-    # The leading tokens are the program, -I and the started file.
-    tokens = head[3:]
+    tokens = _option_tokens(head)
     values: dict[str, str] = {}
-    index = 0
-    while index < len(tokens):
+    for index in range(0, len(tokens), 2):
         token = tokens[index]
-        if not token.startswith("--") or token not in _FIELDS:
+        if token not in _FIELDS:
+            # An option's name may be said; anything else could be a value, a path of the node.
+            return token if re.fullmatch(r"--[a-z][a-z-]{0,40}", token) else "unknown argument"
+        name = _FIELDS[token][0]
+        if index + 1 >= len(tokens) or name in values:
             return token
-        if index + 1 >= len(tokens):
-            return token
-        values[_FIELDS[token][0]] = tokens[index + 1]
-        index += 2
+        values[name] = tokens[index + 1]
 
-    for option, field, _kind in _OPTIONS:
-        if field not in values:
+    for option, name, _kind in _OPTIONS:
+        if name not in values:
             return option
-    for option, field, kind in _OPTIONS:
-        if kind == "path" and not os.path.isabs(values[field]):
+    for option, name, kind in _OPTIONS + _OPTIONAL:
+        if name in values and _bad_value(kind, values[name]):
             return option
     return None
 
@@ -147,7 +182,7 @@ def parse_args(argv: list[str]) -> Args | None:
         return None
 
     separator = argv.index("--")
-    tokens = argv[3:separator]
+    tokens = _option_tokens(argv[:separator])
     values: dict[str, str] = {}
     for index in range(0, len(tokens), 2):
         values[_FIELDS[tokens[index]][0]] = tokens[index + 1]
@@ -164,6 +199,7 @@ def parse_args(argv: list[str]) -> Args | None:
         relay_socket=values["relay_socket"],
         parent_user_ns=int(values["parent_user_ns"]),
         worker_argv=list(argv[separator + 1 :]),
+        facts=values.get("facts", ""),
     )
 
 
@@ -279,7 +315,7 @@ def bind_list(args: Args, root: str = "/") -> list[Bind]:
         path = f"/dev/{name}"
         binds.append(Bind(inside=path, outside=path, flags=("nosuid",), kind="dev"))
     # (10) devpts: the namespace's own.
-    binds.append(Bind("/devpts", "/devpts", ("nosuid", "noexec"), "made", DEVPTS_DATA))
+    binds.append(Bind("/dev/pts", "/dev/pts", ("nosuid", "noexec"), "made", DEVPTS_DATA))
     # (11) The relay socket, directly before the folder it lands in.
     binds.append(Bind("/run-relay/relay.sock", args.relay_socket, RO_FLAGS, "ro"))
     # (12) The folder the launcher makes, read-only.
