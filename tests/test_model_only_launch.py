@@ -793,6 +793,11 @@ def _argv(tmp_path: Path, launcher: Path | None = None, *, role: str = "cli_exec
     ``launcher`` is the started file by its full path.  When it is None the
     line still names a file: the tests that only ask J1a-1 to parse it do
     not care which file that is.
+
+    The ``--tmp`` and the ``--home`` lie BELOW the ``--scratch-root``, and
+    the ``--workspace`` below NEITHER: J1a-1 refuses any other line, so a
+    fixture that broke the rule would be refused before it reached the
+    launcher and every test of it would pass for the wrong reason.
     """
 
     root = tmp_path / "scratch"
@@ -815,7 +820,7 @@ def _argv(tmp_path: Path, launcher: Path | None = None, *, role: str = "cli_exec
         "--tmp",
         str(root / "tmp"),
         "--home",
-        str(tmp_path / "home"),
+        str(root / "home"),
         "--user-site",
         str(tmp_path / "user-site"),
         "--relay-socket",
@@ -1452,6 +1457,155 @@ def test_a_list_refused_by_binds_in_order_is_view_before_any_mount(tmp_path) -> 
     _no_worker_ran(tmp_path)
 
 
+def test_a_list_refused_by_binds_in_order_for_the_same_path_twice_is_view(tmp_path) -> None:
+    """A list with the SAME path TWICE is refused by ``binds_in_order``.
+
+    ``binds_in_order`` names the path that stands in it twice, and the
+    launcher must refuse with ``view`` BEFORE it mounts anything.
+    """
+
+    folder, _recorder, state_path = _build(tmp_path, "twicerefuse")
+    launcher = _launcher_file(folder)
+    state_path.write_text(json.dumps(_default_state()), encoding="utf-8")
+
+    copy_path = folder / "model_only_launch_args_copy.py"
+    copy_path.write_text(
+        textwrap.dedent(
+            """
+            \"\"\"The copy of J1a-1's module with the same path TWICE.\"\"\"
+
+            import importlib.util
+            import os
+            import sys
+
+            _PATH = {args_path!r}
+
+            _spec = importlib.util.spec_from_file_location(
+                "model_only_launch_args_real", _PATH
+            )
+            _real = importlib.util.module_from_spec(_spec)
+            sys.modules["model_only_launch_args_real"] = _real
+            _spec.loader.exec_module(_real)
+
+            bind_list = _real.bind_list
+            binds_in_order = _real.binds_in_order
+            no_scratch_root = _real.no_scratch_root
+            top_folders = _real.top_folders
+            refusal = _real.refusal
+            parse_args = _real.parse_args
+            move_pipes = _real.move_pipes
+            close_above_four = _real.close_above_four
+            worker_env_extra = _real.worker_env_extra
+            Bind = _real.Bind
+            Args = _real.Args
+
+
+            def bind_list(args, root="/"):
+                \"\"\"The list of the real module, with the tmp row TWICE.\"\"\"
+
+                binds = _real.bind_list(args, root)
+                out = []
+                for bind in binds:
+                    out.append(bind)
+                    if bind.inside == "/tmp":
+                        out.append(bind)
+                return out
+            """
+        ).format(args_path=str(ARGS_PATH)),
+        encoding="utf-8",
+    )
+
+    launcher_text = launcher.read_text(encoding="utf-8")
+    launcher_text = launcher_text.replace(str(ARGS_PATH), str(copy_path))
+    launcher.write_text(launcher_text, encoding="utf-8")
+
+    argv = _argv(tmp_path, launcher)
+    command = [sys.executable, "-I", "-s", str(launcher), "--ip", _ip_path()] + argv[3:]
+    completed = _execute(command, tmp_path)
+
+    assert completed.returncode != 0
+    assert completed.stderr.startswith(VIEW_WORD + ":"), completed.stderr
+    mounts = [call for call in _calls_of(folder) if call["name"] == "mount"]
+    assert mounts == [], mounts
+    _no_worker_ran(tmp_path)
+
+
+def test_a_list_with_a_folder_above_the_scratch_root_is_view(tmp_path) -> None:
+    """A row that binds a folder ABOVE the scratch root is refused.
+
+    ``no_scratch_root`` answers TRUE WHEN THE LIST IS BAD, and the bad list
+    is the one that binds the scratch folder ITSELF or a folder ABOVE it:
+    the view would contain itself.  The launcher must refuse with ``view``
+    BEFORE it mounts anything.
+    """
+
+    folder, _recorder, state_path = _build(tmp_path, "aboveroot")
+    launcher = _launcher_file(folder)
+    state_path.write_text(json.dumps(_default_state()), encoding="utf-8")
+
+    copy_path = folder / "model_only_launch_args_copy.py"
+    copy_path.write_text(
+        textwrap.dedent(
+            """
+            \"\"\"The copy of J1a-1's module with a row ABOVE the scratch root.\"\"\"
+
+            import importlib.util
+            import os
+            import sys
+
+            _PATH = {args_path!r}
+
+            _spec = importlib.util.spec_from_file_location(
+                "model_only_launch_args_real", _PATH
+            )
+            _real = importlib.util.module_from_spec(_spec)
+            sys.modules["model_only_launch_args_real"] = _real
+            _spec.loader.exec_module(_real)
+
+            bind_list = _real.bind_list
+            binds_in_order = _real.binds_in_order
+            no_scratch_root = _real.no_scratch_root
+            top_folders = _real.top_folders
+            refusal = _real.refusal
+            parse_args = _real.parse_args
+            move_pipes = _real.move_pipes
+            close_above_four = _real.close_above_four
+            worker_env_extra = _real.worker_env_extra
+            Bind = _real.Bind
+            Args = _real.Args
+
+
+            def bind_list(args, root="/"):
+                \"\"\"The list of the real module, with a row ABOVE the scratch root.\"\"\"
+
+                binds = _real.bind_list(args, root)
+                above = os.path.dirname(args.scratch_root.rstrip("/"))
+                # A path of its OWN, so the ONLY thing wrong with this list is
+                # the row that binds a folder above the scratch root.
+                inside = args.scratch_root.rstrip("/") + "-above"
+                return binds + [
+                    Bind(inside=inside, outside=above, flags=("ro", "nosuid", "nodev"), kind="ro")
+                ]
+            """
+        ).format(args_path=str(ARGS_PATH)),
+        encoding="utf-8",
+    )
+
+    launcher_text = launcher.read_text(encoding="utf-8")
+    launcher_text = launcher_text.replace(str(ARGS_PATH), str(copy_path))
+    launcher.write_text(launcher_text, encoding="utf-8")
+
+    argv = _argv(tmp_path, launcher)
+    command = [sys.executable, "-I", "-s", str(launcher), "--ip", _ip_path()] + argv[3:]
+    completed = _execute(command, tmp_path)
+
+    assert completed.returncode != 0
+    assert completed.stderr.startswith(VIEW_WORD + ":"), completed.stderr
+    mounts = [call for call in _calls_of(folder) if call["name"] == "mount"]
+    assert mounts == [], mounts
+    _no_worker_ran(tmp_path)
+
+
 # ---------------------------------------------------------------------------
 # KIND S: the constant and the list
 # ---------------------------------------------------------------------------
@@ -2052,7 +2206,12 @@ def test_t1_the_view_on_a_real_disk(tmp_path) -> None:
     if not available:
         pytest.skip(f"no user namespace on this host: {reason}")
 
-    pytest.skip("T1 is the installer's, on the node, with Overseer1's word")
+    # A namespace is possible HERE, but this is not the node: the node run is
+    # the installer's, with Overseer1's word, and nothing of it is claimed
+    # until it has been run there.
+    pytest.skip(
+        "T1 runs on the node, with Overseer1's word: this host is not the node"
+    )
 
 
 @pytest.mark.node
@@ -2073,4 +2232,9 @@ def test_t14_the_drop_holds_after_the_pivot(tmp_path) -> None:
     if not available:
         pytest.skip(f"no user namespace on this host: {reason}")
 
-    pytest.skip("T14 is the installer's, on the node, with Overseer1's word")
+    # A namespace is possible HERE, but this is not the node: the node run is
+    # the installer's, with Overseer1's word, and nothing of it is claimed
+    # until it has been run there.
+    pytest.skip(
+        "T14 runs on the node, with Overseer1's word: this host is not the node"
+    )
