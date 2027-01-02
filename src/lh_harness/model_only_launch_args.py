@@ -37,6 +37,9 @@ DEVPTS_DATA = "newinstance,ptmxmode=0666"
 # whole ``sh -c`` string counts as one.
 FACTS_MAX_BYTES = 100_000
 
+# Folders the view makes or binds by itself: no argument may take their place.
+VIEW_FOLDERS = frozenset({"/", "/bin", "/sbin", "/lib", "/lib64", "/usr", "/etc", "/tmp", "/dev", "/dev/pts", "/proc", "/run-relay"})
+
 # The flags of the read-only rows and of the read-write rows.
 RO_FLAGS = ("ro", "nosuid", "nodev")
 RW_FLAGS = ("rw", "nosuid", "nodev")
@@ -126,7 +129,10 @@ def _option_tokens(head: list[str]) -> list[str]:
 
 def _bad_value(kind: str, value: str) -> bool:
     if kind == "path":
-        return not os.path.isabs(value)
+        # Only the normal form: "/s/./x" and "//s/x" are the same folder as
+        # "/s/x" and would pass the checks that compare text.  Nothing is
+        # resolved, the path stays as given.
+        return not os.path.isabs(value) or value.startswith("//") or os.path.normpath(value) != value or "\0" in value
     if kind == "int":
         return not (value.isascii() and value.isdigit() and len(value) <= 18)
     if kind == "facts":
@@ -167,7 +173,33 @@ def _refuse_reason(argv: list[str]) -> str | None:
     for option, name, kind in _OPTIONS + _OPTIONAL:
         if name in values and _bad_value(kind, values[name]):
             return option
+    # 0, 1 and 2 are the worker's own, 0 is its prompt; two pipes are two numbers.
+    for option, name in (("--proof-fd", "proof_fd"), ("--go-fd", "go_fd")):
+        if int(values[name]) < 3:
+            return option
+    if int(values["proof_fd"]) == int(values["go_fd"]):
+        return "--go-fd"
+    for option, name in (("--workspace", "workspace"), ("--home", "home"), ("--user-site", "user_site")):
+        if values[name] in VIEW_FOLDERS:
+            return option
+    # The scratch root is the PARENT of the home and of the tmp folder.  A tmp
+    # that is the workspace, or stands above it, would show the workspace a
+    # second time, with a ``.git`` that can be written.
+    for option, name in (("--tmp", "tmp"), ("--home", "home")):
+        if not _below(values[name], values["scratch_root"]):
+            return option
+    for name in ("tmp", "home"):
+        if values["workspace"] == values[name] or _below(values["workspace"], values[name]):
+            return "--workspace"
+    if values["tmp"] == values["home"] or _below(values["home"], values["tmp"]) or _below(values["tmp"], values["home"]):
+        return "--home"
     return None
+
+
+def _below(path: str, folder: str) -> bool:
+    """True when ``path`` lies below ``folder``; both are in their normal form."""
+
+    return path.startswith(folder.rstrip("/") + "/")
 
 
 def parse_args(argv: list[str]) -> Args | None:
@@ -232,10 +264,8 @@ def close_above_four() -> list[int]:
     """
 
     closed: list[int] = []
-    try:
-        names = os.listdir("/proc/self/fd")
-    except OSError:
-        return closed
+    # A list that can not be read RAISES: a sweep that did nothing must be heard.
+    names = os.listdir("/proc/self/fd")
     for name in names:
         try:
             number = int(name)
@@ -340,7 +370,8 @@ def top_folders(bind_list: list[Bind]) -> tuple[str, ...]:
 
 
 def binds_in_order(bind_list: list[Bind]) -> str | None:
-    """Name the pair when a bound path has a bound ANCESTOR LATER in the list.
+    """Name the pair when a bound path has a bound ANCESTOR LATER in the list,
+    or the path that stands in it twice.
 
     The comparison is on the INSIDE path: on the outside the two rows have
     no relation, so an outside compare finds nothing.  Only ``ro``, ``rw``
@@ -358,17 +389,18 @@ def binds_in_order(bind_list: list[Bind]) -> str | None:
             if later_index <= index:
                 continue
             if later_inside == inside:
-                continue
+                return f"{inside} twice"
             if inside.startswith(later_inside.rstrip("/") + "/"):
                 return f"{later_inside} covers {inside}"
     return None
 
 
 def no_scratch_root(bind_list: list[Bind], scratch_root: str) -> bool:
-    """True when the list binds the scratch folder itself: refused (point 3)."""
+    """True when the list is BAD: a row binds the scratch folder itself or a
+    folder above it, and the view would contain itself (point 3)."""
 
-    wanted = scratch_root.rstrip("/")
+    wanted = scratch_root.rstrip("/") + "/"
     for bind in bind_list:
-        if bind.outside.rstrip("/") == wanted:
+        if bind.kind in {"ro", "rw", "dev"} and wanted.startswith(bind.outside.rstrip("/") + "/"):
             return True
     return False

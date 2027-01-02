@@ -90,7 +90,7 @@ def _full_argv(tmp_path: Path, *, workspace: Path | None = None) -> list[str]:
     """
 
     root = tmp_path / "scratch"
-    home = tmp_path / "home"
+    home = root / "home"
     user_site = tmp_path / "user-site"
     ws = workspace if workspace is not None else tmp_path / "workspace"
     return [
@@ -139,7 +139,7 @@ def test_full_line_parses_and_every_field_equals_what_was_given(tmp_path, mola) 
     assert args.user == "execuser"
     assert args.workspace == str(tmp_path / "workspace")
     assert args.tmp == str(tmp_path / "scratch" / "tmp")
-    assert args.home == str(tmp_path / "home")
+    assert args.home == str(tmp_path / "scratch" / "home")
     assert args.user_site == str(tmp_path / "user-site")
     assert args.relay_socket == str(tmp_path / "run-relay" / "relay.sock")
     assert args.parent_user_ns == 4026531837
@@ -442,7 +442,7 @@ def test_environment_values_come_from_the_arguments(tmp_path, mola) -> None:
     args = mola.parse_args(_full_argv(tmp_path))
     env = mola.worker_env_extra(args)
 
-    assert env["HOME"] == str(tmp_path / "home")
+    assert env["HOME"] == str(tmp_path / "scratch" / "home")
     assert env["USER"] == "execuser"
     assert env["LOGNAME"] == "execuser"
     # --tmp is the one exception: the scratch tmp folder is bound AT /tmp, so
@@ -503,7 +503,7 @@ def test_planted_home_and_path_and_git_config_reach_no_value(tmp_path, mola, mon
         "planted.key",
     ):
         assert planted not in env.values()
-    assert env["HOME"] == str(tmp_path / "home")
+    assert env["HOME"] == str(tmp_path / "scratch" / "home")
     assert env["PATH"] == FIXED_PATH
     assert env["GIT_CONFIG_COUNT"] == "2"
 
@@ -626,7 +626,7 @@ def test_bind_list_has_the_rows_in_the_described_order(tmp_path, mola) -> None:
     assert insides[:4] == ["/bin", "/sbin", "/lib", "/lib64"]
     assert "/usr" in insides
     assert "/tmp" in insides
-    assert str(tmp_path / "home") in insides
+    assert str(tmp_path / "scratch" / "home") in insides
     assert str(tmp_path / "user-site") in insides
     assert str(tmp_path / "workspace") in insides
     assert str(tmp_path / "workspace" / ".git") in insides
@@ -1515,3 +1515,80 @@ def test_bad_facts_are_refused_without_their_value(tmp_path, mola, value) -> Non
     argv = _with_facts(_full_argv(tmp_path), value)
     assert mola.refusal(argv) == "launch: --facts"
     assert mola.parse_args(argv) is None
+
+
+# --------------------------------------------------------------------------
+# The reading of 27d99958: a path that hides an overlap
+# --------------------------------------------------------------------------
+
+_PATH_OPTIONS = ["--scratch-root", "--workspace", "--tmp", "--home", "--user-site", "--relay-socket"]
+
+
+@pytest.mark.parametrize("option", _PATH_OPTIONS)
+@pytest.mark.parametrize("value", ["/s/run1/.", "//s/run1", "/s/x/../run1", "/s/run1/", "/s//run1", "/s/\0x"])
+def test_a_path_not_in_its_normal_form_is_refused(tmp_path, mola, option, value) -> None:
+    argv = _full_argv(tmp_path)
+    argv[argv.index(option) + 1] = value
+    assert mola.refusal(argv) == f"launch: {option}"
+
+
+@pytest.mark.parametrize("option", ["--workspace", "--home", "--user-site"])
+@pytest.mark.parametrize("value", ["/", "/usr", "/etc", "/tmp", "/dev", "/dev/pts", "/proc", "/run-relay", "/lib64"])
+def test_a_folder_of_the_view_is_no_argument(tmp_path, mola, option, value) -> None:
+    argv = _full_argv(tmp_path)
+    argv[argv.index(option) + 1] = value
+    assert mola.refusal(argv) == f"launch: {option}"
+
+
+@pytest.mark.parametrize("proof, go, option", [("6", "6", "--go-fd"), ("0", "3", "--proof-fd"), ("6", "2", "--go-fd"), ("06", "6", "--go-fd")])
+def test_the_two_numbers_are_two_and_above_two(tmp_path, mola, proof, go, option) -> None:
+    argv = _full_argv(tmp_path)
+    argv[argv.index("--proof-fd") + 1] = proof
+    argv[argv.index("--go-fd") + 1] = go
+    assert mola.refusal(argv) == f"launch: {option}"
+
+
+def test_a_parent_of_the_scratch_root_is_bad_too(tmp_path, mola) -> None:
+    rows = [mola.Bind("/s", "/s", mola.RW_FLAGS, "rw")]
+    assert mola.no_scratch_root(rows, "/s/run1") is True
+    assert mola.no_scratch_root(rows, "/s") is True
+    assert mola.no_scratch_root(rows, "/s2/run1") is False
+    below = [mola.Bind("/s/run1/home", "/s/run1/home", mola.RW_FLAGS, "rw")]
+    assert mola.no_scratch_root(below, "/s/run1") is False
+
+
+def test_the_same_inside_path_twice_is_named(mola) -> None:
+    rows = [mola.Bind("/a", "/x", mola.RW_FLAGS, "rw"), mola.Bind("/a", "/y", mola.RW_FLAGS, "rw")]
+    assert mola.binds_in_order(rows) == "/a twice"
+
+
+def test_a_sweep_that_can_not_read_is_heard(mola, monkeypatch) -> None:
+    def refuse(_path):
+        raise OSError("made up")
+
+    monkeypatch.setattr(mola.os, "listdir", refuse)
+    with pytest.raises(OSError):
+        mola.close_above_four()
+
+
+@pytest.mark.parametrize("option", ["--tmp", "--home"])
+@pytest.mark.parametrize("value", ["/etc", "/made-up/elsewhere", "WORKSPACE", "ABOVE", "ROOT", "ROOT-2/x"])
+def test_tmp_and_home_lie_below_the_scratch_root(tmp_path, mola, option, value) -> None:
+    argv = _full_argv(tmp_path)
+    root = str(tmp_path / "scratch")
+    value = {"WORKSPACE": str(tmp_path / "workspace"), "ABOVE": str(tmp_path), "ROOT": root, "ROOT-2/x": root + "-2/x"}.get(value, value)
+    argv[argv.index(option) + 1] = value
+    assert mola.refusal(argv) == f"launch: {option}"
+
+
+@pytest.mark.parametrize("below", ["tmp", "tmp/w", "home", "home/w"])
+def test_a_workspace_below_tmp_or_home_is_refused(tmp_path, mola, below) -> None:
+    argv = _full_argv(tmp_path, workspace=tmp_path / "scratch" / below)
+    assert mola.refusal(argv) == "launch: --workspace"
+
+
+@pytest.mark.parametrize("home", ["tmp", "tmp/home"])
+def test_home_and_tmp_are_two_folders(tmp_path, mola, home) -> None:
+    argv = _full_argv(tmp_path)
+    argv[argv.index("--home") + 1] = str(tmp_path / "scratch" / home)
+    assert mola.refusal(argv) == "launch: --home"
