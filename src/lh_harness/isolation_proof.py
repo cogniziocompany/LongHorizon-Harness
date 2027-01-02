@@ -95,7 +95,10 @@ def _read_chunk(fd: int, deadline: float) -> Optional[bytes]:
     if remaining <= 0:
         return None
     try:
-        ready, _, _ = select.select([fd], [], [], remaining)
+        # poll() and not select(): select() refuses a descriptor of 1024 or more.
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        ready = poller.poll(max(1, int(remaining * 1000)))
     except (OSError, ValueError):
         return None
     if not ready:

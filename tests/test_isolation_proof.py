@@ -13,12 +13,9 @@ The format is fixed::
     <part>:<name> refused\\n     one line per probe, in the order of PROBES
     end <n>\\n                  n = number of probe lines
 
-The word "refused" means the same thing for every probe: the probe came out
-the way it had to come out.  For relay-works, view, processes and descriptors
-that means the check itself came out as it must -- the relay did not work,
-the view was closed, the process list was sealed, the descriptors were gone.
-It does not mean a network request was answered; it means the check that
-proves the network is unreachable produced the answer the room requires.
+The word "refused" means the same for every probe: this check came out as it
+must.  For relay-works that means the model relay DID answer; for view,
+processes and descriptors it means exactly the expected ones are there.
 
 These tests are written BEFORE the module exists, so the first run of this
 file is red on the import.  Everything below is the acceptance spec.
@@ -27,6 +24,7 @@ file is red on the import.  Everything below is the acceptance spec.
 from __future__ import annotations
 
 import os
+import resource
 import select
 import signal
 import threading
@@ -495,3 +493,20 @@ def test_the_count_is_compared_as_text(count):
     lines = expected().splitlines()
     assert lines[-1] == "end 24"
     assert parse("\n".join(lines[:-1] + [f"end {count}"]) + "\n") is None
+
+
+def test_a_descriptor_above_1024_is_read():
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard != resource.RLIM_INFINITY and hard < 1600:
+        pytest.skip("this machine allows too few open files")
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, 1600), hard))
+    reader, writer = os.pipe()
+    high = 1500
+    try:
+        os.dup2(reader, high)
+        os.write(writer, expected().encode("ascii"))
+        assert check_probes(read_proof(high, 2.0)) is None
+    finally:
+        for fd in (reader, writer, high):
+            os.close(fd)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
