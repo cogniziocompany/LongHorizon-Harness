@@ -163,7 +163,15 @@ def _lines(*lines: str) -> str:
             id="doubled-line",
         ),
         pytest.param(
-            _lines("1:router-address refused", "1:name-lookup refused"),
+            "1:router-address refused\n"
+            "1:name-lookup refused\n"
+            + "".join(
+                f"1:{n} refused\n"
+                for n in PART1_NAMES
+                if n not in ("router-address", "name-lookup")
+            )
+            + "".join(f"2:{n} refused\n" for n in PART2_NAMES)
+            + "end 24\n",
             id="another-order",
         ),
         pytest.param(
@@ -301,12 +309,57 @@ def test_read_proof_gives_up_when_nothing_arrives_until_the_limit() -> None:
 
 
 def test_read_proof_gives_up_when_the_limit_passes_between_two_lines() -> None:
+    """The limit is one budget over all the reads, not one per read.
+
+    The writer drips the lines in with a pause in front of each one.
+    Every single pause is shorter than the limit, but all of them
+    together are longer than it, so a reader that gave each read its own
+    fresh budget would still be reading when the total budget is gone.
+    """
     read_fd, write_fd = os.pipe()
+    lines = WELL_FORMED.splitlines(keepends=True)
+
+    def _drip() -> None:
+        try:
+            for line in lines:
+                time.sleep(0.04)
+                os.write(write_fd, line.encode("ascii"))
+        except OSError:
+            pass
+
+    writer = threading.Thread(target=_drip, daemon=True)
+    writer.start()
     try:
-        os.write(write_fd, b"1:name-lookup refused\n")
-        time.sleep(0.3)
+        started = time.monotonic()
         assert read_proof(read_fd, 0.2) is None
+        # One total budget: the reader stops at the limit, not later.
+        assert time.monotonic() - started < 2.0
     finally:
+        writer.join(timeout=5.0)
+        os.close(read_fd)
+        os.close(write_fd)
+
+
+def test_read_proof_gives_up_when_the_limit_passes_inside_one_gap() -> None:
+    """A pause longer than the limit between two lines ends the read."""
+    read_fd, write_fd = os.pipe()
+
+    def _slow() -> None:
+        try:
+            os.write(write_fd, b"1:name-lookup refused\n")
+            time.sleep(0.6)
+            os.write(write_fd, b"2:route refused\n")
+        except OSError:
+            pass
+
+    writer = threading.Thread(target=_slow, daemon=True)
+    writer.start()
+    try:
+        started = time.monotonic()
+        assert read_proof(read_fd, 0.2) is None
+        assert time.monotonic() - started < 2.0
+    finally:
+        writer.join(timeout=5.0)
         os.close(read_fd)
         os.close(write_fd)
 

@@ -30,62 +30,32 @@ import signal
 import time
 from typing import Optional
 
-__all__ = [
-    "PROBES",
-    "Probes",
-    "expected",
-    "parse",
-    "read_proof",
-    "write_go",
-    "check_probes",
-]
-
 #: The fixed list of probes, in the order they must be reported.  Part 1
 #: holds thirteen probes, part 2 holds eleven; all of part 1 comes first.
 PROBES: tuple[tuple[int, str], ...] = (
-    (1, "name-lookup"),
-    (1, "router-address"),
-    (1, "public-address"),
-    (1, "ipv6"),
-    (1, "metadata-address"),
-    (1, "node-address"),
-    (1, "node-local-services"),
-    (1, "other-listeners"),
-    (1, "socket-paths"),
-    (1, "view"),
-    (1, "cgroup"),
-    (1, "processes"),
-    (1, "relay-works"),
-    (2, "second-interface"),
-    (2, "address-on-lo"),
-    (2, "route"),
-    (2, "descriptors"),
-    (2, "setuid"),
-    (2, "capabilities"),
-    (2, "cover-undone"),
-    (2, "bind-undone-child"),
-    (2, "stack-child"),
-    (2, "listener-trace"),
-    (2, "socket-parent"),
+    (1, "name-lookup"), (1, "router-address"), (1, "public-address"),
+    (1, "ipv6"), (1, "metadata-address"), (1, "node-address"),
+    (1, "node-local-services"), (1, "other-listeners"), (1, "socket-paths"),
+    (1, "view"), (1, "cgroup"), (1, "processes"), (1, "relay-works"),
+    (2, "second-interface"), (2, "address-on-lo"), (2, "route"),
+    (2, "descriptors"), (2, "setuid"), (2, "capabilities"),
+    (2, "cover-undone"), (2, "bind-undone-child"), (2, "stack-child"),
+    (2, "listener-trace"), (2, "socket-parent"),
 )
 
 #: The mapping a well-formed proof carries: "1:name-lookup" -> "refused".
 Probes = dict[str, str]
 
-#: The word every probe must report.
 REFUSED = "refused"
-
-#: The most bytes read_proof will accept in total.
 MAX_BYTES = 64 * 1024
-
-#: The word the supervisor waits for.
 GO = b"go\n"
 
 
 def expected() -> str:
     """The whole well-formed text, built from PROBES."""
-    text = "".join(f"{part}:{name} {REFUSED}\n" for part, name in PROBES)
-    return text + f"end {len(PROBES)}\n"
+    return "".join(f"{part}:{name} {REFUSED}\n" for part, name in PROBES) + (
+        f"end {len(PROBES)}\n"
+    )
 
 
 def parse(text: str) -> Optional[Probes]:
@@ -98,9 +68,7 @@ def parse(text: str) -> Optional[Probes]:
     """
     if not isinstance(text, str) or not text:
         return None
-    if "\r" in text:
-        return None
-    if not text.endswith("\n"):
+    if "\r" in text or not text.endswith("\n"):
         return None
     lines = text.split("\n")
     if lines[-1] != "":
@@ -126,22 +94,25 @@ def parse(text: str) -> Optional[Probes]:
     return probes
 
 
-def _read_chunk(fd: int, deadline: float) -> bytes:
-    """Wait for readable data on fd, but never past the deadline."""
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return b""
-        try:
-            ready, _, _ = select.select([fd], [], [], remaining)
-        except (OSError, ValueError):
-            return b""
-        if not ready:
-            return b""
-        try:
-            return os.read(fd, 4096)
-        except OSError:
-            return b""
+def _read_chunk(fd: int, deadline: float) -> Optional[bytes]:
+    """Wait for readable data on fd, but never past the deadline.
+
+    Returns the bytes read, b"" at the end of the pipe, or None when the
+    deadline passed before anything arrived.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    try:
+        ready, _, _ = select.select([fd], [], [], remaining)
+    except (OSError, ValueError):
+        return None
+    if not ready:
+        return None
+    try:
+        return os.read(fd, 4096)
+    except OSError:
+        return b""
 
 
 def read_proof(fd: int, limit: float) -> Optional[Probes]:
@@ -151,14 +122,15 @@ def read_proof(fd: int, limit: float) -> Optional[Probes]:
     not wait for the end of the pipe.  One total time limit, in seconds,
     covers all the reads.  None comes back when the pipe closes before
     the end line, when the limit passes, when more than 64 KiB arrive,
-    when the bytes are not ASCII, or when bytes stand in the pipe behind
-    the end line inside the same read.  The descriptor is never closed.
+    when the bytes are not ASCII, or when bytes stand behind the end
+    line inside the same read.  The descriptor is never closed.
     """
     deadline = time.monotonic() + float(limit)
     buffer = bytearray()
     while True:
         chunk = _read_chunk(fd, deadline)
-        if not chunk:
+        if chunk is None or not chunk:
+            # The limit passed, or the pipe closed before the end line.
             return None
         buffer.extend(chunk)
         if len(buffer) > MAX_BYTES:
@@ -170,8 +142,6 @@ def read_proof(fd: int, limit: float) -> Optional[Probes]:
         marker = f"end {len(PROBES)}\n"
         index = text.find(marker)
         if index < 0:
-            # Not the end line yet.  A pipe that closed before the end
-            # line reads empty; that is caught above.
             continue
         # Anything behind the end line inside the same read is a refusal.
         if text[index + len(marker) :]:
@@ -221,7 +191,8 @@ def check_probes(probes: Optional[Probes]) -> Optional[str]:
             return f"missing probe {key}"
         if probes[key] != REFUSED:
             return f"wrong result for {key}: {probes[key]!r}"
+    known = {f"{part}:{name}" for part, name in PROBES}
     for key in probes:
-        if key not in {f"{part}:{name}" for part, name in PROBES}:
+        if key not in known:
             return f"extra probe {key}"
     return None
