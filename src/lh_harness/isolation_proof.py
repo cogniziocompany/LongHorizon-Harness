@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import select
 import signal
 import time
@@ -45,6 +46,7 @@ PROBES: tuple[tuple[int, str], ...] = (
 Probes = dict[str, str]
 
 REFUSED = "refused"
+_END_LINE = re.compile(r"^end [^\n]*\n", re.MULTILINE)
 MAX_BYTES = 64 * 1024
 GO = b"go\n"
 
@@ -112,8 +114,8 @@ def _read_chunk(fd: int, deadline: float) -> Optional[bytes]:
 def read_proof(fd: int, limit: float) -> Optional[Probes]:
     """Read the proof from a pipe and return the mapping, or None.
 
-    The reader stops as soon as the "end <n>" line is complete; it does
-    not wait for the end of the pipe.  One total time limit, in seconds,
+    The reader stops as soon as an "end <n>" line is complete, whatever
+    its number; it does not wait for the end of the pipe.  One total time limit, in seconds,
     covers all the reads.  None comes back when the pipe closes before
     the end line, when the limit passes, when more than 64 KiB arrive,
     when the bytes are not ASCII, or when bytes stand behind the end
@@ -133,14 +135,16 @@ def read_proof(fd: int, limit: float) -> Optional[Probes]:
             text = buffer.decode("ascii")
         except UnicodeDecodeError:
             return None
-        marker = f"end {len(PROBES)}\n"
-        index = text.find(marker)
-        if index < 0:
+        # ANY complete "end <n>" line ends the proof, also a short one: the
+        # launcher sends that and waits for an answer, and another process may
+        # still hold the pipe open, so waiting for its end would cost the limit.
+        end = _END_LINE.search(text)
+        if end is None:
             continue
         # Anything behind the end line inside the same read is a refusal.
-        if text[index + len(marker) :]:
+        if text[end.end() :]:
             return None
-        return parse(text[: index + len(marker)])
+        return parse(text)
 
 
 def write_go(fd: int) -> bool:
