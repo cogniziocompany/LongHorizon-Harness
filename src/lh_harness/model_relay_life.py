@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -51,6 +52,11 @@ RELAY_SOCKET: str = "relay socket"
 
 # Linux allows 107 bytes for an AF_UNIX path.
 AF_UNIX_PATH_MAX: int = 107
+
+# What stop_relay answers when there is no exit code.
+ENDED: str = "ended"
+NOT_OURS: str = "not ours"
+STILL_ALIVE: str = "still alive"
 
 PRLIMIT: str = "/usr/bin/prlimit"
 CORE_LIMIT_ARGS = ("--core=0:0", "--")
@@ -253,6 +259,8 @@ def start_relay(run_dir: str, router_url: str, model_key: str, key_header: str,
         handle = RelayHandle(pid=process.pid, start_ticks=_start_ticks(process.pid),
                               boot_id=_boot_id(), process=process,
                               socket_path=str(socket_path), run_dir=run_dir)
+        if handle.start_ticks is None or handle.boot_id is None:
+            raise OSError("the relay could not be told from another process")
         err_handle = None                     # the child owns it now
         return (None, handle)
     except Exception:
@@ -348,72 +356,97 @@ def _stat_state(pid: int) -> str | None:
     return fields[0] if fields else None
 
 
+def _is_ours(handle: RelayHandle) -> bool:
+    """True when the pid is, NOW, the process of this handle: start ticks AND boot id, both known and both equal."""
+    if handle.start_ticks is None or handle.boot_id is None:
+        return False
+    return _start_ticks(handle.pid) == handle.start_ticks and _boot_id() == handle.boot_id
+
+
+def _gone(pid: int) -> bool:
+    """True when ``/proc`` shows no such process, or a zombie."""
+    return not Path("/proc/%d" % pid).exists() or _stat_state(pid) == "Z"
+
+
 def relay_alive(handle: RelayHandle) -> bool:
     """True when the relay of this handle is still running.
 
     Dead means: the child left, or /proc/<pid> is gone, or the state is Z, or
-    the start ticks read NOW are not the ones of the handle, or the boot id
-    changed. ``kill -0`` is never used: it succeeds on a zombie.
+    the start ticks or the boot id are not the ones of the handle, or one of
+    them is not known. ``kill -0`` is never used: it succeeds on a zombie.
     """
     if handle.process is not None and handle.process.poll() is not None:
         return False
-    if not Path("/proc/%d" % handle.pid).exists():
-        return False
-    if _stat_state(handle.pid) == "Z":
-        return False
-    if handle.start_ticks is not None:
-        now = _start_ticks(handle.pid)
-        if now is not None and now != handle.start_ticks:
-            return False
-    if handle.boot_id is not None and _boot_id() != handle.boot_id:
-        return False
-    return True
+    return not _gone(handle.pid) and _is_ours(handle)
 
 
 # ---------------------------------------------------------------- stop
 
-def stop_relay(handle: RelayHandle, wait: float = 5.0) -> int | None:
-    """Stop the relay BY ITS HANDLE and answer its exit code.
+def stop_relay(handle: RelayHandle, wait: float = 5.0) -> int | str:
+    """Stop the relay BY ITS HANDLE.
 
-    A pid whose start ticks are not the ones of the handle belongs to another
-    process: it is never signalled and the answer is None.
+    With the process object the answer is its exit code. Without one, after a
+    restart of the supervisor, no exit code can be had and the answer is a
+    word: ``ENDED`` when /proc proves the end, ``STILL_ALIVE`` when it does
+    not. ``NOT_OURS`` in both cases when the pid is not, or not provably, the
+    process of this handle: then nothing is signalled and nothing is removed.
     """
-    if handle.start_ticks is not None:
-        now = _start_ticks(handle.pid)
-        if now is not None and now != handle.start_ticks:
-            return None
-
     process = handle.process
-    if process is None:
-        return None
+    if process is not None and process.poll() is not None:
+        answer: int | str = process.returncode
+    elif process is None and _gone(handle.pid):
+        answer = ENDED
+    elif not _is_ours(handle):
+        return NOT_OURS
+    elif process is not None:
+        answer = _stop_child(process, wait)
+    else:
+        answer = _stop_by_pid(handle, wait)
+    if handle.socket_path and answer != STILL_ALIVE:
+        _remove_quietly(Path(handle.socket_path))
+    return answer
 
-    if process.poll() is None:
+
+def _stop_child(process: subprocess.Popen, wait: float) -> int | str:
+    for send in (process.terminate, process.kill):
         try:
-            process.terminate()
+            send()
         except OSError:
             pass
-        deadline = time.monotonic() + wait
-        while process.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.02)
-        if process.poll() is None:
-            try:
-                process.kill()
-            except OSError:
-                pass
-            try:
-                process.wait(timeout=wait)
-            except subprocess.TimeoutExpired:
-                pass
+        try:
+            return process.wait(timeout=wait)
+        except subprocess.TimeoutExpired:
+            pass
+    return STILL_ALIVE
 
-    code = process.poll()
+
+def _stop_by_pid(handle: RelayHandle, wait: float) -> str:
+    """SIGTERM, then SIGKILL, through a pidfd: taken first, compared after, so
+    a pid that is used again in between can never be hit."""
     try:
-        process.wait(timeout=wait)
-    except subprocess.TimeoutExpired:
-        pass
-
-    if handle.socket_path:
-        _remove_quietly(Path(handle.socket_path))
-    return code
+        pidfd = os.pidfd_open(handle.pid)
+    except ProcessLookupError:
+        return ENDED
+    except OSError:
+        return STILL_ALIVE
+    try:
+        if not _is_ours(handle):
+            return ENDED if _gone(handle.pid) else NOT_OURS
+        for number in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                signal.pidfd_send_signal(pidfd, number)
+            except ProcessLookupError:
+                return ENDED
+            except OSError:
+                return STILL_ALIVE
+            deadline = time.monotonic() + wait
+            while time.monotonic() < deadline:
+                if _gone(handle.pid) or not _is_ours(handle):
+                    return ENDED
+                time.sleep(0.02)
+        return STILL_ALIVE
+    finally:
+        os.close(pidfd)
 
 
 # ---------------------------------------------------------------- the restart path

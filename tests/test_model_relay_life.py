@@ -655,7 +655,7 @@ def test_stop_relay_never_signals_a_reused_pid():
     try:
         handle = life.RelayHandle(pid=proc.pid, start_ticks="999999999", boot_id=None,
                                   process=proc, socket_path="", run_dir="")
-        assert life.stop_relay(handle) is None
+        assert life.stop_relay(handle) == life.NOT_OURS
         time.sleep(0.2)
         assert proc.poll() is None, "a pid with other start ticks must not be signalled"
     finally:
@@ -778,3 +778,93 @@ def test_a_socket_path_of_107_bytes_starts():
     finally:
         if handle is not None:
             life.stop_relay(handle)      # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------- after a restart: a handle without the process object
+
+def _sleeper(code: str = "import time; time.sleep(60)") -> subprocess.Popen:
+    return subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, cwd="/")
+
+
+def _handle_of(proc: subprocess.Popen, **over: object) -> "life.RelayHandle":
+    from lh_harness.utils import episode_registry
+
+    given = dict(pid=proc.pid, start_ticks=episode_registry._start_ticks(proc.pid), boot_id=episode_registry._boot_id(),
+                 process=None, socket_path="", run_dir="")
+    given.update(over)
+    return life.RelayHandle(**given)  # type: ignore[arg-type]
+
+
+def test_a_relay_is_stopped_without_its_process_object():
+    run = _run_dir()
+    started = _require_live(run)
+    try:
+        after_restart = life.RelayHandle(pid=started.pid, start_ticks=started.start_ticks, boot_id=started.boot_id,
+                                         process=None, socket_path=started.socket_path, run_dir=run)
+        assert life.relay_alive(after_restart) is True
+        assert life.stop_relay(after_restart) == life.ENDED
+        assert life.relay_alive(after_restart) is False
+        assert started.process.poll() is not None
+        assert not os.path.exists(started.socket_path)
+        assert life.stop_relay(after_restart) == life.ENDED, "a second stop says the same"
+    finally:
+        life.stop_relay(started)
+
+
+def test_a_process_that_ignores_sigterm_is_killed_without_its_process_object():
+    proc = _sleeper("import signal, time; signal.signal(15, signal.SIG_IGN); print('on', flush=True); time.sleep(60)")
+    try:
+        assert proc.stdout.readline() == b"on\n"
+        assert life.stop_relay(_handle_of(proc), wait=0.5) == life.ENDED
+        assert proc.wait(timeout=5) == -9
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+@pytest.mark.parametrize("with_process", [True, False])
+@pytest.mark.parametrize("wrong", [{"start_ticks": "999999999"}, {"boot_id": "another-boot"}, {"start_ticks": None}, {"boot_id": None}])
+def test_only_equal_ticks_and_an_equal_boot_are_signalled(wrong: dict, with_process: bool):
+    proc = _sleeper()
+    try:
+        handle = _handle_of(proc, process=proc if with_process else None, **wrong)
+        assert life.relay_alive(handle) is False
+        assert life.stop_relay(handle, wait=0.3) == life.NOT_OURS
+        time.sleep(0.1)
+        assert proc.poll() is None, "it must not be signalled"
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+@pytest.mark.parametrize("unknown", ["_start_ticks", "_boot_id"])
+def test_a_relay_that_cannot_be_told_from_another_does_not_start(monkeypatch, unknown: str):
+    made: list[subprocess.Popen] = []
+    real = life.subprocess.Popen
+    monkeypatch.setattr(life.subprocess, "Popen", lambda *a, **k: made.append(real(*a, **k)) or made[-1])
+    monkeypatch.setattr(life, unknown, lambda *_: None)
+    run = _run_dir()
+    word, handle = _start(run)
+    assert (word, handle) == (life.RELAY_START, None)
+    assert len(made) == 1 and made[0].poll() is not None
+    assert not (_isolation_dir(run) / life.SETTINGS_NAME).exists()
+
+
+# ---------------------------------------------------------------- undumpable, proved
+
+@pytest.mark.parametrize("answers", [(-1, 0), (0, 1), (0, -1)])
+def test_main_does_not_read_the_settings_when_it_stays_dumpable(monkeypatch, capsys, answers: tuple):
+    import ctypes
+
+    from lh_harness import model_relay_server as server
+
+    class Libc:
+        @staticmethod
+        def prctl(option, *_):
+            return {4: answers[0], 3: answers[1]}[option]
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **k: Libc)
+    monkeypatch.setattr(server, "load_settings", lambda *_: pytest.fail("the settings file was read"))
+    assert server.main(["/tmp/no-socket", "/tmp/no-settings"]) == 3
+    assert capsys.readouterr().err == "isolation_unavailable: the relay could not be made undumpable\n"

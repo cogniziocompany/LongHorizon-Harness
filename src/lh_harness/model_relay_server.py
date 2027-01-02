@@ -896,6 +896,17 @@ def serve(socket_path: str, settings: RelaySettings, log: _Log | None = None) ->
             pass
 
 
+def _make_undumpable() -> bool:
+    """PR_SET_DUMPABLE 0, and True only when PR_GET_DUMPABLE then answers 0. A prctl that fails answers -1 and raises nothing."""
+    try:
+        import ctypes
+
+        prctl = ctypes.CDLL("libc.so.6", use_errno=True).prctl
+        return prctl(4, 0, 0, 0, 0) == 0 and prctl(3, 0, 0, 0, 0) == 0
+    except Exception:
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     """``python -m lh_harness.model_relay_server <socket> <settings.json>``.
 
@@ -906,13 +917,10 @@ def main(argv: list[str] | None = None) -> int:
     exist, no permission). The launcher never classifies the text (design 6)."""
     # The FIRST act of this process, before anything is read: it becomes
     # undumpable, so there is no window in which the model key is in its
-    # memory and a core dump of it is still possible.
-    try:
-        import ctypes
-
-        ctypes.CDLL("libc.so.6", use_errno=True).prctl(4, 0, 0, 0, 0)   # PR_SET_DUMPABLE
-    except Exception:
-        pass
+    # memory and a core dump of it is still possible. Not proved = no start.
+    if not _make_undumpable():
+        sys.stderr.write("isolation_unavailable: the relay could not be made undumpable\n")
+        return 3
     argv = list(sys.argv[1:] if argv is None else argv)
     if len(argv) != 2:
         sys.stderr.write("usage: model_relay_server <socket-path> <settings.json>\n")
