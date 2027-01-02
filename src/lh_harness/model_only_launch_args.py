@@ -182,7 +182,24 @@ def _refuse_reason(argv: list[str]) -> str | None:
     for option, name in (("--workspace", "workspace"), ("--home", "home"), ("--user-site", "user_site")):
         if values[name] in VIEW_FOLDERS:
             return option
+    # The scratch root is the PARENT of the home and of the tmp folder.  A tmp
+    # that is the workspace, or stands above it, would show the workspace a
+    # second time, with a ``.git`` that can be written.
+    for option, name in (("--tmp", "tmp"), ("--home", "home")):
+        if not _below(values[name], values["scratch_root"]):
+            return option
+    for name in ("tmp", "home"):
+        if values["workspace"] == values[name] or _below(values["workspace"], values[name]):
+            return "--workspace"
+    if values["tmp"] == values["home"] or _below(values["home"], values["tmp"]) or _below(values["tmp"], values["home"]):
+        return "--home"
     return None
+
+
+def _below(path: str, folder: str) -> bool:
+    """True when ``path`` lies below ``folder``; both are in their normal form."""
+
+    return path.startswith(folder.rstrip("/") + "/")
 
 
 def parse_args(argv: list[str]) -> Args | None:
