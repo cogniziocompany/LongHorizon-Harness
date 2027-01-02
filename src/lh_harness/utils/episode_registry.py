@@ -577,36 +577,6 @@ def _read_process(pid: int | str) -> _Process | None:
     return _Process(int(pid), int(fields[1]), int(fields[2]), int(fields[3]), fields[19], fields[0] in ("Z", "X"))
 
 
-def _process_of(pid: int) -> _Process:
-    """The process of that pid, for the signal line.
-
-    The kernel's list of a cgroup gives NUMBERS.  A number alone is not
-    enough to signal: the signal line re-proves the process by its start
-    ticks, and those come from ``/proc``.  A pid that is gone by the time
-    it is read has no start ticks and is therefore never signalled.
-    """
-    now = _read_process(pid)
-    if now is None:
-        raise _ScanError(f"a member of the run's cgroup could not be read ({pid})")
-    return now
-
-
-def _is_alive(pid: int) -> bool:
-    """Whether a pid is a process that is still running.
-
-    A ZOMBIE is not alive: it has ended and only its exit status is left.
-    A pid that is gone, or whose entry is unreadable, is not alive either.
-    """
-    try:
-        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-    except (FileNotFoundError, ProcessLookupError, OSError):
-        return False
-    fields = raw[raw.rfind(")") + 2 :].split()
-    if not fields:
-        return False
-    return fields[0] not in ("Z", "X")
-
-
 def _scan() -> dict[int, _Process]:
     """Every process, zombies included.  NOT one moment: it is read one by one."""
     try:
@@ -839,38 +809,36 @@ def _cgroup_empty(path: str) -> bool:
 
 
 def _end_cgroup(
-    record: dict[str, Any],
-    path: str,
-    members: list[_Process],
-    grace_seconds: float,
-    timeout_seconds: float,
+    record: dict[str, Any], path: str, grace_seconds: float, timeout_seconds: float
 ) -> str:
-    """End the members of the run's cgroup by EXACT pid, and read back.
+    """End everybody in the run's cgroup by EXACT pid, and read back.
 
-    The end is: SIGTERM to those exact pids, wait ``grace_seconds``, SIGKILL
-    to those exact pids, and then read the kernel's own ``cgroup.procs``
-    again until it is EMPTY.  Empty: ``ended``.  Not empty when the timeout
-    is over: ``survived``, and the record stays open.
+    ``cgroup.procs`` is read AGAIN on every pass, so a process forked behind
+    an earlier reading is seen and ended too.  Each member gets ONE SIGTERM
+    when it is first seen; once ``grace_seconds`` are over, whoever is still
+    listed gets SIGKILL on every pass.  Empty: ``ended``.  Not empty when the
+    timeout is over: ``survived``, and the record stays open.
 
-    The members are the ones the KERNEL listed, and each one is re-proved
-    by :func:`_still_there` at the moment the signal is sent, so a pid that
-    was given out to another process is never signalled.
+    Each member is re-proved by :func:`_still_there` at the moment the signal
+    is sent, so a pid given out to another process is never signalled.
     """
     start = time.monotonic()
-    signalled_term = False
-    signalled_kill = False
+    asked: set[tuple[int, str]] = set()
     while True:
         if _cgroup_empty(path):
             return "ended"
         elapsed = time.monotonic() - start
         if elapsed >= timeout_seconds:
             return "survived"
-        if not signalled_term:
-            _signal(record, members, signal.SIGTERM)
-            signalled_term = True
-        elif elapsed >= grace_seconds and not signalled_kill:
+        pids = _cgroup_procs_now(path) or []
+        if os.getpid() in pids:
+            raise _ScanError("the service itself is in the run's cgroup")
+        members = [now for now in map(_read_process, pids) if now is not None]
+        if elapsed >= grace_seconds:
             _signal(record, members, signal.SIGKILL)
-            signalled_kill = True
+        else:
+            _signal(record, [m for m in members if (m.pid, m.start_ticks) not in asked], signal.SIGTERM)
+            asked.update((m.pid, m.start_ticks) for m in members)
         time.sleep(0.02)
 
 
@@ -962,13 +930,7 @@ def _settle_one(
                 # own list: a member of the cgroup is ended even when it is
                 # in no recorded group, and the run is over only when the
                 # cgroup holds nobody.
-                outcome = _end_cgroup(
-                    record,
-                    cgroup,
-                    [_process_of(pid) for pid in members],
-                    grace_seconds,
-                    timeout_seconds,
-                )
+                outcome = _end_cgroup(record, cgroup, grace_seconds, timeout_seconds)
             else:
                 outcome = _survey(record)[0]
                 if outcome == "proven":
