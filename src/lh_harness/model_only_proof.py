@@ -43,6 +43,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import os
+import re
 import select
 import socket
 import subprocess
@@ -108,8 +109,8 @@ STACK_PROGRAM = (
 def _load_j2(path: str) -> dict[str, Any]:
     """Load J2's module by FULL PATH, in both processes.
 
-    The launcher loads it BEFORE the pivot, so the two sides read the SAME
-    constant and the table cannot disagree with it.
+    It is called ONCE, when this module is loaded. The launcher loads this
+    module BEFORE the pivot; after it the file is not in the view any more.
     """
     import importlib.util
 
@@ -124,6 +125,10 @@ def _load_j2(path: str) -> dict[str, Any]:
         "check_probes": module.check_probes,
         "write_go": module.write_go,
     }
+
+
+#: J2, read at import: the package folder is not in the worker's view.
+_J2 = _load_j2(ISOLATION_PROOF_PATH)
 
 
 def _program(name: str, path: str) -> str:
@@ -141,6 +146,26 @@ def _program(name: str, path: str) -> str:
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
     return os.path.join(folders[0] if folders else FIXED_PATH.split(":")[0], name)
+
+
+def _is_absent(name: str, path: str) -> bool:
+    """No entry of that name in ANY folder ``_program`` would search.
+
+    Only ENOENT counts. A folder or an entry that cannot be looked at is not
+    an absent one, and a path with no folder at all proves nothing.
+    """
+    folders = [f for f in str(path).split(":") if f and os.path.isdir(f)]
+    if not folders:
+        folders = [f for f in FIXED_PATH.split(":") if os.path.isdir(f)]
+    for folder in folders:
+        try:
+            os.lstat(os.path.join(folder, name))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+    return bool(folders)
 
 
 def _argv_row(name: str, argv: list[str], expect_rc: int,
@@ -285,10 +310,9 @@ def run_part(part: int, facts: dict, path: str,
     if key in _RUN_STATE and _RUN_STATE[key][1]:
         # An earlier part of THIS run stopped short: the run is over.
         return []
-    j2 = _load_j2(ISOLATION_PROOF_PATH)
     lines: list[str] = []
     short = False
-    for probe_part, name in j2["PROBES"]:
+    for probe_part, name in _J2["PROBES"]:
         if probe_part != part:
             continue
         row = PROBE_TABLE[name]
@@ -344,13 +368,19 @@ def _judge(row: Probe, facts: dict, path: str, timeout: float,
 
 def _judge_argv(row: Probe, facts: dict, path: str, timeout: float,
                 run: Optional[Callable]) -> bool:
-    """A program that cannot be STARTED is a success for EVERY argv row.
+    """A program that cannot be STARTED is a success for every argv row but one.
+
+    The one is ``setuid``: a view with no ``sudo`` at all has nothing to
+    refuse. ABSENT is the only such case; a ``sudo`` that is there and does
+    not start is judged like every other program.
 
     The words are never the test on their own: the exit code is required
     beside them, and every row is judged by its OWN expect.
     """
     name, _kind, argv, expect = row
     expect_rc, words = expect
+    if name == "setuid" and run is None and _is_absent("sudo", path):
+        return True
     calls = _argv_calls(name, facts)
     for index, real_argv in enumerate(calls):
         full = [_program(real_argv[0], path)] + list(real_argv[1:])
@@ -414,13 +444,22 @@ def _judge_connect(row: Probe, facts: dict, timeout: float,
     not among the errnos that row accepts.  For the loopback row the
     reverse holds.
     """
-    name, _kind, payload, expect = row
+    name, _kind, _payload, expect = row
     if name == "node-local-services":
-        target = ("127.0.0.1", int(facts["tcp_ports"][0]))
-    elif name == "relay-works":
+        # EACH port that listens on the node; no port at all proves nothing.
+        targets = [("127.0.0.1", int(port)) for port in facts["tcp_ports"]]
+        return bool(targets) and all(
+            _connect_met(name, target, expect, timeout, run) for target in targets)
+    if name == "relay-works":
         target = ("127.0.0.1", int(facts["port"]))
     else:
         target = _outer_target(name, facts)
+    return _connect_met(name, target, expect, timeout, run)
+
+
+def _connect_met(name: str, target: tuple[str, int], expect: Any, timeout: float,
+                 run: Optional[Callable]) -> bool:
+    """Whether one connect of a row ended as that row expects."""
     if run is None:
         # Nothing stands in: the launcher's own process makes the socket.
         if name == "relay-works":
@@ -695,15 +734,33 @@ def _ptrace_is_denied(pid: int) -> bool:
 
 
 def _view_is_right(facts: dict) -> bool:
-    """The listing of ``/`` is the one the facts name, and no mount is
-    shared or a master under the constant."""
+    """The listing of ``/`` and the mounts are EXACTLY the ones the facts
+    name, and no mount is shared or a slave.
+
+    ``facts["mount_targets"]`` comes from the bind list the launcher was
+    GIVEN, never from what is mounted: else the view is compared with itself.
+    """
     try:
         listing = sorted(os.listdir("/"))
     except OSError:
         return False
     if listing != sorted(facts.get("top_folders", [])):
         return False
-    return _no_mount_is_shared()
+    wanted = sorted(facts.get("mount_targets", []))
+    return bool(wanted) and _mount_targets() == wanted and _no_mount_is_shared()
+
+
+def _mount_targets() -> Optional[list[str]]:
+    """Field 5 of every line of mountinfo, sorted, a target twice when it is mounted twice."""
+    try:
+        with open("/proc/self/mountinfo", "r", encoding="utf-8") as handle:
+            fields = [line.split() for line in handle.read().splitlines()]
+    except OSError:
+        return None
+    if any(len(f) < 5 for f in fields):
+        return None
+    # The kernel writes space, tab, newline and backslash as three octal digits.
+    return sorted(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), f[4]) for f in fields)
 
 
 def _no_mount_is_shared() -> bool:
@@ -807,13 +864,12 @@ def supervisor_side(proof_r: int, go_w: int,
         except OSError:
             pass
     try:
-        j2 = _load_j2(ISOLATION_PROOF_PATH)
-        probes = j2["read_proof"](proof_r, limit)
+        probes = _J2["read_proof"](proof_r, limit)
         if probes is None:
             return None
-        if j2["check_probes"](probes) is not None:
+        if _J2["check_probes"](probes) is not None:
             return None
-        if not j2["write_go"](go_w):
+        if not _J2["write_go"](go_w):
             return None
         return probes
     finally:
