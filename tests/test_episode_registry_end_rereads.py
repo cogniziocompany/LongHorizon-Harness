@@ -17,6 +17,7 @@ class Kernel:
 
     def __init__(self, monkeypatch, pids, deadly=(signal.SIGTERM, signal.SIGKILL), on_signal=None):
         self.pids, self.sent, self.deadly, self.on_signal = list(pids), [], deadly, on_signal
+        self.below = False
         sample = reg._read_process(os.getpid())
         monkeypatch.setattr(reg, "_cgroup_procs_now", lambda path: list(self.pids))
         monkeypatch.setattr(
@@ -24,6 +25,7 @@ class Kernel:
             lambda pid: type(sample)(**{**sample.__dict__, "pid": pid, "start_ticks": str(pid)}) if pid in self.pids else None,
         )
         monkeypatch.setattr(reg, "_signal", self.signal)
+        monkeypatch.setattr(reg, "_cgroup_children", lambda path: self.below)
 
     def signal(self, record, members, number):
         for member in list(members):
@@ -70,3 +72,42 @@ def test_the_service_itself_is_never_signalled(monkeypatch):
     with pytest.raises(reg._ScanError):
         end()
     assert kernel.sent == []
+
+
+def test_a_member_that_hides_in_a_child_cgroup_is_never_called_ended(monkeypatch):
+    def hide(kernel, pid, number):
+        kernel.pids.remove(pid)  # it left the list by moving down, it still lives
+        kernel.below = True
+
+    kernel = Kernel(monkeypatch, [1001], deadly=(), on_signal=hide)
+    with pytest.raises(reg._ScanError):
+        end()
+
+
+@pytest.mark.parametrize("below, doubt", [(False, None), (True, "refused"), (None, "unreadable")])
+def test_a_cgroup_below_is_a_doubt_before_any_signal(monkeypatch, tmp_path, below, doubt):
+    from lh_harness import worker_isolation
+
+    run = tmp_path / "base" / "run"
+    run.mkdir(parents=True)
+    (run / "cgroup.subtree_control").write_text("")
+    monkeypatch.setattr(reg, "_cgroup_root", lambda: str(tmp_path))
+    monkeypatch.setattr(worker_isolation, "_worker_cgroup_base", lambda: "/base")
+    monkeypatch.setattr(reg, "_cgroup_children", lambda path: below)
+
+    class Reading:
+        def members(self, path):
+            return []
+
+    assert reg._cgroup_doubt({}, PATH, set(), Reading())[0] == doubt
+
+
+def test_the_children_are_read_from_the_folder(monkeypatch, tmp_path):
+    monkeypatch.setattr(reg, "_cgroup_root", lambda: str(tmp_path))
+    run = tmp_path / "base" / "run"
+    assert reg._cgroup_children(PATH) is None
+    run.mkdir(parents=True)
+    (run / "cgroup.procs").write_text("")
+    assert reg._cgroup_children(PATH) is False
+    (run / "deeper").mkdir()
+    assert reg._cgroup_children(PATH) is True

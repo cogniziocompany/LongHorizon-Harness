@@ -200,6 +200,18 @@ def _read_cgroup_procs(path: str) -> list[int] | None:
     return pids
 
 
+def _cgroup_children(path: str) -> bool | None:
+    """Whether the cgroup has a cgroup of its own below it; None when unreadable.
+
+    The kernel lists a member only in the ONE cgroup it sits in.  Somebody in
+    a child cgroup is therefore missing in the ``cgroup.procs`` of its parent.
+    """
+    try:
+        return any(entry.is_dir() for entry in (Path(_cgroup_root()) / path.strip("/")).iterdir())
+    except OSError:
+        return None
+
+
 def _cgroup_procs(path: str) -> list[int] | None:
     """The ENUMERATION reader: the members of that cgroup for the settle.
 
@@ -238,8 +250,8 @@ def _cgroup_doubt(
       named by NO record of ANOTHER run -- else ``refused``;
     * (b) ``cgroup.procs`` is readable and every member's own
       ``/proc/<pid>/cgroup`` names that same path -- else ``unreadable``;
-    * (c) the run cgroup's ``cgroup.subtree_control`` is EMPTY -- else
-      ``refused``: somebody inside could delegate downward;
+    * (c) the run cgroup's ``cgroup.subtree_control`` is EMPTY and it has NO
+      cgroup below it -- else ``refused``: a member there is in no list read here;
     * (d) the service's own pid is NOT in that ``cgroup.procs`` -- else
       ``refused``: the settle would be ending itself.
 
@@ -275,6 +287,12 @@ def _cgroup_doubt(
     except OSError:
         return "unreadable", []
     if enabled:
+        return "refused", []
+    below = _cgroup_children(path)
+    if below is None:
+        return "unreadable", []
+    if below:
+        # Its members are not in the list above, so the list is not everybody.
         return "refused", []
     if os.getpid() in pids:
         return "refused", []
@@ -805,7 +823,8 @@ def _cgroup_empty(path: str) -> bool:
     if previous:
         return False
     current = _cgroup_procs_now(path)
-    return current is not None and current == previous
+    # Nobody listed is not nobody there: a child cgroup hides its own members.
+    return current is not None and current == previous and _cgroup_children(path) is False
 
 
 def _end_cgroup(
@@ -833,6 +852,8 @@ def _end_cgroup(
         pids = _cgroup_procs_now(path) or []
         if os.getpid() in pids:
             raise _ScanError("the service itself is in the run's cgroup")
+        if _cgroup_children(path) is not False:
+            raise _ScanError("the run's cgroup has a cgroup below it, its list is not everybody")
         members = [now for now in map(_read_process, pids) if now is not None]
         if elapsed >= grace_seconds:
             _signal(record, members, signal.SIGKILL)
