@@ -147,32 +147,28 @@ def write_go(fd: int) -> bool:
     """Write "go" into a pipe; True when it went out, False when it did not.
 
     A reader that is gone is not an error here: the call returns False
-    and never raises, and the process is never killed by SIGPIPE.  The
-    descriptor is never closed.
+    and never raises.  SIGPIPE is held back for the calling thread only,
+    so the process survives in any thread and with any disposition, and
+    the disposition itself is never touched.  The descriptor is never
+    closed.
     """
-    previous = None
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGPIPE})
     try:
-        previous = signal.signal(signal.SIGPIPE, signal.SIG_IGN)
-    except (AttributeError, ValueError, OSError):
-        previous = None
-    try:
+        pending = signal.SIGPIPE in signal.sigpending()
         written = 0
         while written < len(GO):
             try:
                 written += os.write(fd, GO[written:])
-            except BrokenPipeError:
-                return False
             except OSError as exc:
+                if exc.errno == errno.EPIPE and not pending:
+                    # Ours, sent to this thread: taken here, before the mask goes back.
+                    signal.sigtimedwait({signal.SIGPIPE}, 0)
                 if exc.errno in (errno.EPIPE, errno.EBADF, errno.ECONNRESET):
                     return False
                 raise
         return True
     finally:
-        if previous is not None:
-            try:
-                signal.signal(signal.SIGPIPE, previous)
-            except (ValueError, OSError):
-                pass
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
 def check_probes(probes: Optional[Probes]) -> Optional[str]:

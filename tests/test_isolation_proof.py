@@ -27,6 +27,8 @@ import os
 import resource
 import select
 import signal
+import subprocess
+import sys
 import threading
 import time
 
@@ -461,18 +463,42 @@ def test_write_go_returns_false_when_the_reader_is_gone() -> None:
         os.close(write_fd)
 
 
-def test_write_go_survives_a_closed_reader_without_a_sigpipe_death() -> None:
-    read_fd, write_fd = os.pipe()
-    os.close(read_fd)
-    previous = signal.getsignal(signal.SIGPIPE)
-    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
-    try:
-        assert write_go(write_fd) is False
-        # Still alive: the write must not have killed the process.
-        assert write_go(write_fd) is False
-    finally:
-        signal.signal(signal.SIGPIPE, previous)
-        os.close(write_fd)
+_WRITE_GO_CHILD = """
+import os, signal, sys, threading
+sys.path.insert(0, sys.argv[1])
+from lh_harness.isolation_proof import write_go
+
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+reader, writer = os.pipe()
+os.close(reader)
+answers = []
+
+
+def call():
+    answers.append(write_go(writer))
+    answers.append(signal.SIGPIPE in signal.pthread_sigmask(signal.SIG_BLOCK, ()))
+    answers.append(signal.SIGPIPE in signal.sigpending())
+
+
+if sys.argv[2] == "thread":
+    worker = threading.Thread(target=call)
+    worker.start()
+    worker.join()
+else:
+    call()
+print(answers, signal.getsignal(signal.SIGPIPE) is signal.SIG_DFL)
+"""
+
+
+@pytest.mark.parametrize("where", ["main", "thread"])
+def test_write_go_survives_a_closed_reader_when_sigpipe_would_kill(where: str) -> None:
+    source = os.path.dirname(os.path.dirname(os.path.abspath(sys.modules[write_go.__module__].__file__)))
+    done = subprocess.run(
+        [sys.executable, "-c", _WRITE_GO_CHILD, source, where], capture_output=True, text=True, timeout=30
+    )
+    assert done.returncode == 0, (done.returncode, done.stderr[-300:])
+    # False, then: not blocked any more, nothing left behind, the disposition as it was.
+    assert done.stdout.strip() == "[False, False, False] True"
 
 
 def test_write_go_does_not_close_the_descriptor() -> None:
