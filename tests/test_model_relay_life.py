@@ -874,6 +874,22 @@ def test_only_equal_ticks_and_an_equal_boot_are_signalled(wrong: dict, with_proc
         proc.wait(timeout=10)
 
 
+@pytest.mark.parametrize("pid", [None, 0, -1, True, "12", 1.5])
+def test_a_record_without_a_real_pid_is_dead_and_not_ours(monkeypatch, pid: object):
+    monkeypatch.setattr(life.os, "pidfd_open", lambda *_: pytest.fail("a pid was opened"))
+    handle = life.RelayHandle(pid=pid, start_ticks="1", boot_id="b", process=None, socket_path="", run_dir="")  # type: ignore[arg-type]
+    assert life.relay_alive(handle) is False
+    assert life.stop_relay(handle) == life.NOT_OURS
+
+
+def test_a_gone_pid_without_ticks_is_ended():
+    proc = _sleeper("pass")
+    proc.wait(timeout=10)
+    handle = _handle_of(proc, start_ticks=None)
+    assert life.relay_alive(handle) is False
+    assert life.stop_relay(handle) == life.ENDED
+
+
 @pytest.mark.parametrize("unknown", ["_start_ticks", "_boot_id"])
 def test_two_unknown_values_are_not_an_equal_pair(monkeypatch, unknown: str):
     proc = _sleeper()

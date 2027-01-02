@@ -359,9 +359,14 @@ def _stat_state(pid: int) -> str | None:
 
 def _is_ours(handle: RelayHandle) -> bool:
     """True when the pid is, NOW, the process of this handle: start ticks AND boot id, both known and both equal."""
-    if handle.start_ticks is None or handle.boot_id is None:
+    if not _is_pid(handle.pid) or handle.start_ticks is None or handle.boot_id is None:
         return False
     return _start_ticks(handle.pid) == handle.start_ticks and _boot_id() == handle.boot_id
+
+
+def _is_pid(pid: Any) -> bool:
+    """A record of an earlier supervisor may hold none, or anything; 0 and below mean a whole group to a signal."""
+    return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
 
 
 def _gone(pid: int) -> bool:
@@ -378,7 +383,7 @@ def relay_alive(handle: RelayHandle) -> bool:
     """
     if handle.process is not None and handle.process.poll() is not None:
         return False
-    return not _gone(handle.pid) and _is_ours(handle)
+    return _is_ours(handle) and not _gone(handle.pid)
 
 
 # ---------------------------------------------------------------- stop
@@ -393,6 +398,8 @@ def stop_relay(handle: RelayHandle, wait: float = 5.0) -> int | str:
     process of this handle: then nothing is signalled and nothing is removed.
     """
     process = handle.process
+    if not _is_pid(handle.pid):
+        return NOT_OURS
     if process is not None and process.poll() is not None:
         answer: int | str = process.returncode
     elif process is None and _gone(handle.pid):
