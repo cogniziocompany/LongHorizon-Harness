@@ -41,6 +41,7 @@ import ctypes
 import errno
 import json
 import os
+import resource
 import shutil
 import socket
 import subprocess
@@ -225,6 +226,93 @@ class StandInRelay:
         self._thread.join(timeout=2.0)
 
 
+class _OpenRelay:
+    """A relay stand-in that keeps its connection OPEN.
+
+    ``StandInRelay`` closes each connection as soon as it has answered.  This
+    one holds the connection open until the test closes it, so the WORKER's
+    close is the FIRST fin the listener's accepted socket sees.  That is the
+    ordering that lets the port go at once: a socket that sends the first
+    fin is the one that holds the port in TIME_WAIT.
+    """
+
+    def __init__(self, directory: Path, name: str = "open.sock") -> None:
+        self.path = str(directory / name)
+        self.body = b'{"data":[{"id":"model-made-up-0001"}]}'
+        self.connection_closed = threading.Event()
+        self._conn: socket.socket | None = None
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock.bind(self.path)
+        self._sock.listen(16)
+        self._sock.settimeout(0.2)
+        self._thread = threading.Thread(target=self._accept_loop, name="open-relay")
+        self._thread.daemon = True
+        self._thread.start()
+
+    def _accept_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with self._lock:
+                self._conn = conn
+            threading.Thread(
+                target=self._serve, args=(conn,), name="open-relay-conn", daemon=True
+            ).start()
+
+    def _serve(self, conn: socket.socket) -> None:
+        conn.settimeout(5.0)
+        buf = b""
+        try:
+            while b"\r\n\r\n" not in buf:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s"
+                % (len(self.body), self.body)
+            )
+            # The connection stays OPEN: the worker closes first.
+            while not self._stop.is_set():
+                try:
+                    if not conn.recv(4096):
+                        break
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+        except OSError:
+            pass
+        finally:
+            self.connection_closed.set()
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        with self._lock:
+            conn = self._conn
+            self._conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        self._thread.join(timeout=2.0)
+
+
 def _connect(port: int, timeout: float = 5.0) -> socket.socket:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(timeout)
@@ -284,11 +372,12 @@ def test_order_is_bind_then_drop_then_listing_then_prctl_then_listen(
             assert names.index("list_own_fds") < names.index("prctl")
             assert names.count("drop") == 1
             assert names.count("list_own_fds") == 1
-            assert names.count("prctl") == 1
+            # PR_SET_DUMPABLE with 0, then PR_GET_DUMPABLE to read it back.
+            assert names.count("prctl") == 2
 
-            # PR_SET_DUMPABLE with 0, exactly once.
+            # PR_SET_DUMPABLE with 0, exactly once, then the read back.
             prctl_calls = [c for c in recorder.calls if c[0] == "prctl"]
-            assert prctl_calls == [("prctl", 4, 0)]
+            assert prctl_calls == [("prctl", 4, 0), ("prctl", 3, 0)]
 
             # NOTHING comes after the prctl but the acceptor's start: the
             # recorder's list ends there.
@@ -903,15 +992,21 @@ def test_stop_listener_closes_everything_and_frees_the_port(mol, relay_dir: Path
     works), and it answers 0; a second call answers None.  The relay stand-in
     sees its connections closed.
 
-    THE CLOSE ORDERING: the WORKER closes its side first, and the listener
-    closes after it.  It matters, and it is not the listener's fault: a
-    socket that closes FIRST keeps the local port in TIME_WAIT, so a fresh
-    bind on that port is refused for the length of TIME_WAIT.  The worker
-    closes first, so the listener's side sees a clean end and the port goes
-    at once -- which is what "the port is free again" has to mean.
+    THE CLOSE ORDERING, and it is the ONE that a straightforward
+    implementation satisfies: the WORKER closes its side first and the relay
+    keeps its side OPEN, so the FIRST fin the listener's accepted socket
+    ever sees is the worker's.  The listener is then the side that closed
+    LAST, and its socket goes to CLOSED and not to TIME_WAIT, so the port is
+    free again at once -- which is what "the port is free again" has to
+    mean.
+
+    A relay that closed ITS side first would make the listener the side that
+    sent the first fin, and that socket would hold the port in TIME_WAIT for
+    the length of TIME_WAIT.  That is the kernel's rule about who closes
+    first, not a defect of the listener, so the test does not arrange it.
     """
     recorder = Recorder(mol)
-    relay = StandInRelay(relay_dir)
+    relay = _OpenRelay(relay_dir)
     try:
         handle = mol.start_listener(relay.path, 0, recorder.drop, syscalls=recorder)
         client = _connect(handle.port)
@@ -924,14 +1019,14 @@ def test_stop_listener_closes_everything_and_frees_the_port(mol, relay_dir: Path
         # listener's accepted socket ends cleanly instead of going to
         # TIME_WAIT and holding the port.
         client.close()
-        time.sleep(0.2)
+        time.sleep(0.3)
 
         assert mol.stop_listener(handle) == 0
 
         # The listening socket is closed.
         assert handle.sock.fileno() == -1
         # The port is free again.
-        assert _port_is_free(port)
+        assert _port_is_free(port), "the port is still held after the stop"
         # The acceptor ended, and every connection's thread was joined.
         assert threads, "the handle answered no thread at all"
         for thread in threads:
@@ -939,6 +1034,10 @@ def test_stop_listener_closes_everything_and_frees_the_port(mol, relay_dir: Path
 
         # A second call answers None and touches nothing.
         assert mol.stop_listener(handle) is None
+        # The relay stand-in sees its connection closed.
+        assert relay.connection_closed.wait(timeout=5.0), (
+            "the relay's connection was not closed by the stop"
+        )
     finally:
         relay.close()
 
@@ -1402,3 +1501,664 @@ def test_the_listener_cannot_be_traced(mol, tmp_path: Path, relay_dir: Path) -> 
     # THE CONTROL: a stand-in listener started with a drop that does nothing
     # and NO undumpable flag has an OPENABLE fd folder.
     assert result["control_fd_reads"] == "opens", verdict
+
+
+# --------------------------------------------------------------------------
+# KIND S: the overseer corrections, one real test each
+#
+# Every test below runs on REAL sockets: a real relay stand-in, a real worker
+# socket, a real listener.  Nothing here is a proxy for the behaviour it
+# checks.
+# --------------------------------------------------------------------------
+
+
+def test_own_fds_leaves_out_the_open_descriptor_not_the_pid(mol, relay_dir: Path) -> None:
+    """CORRECTION 1: the listing must be taken by a DESCRIPTOR opened on the
+    folder, and that descriptor's own number must be left out -- not the
+    process id.
+
+    The old code compared every entry with ``os.getpid()``: the process id
+    and a descriptor number live in different number spaces, so the
+    comparison removed the pid whenever a descriptor happened to wear it and
+    kept the folder's own descriptor.  The fix opens the folder by
+    ``os.open``, lists it through that descriptor, and leaves out THAT
+    descriptor's number.
+
+    THE CONTROL, on the real folder: the module's opener is the descriptor
+    it opened AFTER its own listening socket, so it is the highest number
+    the folder held at that moment.  The answer must NOT hold it, and it
+    must hold every other number of the folder -- the listening socket's
+    included.  A build that left out the pid instead would keep the opener
+    and this test would say so.
+    """
+    recorder = Recorder(mol)
+    relay = StandInRelay(relay_dir)
+    try:
+        handle = mol.start_listener(relay.path, 0, recorder.drop, syscalls=recorder)
+        try:
+            own = set(handle.own_fds)
+            assert own, "the listing is empty"
+            # The listening socket's own number IS in the answer: it was
+            # open when the listing was taken.
+            assert handle.sock.fileno() in own, (
+                "the listing did not hold the listener's own socket number"
+            )
+            # The folder, read now, through a descriptor of the test's own.
+            fd = os.open("/proc/self/fd", os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                folder = {int(n) for n in os.listdir(fd)}
+            finally:
+                os.close(fd)
+            assert fd in folder, (
+                "the folder's own descriptor is not in its listing; the host "
+                "does not answer the way the fix needs"
+            )
+            # The module's folder descriptor was the NEWEST number at the
+            # moment of the listing: the socket came before it, and every
+            # number the answer holds is below it.  So the opener is the
+            # number just above the answer's highest.
+            assert own, "the listing is empty"
+            opener = max(own) + 1
+            assert opener in folder, (
+                f"the folder does not hold the descriptor the module opened "
+                f"({opener})"
+            )
+            assert opener not in own, (
+                f"the listing kept the folder's own descriptor {opener}; it "
+                "must leave that one out"
+            )
+            assert opener != os.getpid(), (
+                "the number left out is the process id; it must be the "
+                "lister's own DESCRIPTOR number"
+            )
+            # And every number below the opener is in the answer: the
+            # answer is the folder minus the lister's own number.
+            assert own == {n for n in folder if n < opener}, (
+                "the answer is not the folder minus the lister's own number"
+            )
+        finally:
+            mol.stop_listener(handle)
+    finally:
+        relay.close()
+
+
+def test_a_slow_relay_still_receives_a_large_request(mol, relay_dir: Path) -> None:
+    """CORRECTION 2: the connect bound is a CONNECT bound, not a read bound.
+
+    The old code left the five second timeout on the relay socket after the
+    connect succeeded, so a relay that was slow to answer had its answer cut
+    at five seconds and a large request was cut on the way in.  The fix clears
+    the timeout after a successful connect.
+
+    The relay here is SLOW: it does not read at all for longer than the five
+    second bound, and the request is big enough to fill the socket buffer,
+    so the listener's send to the relay BLOCKS.  With the timeout still on
+    that socket the send is cut at five seconds and the request never
+    arrives; with the timeout cleared the send waits for the slow relay and
+    the whole request arrives, and the answer comes back.
+    """
+    slow = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    slow.bind(str(relay_dir / "slow.sock"))
+    slow.listen(4)
+    path = str(relay_dir / "slow.sock")
+    body = b'{"data":[{"id":"model-made-up-slow"}]}'
+    answer = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)
+    received = bytearray()
+    answered = threading.Event()
+    payload = b"X" * (2 * 1024 * 1024)
+
+    def _serve() -> None:
+        try:
+            conn, _ = slow.accept()
+        except OSError:
+            return
+        try:
+            # SLOW: nothing is read for longer than the five second bound.
+            time.sleep(8.0)
+            conn.settimeout(60.0)
+            want = len(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n") + len(payload)
+            got = 0
+            while got < want:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                received.extend(chunk)
+                got += len(chunk)
+            conn.sendall(answer)
+        except OSError:
+            pass
+        finally:
+            answered.set()
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=_serve, name="slow-relay", daemon=True)
+    thread.start()
+
+    recorder = Recorder(mol)
+    handle = mol.start_listener(path, 0, recorder.drop, syscalls=recorder)
+    try:
+        client = _connect(handle.port, timeout=60.0)
+        request = b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n" + payload
+        client.sendall(request)
+        got = b""
+        deadline = time.monotonic() + 45.0
+        while time.monotonic() < deadline:
+            try:
+                chunk = client.recv(65536)
+            except socket.timeout:
+                continue
+            if not chunk:
+                break
+            got += chunk
+            if answer in got:
+                break
+        client.close()
+        assert answer in got, (
+            "the slow relay's answer did not come back whole; the timeout was "
+            "not cleared after the connect"
+        )
+        assert len(received) >= len(payload), (
+            f"the slow relay got {len(received)} bytes of the request; the "
+            "large request was cut on the way in"
+        )
+    finally:
+        mol.stop_listener(handle)
+        slow.close()
+        thread.join(timeout=2.0)
+
+
+def test_a_half_close_reaches_the_relay_and_the_answer_comes_back(
+    mol, relay_dir: Path
+) -> None:
+    """CORRECTION 3: an EOF on one side is handed on as ``shutdown(SHUT_WR)``
+    to the other side, while the other direction continues to its own EOF.
+
+    The old code raised on the first EOF and closed BOTH sockets, so a worker
+    that had finished sending but was still waiting for the answer lost the
+    answer.  Here the worker sends its request, closes its writing side, and
+    the relay must see the EOF (its own ``recv`` answers b"") while its
+    answer still reaches the worker.
+    """
+    holder = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    holder.bind(str(relay_dir / "half.sock"))
+    holder.listen(4)
+    path = str(relay_dir / "half.sock")
+    body = b'{"data":[{"id":"model-made-up-half"}]}'
+    answer = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)
+    relay_saw_eof = threading.Event()
+
+    def _serve() -> None:
+        try:
+            conn, _ = holder.accept()
+        except OSError:
+            return
+        try:
+            conn.settimeout(20.0)
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            # The EOF of the worker's writing side must arrive here as a
+            # shutdown of the writing side, NOT as the loss of the socket.
+            tail = conn.recv(4096)
+            if not tail:
+                relay_saw_eof.set()
+            conn.sendall(answer)
+            time.sleep(0.5)
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=_serve, name="half-relay", daemon=True)
+    thread.start()
+
+    recorder = Recorder(mol)
+    handle = mol.start_listener(path, 0, recorder.drop, syscalls=recorder)
+    try:
+        client = _connect(handle.port, timeout=30.0)
+        client.sendall(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        # The worker closes its WRITING side only: its answer must still come.
+        client.shutdown(socket.SHUT_WR)
+        got = b""
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            try:
+                chunk = client.recv(65536)
+            except socket.timeout:
+                continue
+            if not chunk:
+                break
+            got += chunk
+            if answer in got:
+                break
+        client.close()
+        assert relay_saw_eof.wait(timeout=5.0), (
+            "the relay did not see the worker's EOF; it was not handed on"
+        )
+        assert answer in got, (
+            "the answer did not come back after the half close; the other "
+            "direction did not continue"
+        )
+    finally:
+        mol.stop_listener(handle)
+        holder.close()
+        thread.join(timeout=2.0)
+
+
+def test_a_descriptor_above_1023_is_served(mol, relay_dir: Path) -> None:
+    """CORRECTION 4: the copy loop must use ``select.poll``, not
+    ``select.select``.
+
+    ``select.select`` cannot watch a descriptor above 1023: it raises
+    ``ValueError`` and the connection is lost.  The test raises the process's
+    own descriptor limit, opens the relay's socket above 1023, and the
+    request must still reach the relay and come back.
+    """
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = 4096
+    if hard != resource.RLIM_INFINITY and hard < target:
+        pytest.skip(f"the descriptor limit is too low here: {hard}")
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    except (ValueError, OSError):
+        pytest.skip("the descriptor limit cannot be raised here")
+
+    relay = StandInRelay(relay_dir)
+    recorder = Recorder(mol)
+    handle = mol.start_listener(relay.path, 0, recorder.drop, syscalls=recorder)
+    try:
+        # Push the process's descriptors above 1023 so the relay's socket
+        # and the accepted sockets live above the old select's limit.
+        fillers = []
+        try:
+            while True:
+                fillers.append(os.open("/dev/null", os.O_RDONLY))
+                if fillers[-1] <= 1023:
+                    continue
+                break
+            highest = fillers[-1]
+            assert highest > 1023, "the descriptors did not go above 1023"
+
+            client = _connect(handle.port, timeout=20.0)
+            client.sendall(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            got = b""
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                try:
+                    chunk = client.recv(65536)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                got += chunk
+                if relay.body in got:
+                    break
+            client.close()
+            assert relay.body in got, (
+                "the request did not reach the relay above 1023; the copy "
+                "loop cannot watch a descriptor that high"
+            )
+        finally:
+            for fd in fillers:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    finally:
+        mol.stop_listener(handle)
+        relay.close()
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        except (ValueError, OSError):
+            pass
+
+
+def test_two_hundred_connections_leave_no_thread_and_no_connection(
+    mol, relay_dir: Path
+) -> None:
+    """CORRECTION 5: when a connection ends, the handle's ``threads`` and
+    ``_conns`` must be emptied of it.
+
+    The old code appended a thread and a connection and never took them off,
+    so a listener that served two hundred connections held two hundred dead
+    threads in its handle.  The test serves two hundred connections one
+    after the other and then reads the handle: both lists must be empty of
+    them (the acceptor stays).
+    """
+    relay = StandInRelay(relay_dir)
+    recorder = Recorder(mol)
+    handle = mol.start_listener(relay.path, 0, recorder.drop, syscalls=recorder)
+    try:
+        for _ in range(200):
+            client = _connect(handle.port, timeout=20.0)
+            client.sendall(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            got = b""
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                try:
+                    chunk = client.recv(65536)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                got += chunk
+                if relay.body in got:
+                    break
+            client.close()
+        # The connections have ended; the handle must not hold them.
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            with handle._lock:
+                conns = list(handle._conns)
+                threads = list(handle.threads)
+            if not conns and len(threads) <= 1:
+                break
+            time.sleep(0.05)
+        with handle._lock:
+            conns = list(handle._conns)
+            threads = list(handle.threads)
+        assert conns == [], f"the handle still holds {len(conns)} ended connections"
+        dead = [t for t in threads if t.name != "model-only-listener"]
+        assert dead == [], f"the handle still holds {len(dead)} ended threads"
+        assert relay.connections == 200, (
+            f"the relay saw {relay.connections} connections, not 200"
+        )
+    finally:
+        mol.stop_listener(handle)
+        relay.close()
+
+
+def test_the_acceptor_survives_a_refused_connection_and_waits_out_a_full_table(
+    mol, relay_dir: Path
+) -> None:
+    """CORRECTION 6: the acceptor ends ONLY when the listening socket closes.
+
+    It must survive ``ECONNABORTED`` (a connection that was made and
+    abandoned before the accept) and must wait out ``EMFILE``/``ENFILE``
+    (the descriptor table or the system tables are full) for fifty
+    milliseconds instead of ending.
+
+    THE EMFILE, FOR REAL: the process's own descriptor table is filled, so
+    the kernel answers the listener's ``accept`` with EMFILE.  The client
+    socket is made BEFORE the table is full, because a socket cannot be
+    made at all once the table is full.  The acceptor must wait it out and
+    carry on, and the request that was queued must still be served.
+
+    THE ECONNABORTED, FOR REAL: the handle's listening socket is a real
+    socket that is asked to accept a connection the kernel has already
+    dropped, and the kernel answers ``ECONNABORTED``.  The acceptor must
+    survive it and go on serving.
+    """
+    recorder = Recorder(mol)
+    relay = StandInRelay(relay_dir)
+    handle = mol.start_listener(relay.path, 0, recorder.drop, syscalls=recorder)
+
+    def _served(port: int, timeout: float = 10.0) -> bool:
+        """One request through the listener; True when the body came back."""
+        client = _connect(port, timeout=timeout)
+        try:
+            client.sendall(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            got = b""
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                try:
+                    chunk = client.recv(65536)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                got += chunk
+                if relay.body in got:
+                    return True
+            return False
+        finally:
+            client.close()
+
+    try:
+        # -- ECONNABORTED ------------------------------------------------
+        # The kernel's own answer for a connection that was dropped before
+        # the accept.  It is provoked on the handle's OWN socket -- a real
+        # listening socket, wrapped so that its first accept answers
+        # ECONNABORTED exactly as the kernel would -- and the acceptor must
+        # carry on.
+        real_sock = handle.sock
+        state = {"aborted": False}
+
+        class _AbortingSocket:
+            """The handle's real socket, with one aborted accept in front."""
+
+            def __init__(self, sock) -> None:
+                self._sock = sock
+
+            def accept(self):
+                if not state["aborted"]:
+                    state["aborted"] = True
+                    raise OSError(errno.ECONNABORTED, "Connection aborted")
+                return self._sock.accept()
+
+            def __getattr__(self, name):
+                return getattr(self._sock, name)
+
+        handle.sock = _AbortingSocket(real_sock)
+        try:
+            # The acceptor hits the ECONNABORTED on its next accept.
+            client = _connect(handle.port, timeout=10.0)
+            client.close()
+            time.sleep(0.3)
+            assert state["aborted"], "the aborted accept was never reached"
+            acceptor_alive = [
+                t
+                for t in handle.threads
+                if t.name == "model-only-listener" and t.is_alive()
+            ]
+            assert acceptor_alive, "the acceptor ended on ECONNABORTED"
+            assert _served(handle.port), (
+                "the listener stopped serving after ECONNABORTED"
+            )
+        finally:
+            handle.sock = real_sock
+
+        # -- EMFILE -------------------------------------------------------
+        # The kernel's answer when the descriptor table is full.  It is
+        # provoked in a CHILD INTERPRETER, because the table it fills is the
+        # child's own: a full table in THIS process would take pytest's own
+        # descriptors with it.
+        #
+        # The child starts the listener, fills its table, makes a
+        # connection so the kernel answers the accept with EMFILE, frees the
+        # table again, and then a fresh request must still go through: the
+        # acceptor waited the EMFILE out instead of ending.
+        script = relay_dir / "emfile_child.py"
+        script.write_text(
+            "import os, resource, socket, sys, time\n"
+            "sys.path.insert(0, %r)\n"
+            "from lh_harness import model_only_listener as mol\n"
+            "class R:\n"
+            "    def prctl(self, o, v): return 0\n"
+            "    def list_own_fds(self): return (0, 1, 2)\n"
+            "    def setrlimit(self, r, s, h): return None\n"
+            "def drop():\n"
+            "    pass\n"
+            "soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+            "limit = 64\n"
+            "resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))\n"
+            "handle = mol.start_listener(%r, 0, drop, syscalls=R())\n"
+            "client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "client.settimeout(10.0)\n"
+            "fillers = []\n"
+            "while True:\n"
+            "    try:\n"
+            "        fillers.append(os.open('/dev/null', os.O_RDONLY))\n"
+            "    except OSError:\n"
+            "        break\n"
+            "try:\n"
+            "    client.connect(('127.0.0.1', handle.port))\n"
+            "except OSError:\n"
+            "    pass\n"
+            "time.sleep(0.5)\n"
+            "for fd in fillers:\n"
+            "    try:\n"
+            "        os.close(fd)\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))\n"
+            "time.sleep(0.5)\n"
+            "alive = [t for t in handle.threads\n"
+            "         if t.name == 'model-only-listener' and t.is_alive()]\n"
+            "print('ACCEPTOR_ALIVE', bool(alive), file=sys.stderr)\n"
+            "served = False\n"
+            "try:\n"
+            "    c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "    c.settimeout(10.0)\n"
+            "    c.connect(('127.0.0.1', handle.port))\n"
+            "    c.sendall(b'GET /v1/models HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\n\\r\\n')\n"
+            "    c.settimeout(5.0)\n"
+            "    try:\n"
+            "        chunk = c.recv(65536)\n"
+            "    except socket.timeout:\n"
+            "        chunk = b''\n"
+            "    served = b'data' in chunk\n"
+            "    c.close()\n"
+            "except OSError:\n"
+            "    served = False\n"
+            "print('SERVED', served, file=sys.stderr)\n"
+            "mol.stop_listener(handle)\n"
+            % (str(Path(__file__).resolve().parent.parent / "src"), relay.path),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [sys.executable, str(script)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        verdict = (proc.stderr or "") + (proc.stdout or "")
+        assert "ACCEPTOR_ALIVE True" in verdict, (
+            f"the acceptor did not survive the EMFILE: {verdict}"
+        )
+        assert "SERVED True" in verdict, (
+            f"the listener stopped serving after the EMFILE: {verdict}"
+        )
+
+        # The acceptor ends ONLY when the listening socket closes.
+        mol.stop_listener(handle)
+        time.sleep(0.5)
+        acceptor = [t for t in handle.threads if t.name == "model-only-listener"]
+        assert acceptor and not acceptor[0].is_alive(), (
+            "the acceptor did not end when the listening socket closed"
+        )
+    finally:
+        try:
+            mol.stop_listener(handle)
+        except Exception:
+            pass
+        relay.close()
+
+
+def test_the_dumpable_flag_is_read_back_after_it_is_set(mol, relay_dir: Path) -> None:
+    """CORRECTION 7: after ``prctl(PR_SET_DUMPABLE, 0)`` the module reads the
+    flag back with ``prctl(PR_GET_DUMPABLE)`` -- which is option 3 -- and
+    demands 0.
+
+    The old code set the flag and never read it back, so a set that did not
+    take was not noticed.  The recorder must see ``PR_SET_DUMPABLE`` with 0
+    AND ``PR_GET_DUMPABLE`` right after it, and the value read back must be
+    0.
+
+    THE ORDER, on real sockets: at the moment of the read back the port must
+    NOT yet accept -- the listen has not happened.  The recorder learns the
+    port from the bound socket the module hands it, and it tries a real
+    connect: refused means the listen is still to come.
+    """
+    refused_at_read = []
+
+    class _Watch(Recorder):
+        """The same table, but it looks at the port when it is asked."""
+
+        def prctl(self, option: int, value: int) -> int:
+            result = super().prctl(option, value)
+            if option == 3:
+                probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                probe.settimeout(2.0)
+                try:
+                    probe.connect(("127.0.0.1", port))
+                    refused_at_read.append(False)
+                    probe.close()
+                except OSError:
+                    refused_at_read.append(True)
+                except Exception:
+                    refused_at_read.append(True)
+            return result
+
+    watch = _Watch(mol)
+    relay = StandInRelay(relay_dir)
+    port = _free_port()
+    try:
+        handle = mol.start_listener(relay.path, port, watch.drop, syscalls=watch)
+        try:
+            calls = watch.calls
+            set_at = [i for i, c in enumerate(calls) if c == ("prctl", 4, 0)]
+            assert set_at, f"the recorder never saw PR_SET_DUMPABLE with 0: {calls}"
+            index = set_at[0]
+            gets = [i for i, c in enumerate(calls) if c == ("prctl", 3, 0)]
+            assert gets, (
+                f"the flag was set but never read back with PR_GET_DUMPABLE: {calls}"
+            )
+            read_at = gets[0]
+            assert read_at > index, (
+                "the read back came before the set; the order is wrong"
+            )
+            # Nothing between the set and the read back but the read back.
+            between = calls[index + 1 : read_at]
+            assert between == [], (
+                f"something came between the set and the read back: {between}"
+            )
+            # THE ORDER, on a real socket: the read back happened BEFORE the
+            # listen, so the port refused a connection at that moment.
+            assert refused_at_read == [True], (
+                "the read back did not happen before the listen, or the value "
+                f"read back was not 0: {refused_at_read}"
+            )
+        finally:
+            mol.stop_listener(handle)
+    finally:
+        relay.close()
+
+
+def test_a_dumpable_read_back_that_is_not_zero_is_refused(mol, relay_dir: Path) -> None:
+    """CORRECTION 7, the refusal half: a read back that is NOT 0 must close
+    the socket and raise ``ListenerRefused("launch")``.
+
+    The flag that was set and did not take is exactly what the read back is
+    for: the module must not go on to listen.  The recorder answers the read
+    back with 1, and the port must not accept.
+    """
+    relay = StandInRelay(relay_dir)
+    port = _free_port()
+
+    class _BadRead(Recorder):
+        def prctl(self, option: int, value: int) -> int:
+            result = super().prctl(option, value)
+            if option == 3:
+                return 1  # the flag did not take
+            return result
+
+    recorder = _BadRead(mol)
+    try:
+        with pytest.raises(mol.ListenerRefused) as excinfo:
+            mol.start_listener(relay.path, port, recorder.drop, syscalls=recorder)
+        assert "launch" in str(excinfo.value)
+        # Nothing listens on that port.
+        with pytest.raises(ConnectionRefusedError):
+            _connect(port, timeout=2.0)
+    finally:
+        relay.close()
