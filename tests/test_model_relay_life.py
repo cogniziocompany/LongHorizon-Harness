@@ -839,6 +839,20 @@ def test_only_equal_ticks_and_an_equal_boot_are_signalled(wrong: dict, with_proc
 
 
 @pytest.mark.parametrize("unknown", ["_start_ticks", "_boot_id"])
+def test_two_unknown_values_are_not_an_equal_pair(monkeypatch, unknown: str):
+    proc = _sleeper()
+    try:
+        handle = _handle_of(proc, **{unknown[1:]: None})
+        monkeypatch.setattr(life, unknown, lambda *_: None)
+        assert life.relay_alive(handle) is False
+        assert life.stop_relay(handle, wait=0.3) == life.NOT_OURS
+        assert proc.poll() is None
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+@pytest.mark.parametrize("unknown", ["_start_ticks", "_boot_id"])
 def test_a_relay_that_cannot_be_told_from_another_does_not_start(monkeypatch, unknown: str):
     made: list[subprocess.Popen] = []
     real = life.subprocess.Popen
