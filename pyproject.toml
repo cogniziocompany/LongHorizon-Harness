@@ -66,4 +66,5 @@ artifacts = [
 testpaths = ["tests"]
 markers = [
     "e2e: end-to-end tests that start the full service stack",
+    "node: tests that need a node's user namespace and capability set",
 ]
