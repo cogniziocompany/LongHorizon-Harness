@@ -1515,3 +1515,58 @@ def test_bad_facts_are_refused_without_their_value(tmp_path, mola, value) -> Non
     argv = _with_facts(_full_argv(tmp_path), value)
     assert mola.refusal(argv) == "launch: --facts"
     assert mola.parse_args(argv) is None
+
+
+# --------------------------------------------------------------------------
+# The reading of 27d99958: a path that hides an overlap
+# --------------------------------------------------------------------------
+
+_PATH_OPTIONS = ["--scratch-root", "--workspace", "--tmp", "--home", "--user-site", "--relay-socket"]
+
+
+@pytest.mark.parametrize("option", _PATH_OPTIONS)
+@pytest.mark.parametrize("value", ["/s/run1/.", "//s/run1", "/s/x/../run1", "/s/run1/", "/s//run1", "/s/\0x"])
+def test_a_path_not_in_its_normal_form_is_refused(tmp_path, mola, option, value) -> None:
+    argv = _full_argv(tmp_path)
+    argv[argv.index(option) + 1] = value
+    assert mola.refusal(argv) == f"launch: {option}"
+
+
+@pytest.mark.parametrize("option", ["--workspace", "--home", "--user-site"])
+@pytest.mark.parametrize("value", ["/", "/usr", "/etc", "/tmp", "/dev", "/dev/pts", "/proc", "/run-relay", "/lib64"])
+def test_a_folder_of_the_view_is_no_argument(tmp_path, mola, option, value) -> None:
+    argv = _full_argv(tmp_path)
+    argv[argv.index(option) + 1] = value
+    assert mola.refusal(argv) == f"launch: {option}"
+
+
+@pytest.mark.parametrize("proof, go, option", [("6", "6", "--go-fd"), ("0", "3", "--proof-fd"), ("6", "2", "--go-fd"), ("06", "6", "--go-fd")])
+def test_the_two_numbers_are_two_and_above_two(tmp_path, mola, proof, go, option) -> None:
+    argv = _full_argv(tmp_path)
+    argv[argv.index("--proof-fd") + 1] = proof
+    argv[argv.index("--go-fd") + 1] = go
+    assert mola.refusal(argv) == f"launch: {option}"
+
+
+def test_a_parent_of_the_scratch_root_is_bad_too(tmp_path, mola) -> None:
+    rows = [mola.Bind("/s", "/s", mola.RW_FLAGS, "rw")]
+    assert mola.no_scratch_root(rows, "/s/run1") is True
+    assert mola.no_scratch_root(rows, "/s") is True
+    assert mola.no_scratch_root(rows, "/s2/run1") is False
+    below = [mola.Bind("/s/run1/home", "/s/run1/home", mola.RW_FLAGS, "rw")]
+    assert mola.no_scratch_root(below, "/s/run1") is False
+
+
+def test_the_same_inside_path_twice_is_named(mola) -> None:
+    rows = [mola.Bind("/a", "/x", mola.RW_FLAGS, "rw"), mola.Bind("/a", "/y", mola.RW_FLAGS, "rw")]
+    assert mola.binds_in_order(rows) == "/a twice"
+
+
+def test_a_sweep_that_can_not_read_is_heard(mola, monkeypatch) -> None:
+    def refuse(_path):
+        raise OSError("made up")
+
+    monkeypatch.setattr(mola.os, "listdir", refuse)
+    with pytest.raises(OSError):
+        mola.close_above_four()
+
