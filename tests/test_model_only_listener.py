@@ -115,6 +115,8 @@ class Recorder:
 
     def list_own_fds(self) -> tuple[int, ...]:
         self.calls.append(("list_own_fds",))
+        if callable(self._list_own_fds):
+            return tuple(self._list_own_fds())
         if self._list_own_fds is not None:
             return tuple(self._list_own_fds)
         return self.mol._real_list_own_fds()
@@ -1554,15 +1556,46 @@ def test_own_fds_leaves_out_the_open_descriptor_not_the_pid(mol, relay_dir: Path
     ``os.open``, lists it through that descriptor, and leaves out THAT
     descriptor's number.
 
-    THE CONTROL, on the real folder: the module's opener is the descriptor
-    it opened AFTER its own listening socket, so it is the highest number
-    the folder held at that moment.  The answer must NOT hold it, and it
-    must hold every other number of the folder -- the listening socket's
-    included.  A build that left out the pid instead would keep the opener
-    and this test would say so.
+    THE CONTROL, on the real folder: the module opens the folder by a
+    descriptor of its own and lists it THROUGH that descriptor.  The test
+    reads the folder AT THE MOMENT the listing is taken, from inside the
+    recorder, so the number of the module's opener is KNOWN and not
+    guessed.  The answer must NOT hold that number, and it must hold
+    every other number of the folder -- the listening socket's included.
+    A build that left out the pid instead would keep the opener, and this
+    test would say so.
     """
     recorder = Recorder(mol)
     relay = StandInRelay(relay_dir)
+    # THE FOLDER AT THE MOMENT OF THE LISTING: the recorder takes it
+    # itself, while the module's own opener is open, so the opener's
+    # number is seen and not inferred.  Guessing it as "the number above
+    # the answer's highest" would be wrong on a host that holds other
+    # descriptors, which is what a whole-suite run is.
+    seen: list[set[int]] = []
+    real_list = mol._real_list_own_fds
+
+    def listing() -> tuple[int, ...]:
+        # THE FOLDER, enumerated THROUGH a descriptor the wrapper holds
+        # open.  Enumerating through the descriptor creates no second
+        # transient one, so the folder the wrapper sees is the folder as it
+        # was -- and the module's helper then opens the folder by ITS OWN
+        # descriptor, whose number the kernel hands out as the next free
+        # one, and leaves THAT number out of its answer.  So the folder
+        # minus the module's answer is exactly the helper's own number.
+        #
+        # THE CONTROL, and it is what makes this an oracle rather than a
+        # snapshot: a build that left out the PROCESS ID instead opened no
+        # descriptor of its own, so its answer held the WHOLE folder and
+        # the difference below was EMPTY.  Here it is ONE number.
+        fd = os.open("/proc/self/fd", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            seen.append({int(n) for n in os.listdir(fd)})
+        finally:
+            os.close(fd)
+        return real_list()
+
+    recorder._list_own_fds = listing
     try:
         handle = mol.start_listener(relay.path, 0, recorder.drop, syscalls=recorder)
         try:
@@ -1573,37 +1606,25 @@ def test_own_fds_leaves_out_the_open_descriptor_not_the_pid(mol, relay_dir: Path
             assert handle.sock.fileno() in own, (
                 "the listing did not hold the listener's own socket number"
             )
-            # The folder, read now, through a descriptor of the test's own.
-            fd = os.open("/proc/self/fd", os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                folder = {int(n) for n in os.listdir(fd)}
-            finally:
-                os.close(fd)
-            assert fd in folder, (
-                "the folder's own descriptor is not in its listing; the host "
-                "does not answer the way the fix needs"
+            assert len(seen) == 1, f"the listing was taken {len(seen)} times"
+            folder = seen[0]
+            # THE ANSWER IS THE FOLDER MINUS THE LISTER'S OWN DESCRIPTOR:
+            # exactly ONE number of the folder is missing, and it is a
+            # number of the folder -- a descriptor that was OPEN when the
+            # folder was read.
+            missing = folder - own
+            assert len(missing) == 1, (
+                f"the answer left out {sorted(missing)} of the folder "
+                f"{sorted(folder)}, and it must leave out exactly ONE "
+                "number: the lister's own descriptor"
             )
-            # The module's folder descriptor was the NEWEST number at the
-            # moment of the listing: the socket came before it, and every
-            # number the answer holds is below it.  So the opener is the
-            # number just above the answer's highest.
-            assert own, "the listing is empty"
-            opener = max(own) + 1
-            assert opener in folder, (
-                f"the folder does not hold the descriptor the module opened "
-                f"({opener})"
-            )
-            assert opener not in own, (
-                f"the listing kept the folder's own descriptor {opener}; it "
-                "must leave that one out"
-            )
+            opener = missing.pop()
             assert opener != os.getpid(), (
                 "the number left out is the process id; it must be the "
                 "lister's own DESCRIPTOR number"
             )
-            # And every number below the opener is in the answer: the
-            # answer is the folder minus the lister's own number.
-            assert own == {n for n in folder if n < opener}, (
+            # And every other number of the folder IS in the answer.
+            assert own == {n for n in folder if n != opener}, (
                 "the answer is not the folder minus the lister's own number"
             )
         finally:
@@ -2204,6 +2225,9 @@ def _start_plain(mol, path: str):
 
         def list_own_fds(self):
             return ()
+
+        def listen(self, sock, backlog):
+            sock.listen(backlog)
 
     return mol.start_listener(path, 0, lambda: None, syscalls=Table())
 
