@@ -29,6 +29,7 @@ from __future__ import annotations
 import os
 import select
 import signal
+import threading
 import time
 
 import pytest
@@ -330,10 +331,21 @@ def test_read_proof_returns_at_once_when_the_pipe_stays_open_after_end() -> None
 
 def test_read_proof_returns_none_for_too_much_data() -> None:
     read_fd, write_fd = os.pipe()
+
+    def _flood() -> None:
+        # A pipe buffer holds 64 KiB, so the payload only goes in while
+        # the reader is already draining it.
+        try:
+            os.write(write_fd, b"x" * (64 * 1024 + 1))
+        except OSError:
+            pass
+
+    writer = threading.Thread(target=_flood, daemon=True)
+    writer.start()
     try:
-        os.write(write_fd, b"x" * (64 * 1024 + 1))
-        assert read_proof(read_fd, 5.0) is None
+        assert read_proof(read_fd, 10.0) is None
     finally:
+        writer.join(timeout=5.0)
         os.close(read_fd)
         os.close(write_fd)
 
