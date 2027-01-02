@@ -9,13 +9,11 @@ This module owns the TEXT of that exchange and the two pipe ends of it::
     <part>:<name> refused\\n     one line per probe, in the order of PROBES
     end <n>\\n                  n = number of probe lines
 
-The word "refused" is the same for every probe: the probe came out the way
-it had to come out.  For relay-works, view, processes and descriptors
-"refused" means the check itself came out as it must -- the relay did not
-work, the view was closed, the process list was sealed, the descriptors
-were gone.  It does not mean a network request was answered; it means the
-check that proves the network is unreachable produced the answer the room
-requires.
+The word "refused" is the same for every probe and means: this check came out
+as it must.  For most probes that is a refusal in the plain sense.  For four
+it is not: relay-works means the model relay DID answer, view means the folder
+holds exactly what it must, processes and descriptors mean only the expected
+ones are there.
 
 This module is pure: it starts no process, opens no socket, calls no
 probe and imports nothing from lh_harness.  Nothing calls this module yet.
@@ -76,14 +74,7 @@ def parse(text: str) -> Optional[Probes]:
     lines = lines[:-1]
     if len(lines) != len(PROBES) + 1:
         return None
-    end_line = lines[-1]
-    if not end_line.startswith("end "):
-        return None
-    try:
-        count = int(end_line[len("end ") :])
-    except ValueError:
-        return None
-    if count != len(PROBES):
+    if lines[-1] != f"end {len(PROBES)}":  # as text: int() also takes "+24", " 24" and "2_4"
         return None
     probes: Probes = {}
     for (part, name), line in zip(PROBES, lines[:-1]):

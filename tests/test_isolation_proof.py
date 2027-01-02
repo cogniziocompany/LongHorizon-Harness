@@ -488,3 +488,10 @@ def test_write_go_does_not_close_the_descriptor() -> None:
         os.close(read_fd)
         if write_fd >= 0:
             os.close(write_fd)
+
+
+@pytest.mark.parametrize("count", ["+24", " 24", "24 ", "2_4", "024", "\u0662\u0664"])
+def test_the_count_is_compared_as_text(count):
+    lines = expected().splitlines()
+    assert lines[-1] == "end 24"
+    assert parse("\n".join(lines[:-1] + [f"end {count}"]) + "\n") is None
