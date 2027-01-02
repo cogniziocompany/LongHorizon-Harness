@@ -1,0 +1,366 @@
+"""The worker's environment under model-only: a pure module (unit tests).
+
+Under model-only the worker's command is built from an EMPTY environment,
+never from the service's own.  The worker holds a PLACEHOLDER key, talks to a
+listener on the worker's own loopback, and imports three libraries from ONE
+bound path.
+
+Every value below is a made-up placeholder assembled at runtime; none is a
+real credential, a real node path, or a real account.  The bound path used by
+the PYTHONPATH cases is a folder created under pytest's own ``tmp_path``.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from lh_harness.model_only_env import ENV_NAMES, PLACEHOLDER, worker_env
+
+LISTENER_URL = "http://127.0.0.1:24000"
+ROLE = "cli_executor"
+
+# The three libraries the worker imports inside the view.  None of them is
+# installed in this interpreter's own site-packages (checked when the file was
+# written), so the names below are used verbatim in all three PYTHONPATH cases.
+LIB_NAMES = ("pypdf", "docx", "openpyxl")
+
+# Names that must never reach the worker: the relay adds the attribution
+# headers from its own settings, the launcher's identity belongs to the
+# launcher, and TEMP alone would fall back to the system temp.
+FORBIDDEN_NAMES = (
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "TEMP",
+    "HOME",
+    "USER",
+    "LOGNAME",
+)
+
+
+def _make_site(root: Path) -> Path:
+    """Create a made-up site holding three one-line packages."""
+    site = root / "made-up-site"
+    site.mkdir(parents=True, exist_ok=True)
+    for name in LIB_NAMES:
+        pkg = site / name
+        pkg.mkdir(parents=True, exist_ok=True)
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+    return site
+
+
+def _run_child(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Run a real child interpreter with ``env`` as its COMPLETE environment.
+
+    ``-s`` leaves the user site out, so the import can only succeed through
+    PYTHONPATH; without it the child would take the home of the account from
+    the password file.
+    """
+    return subprocess.run(
+        [sys.executable, "-s", "-c", f"import {', '.join(LIB_NAMES)}"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _wellformed(tmp_path: Path) -> dict[str, str]:
+    return worker_env(
+        listener_url=LISTENER_URL,
+        python_path=str(tmp_path / "made-up-site"),
+        role=ROLE,
+        tmp_dir=str(tmp_path / "made-up-tmp"),
+    )
+
+
+# --------------------------------------------------------------------------
+# The well-formed call
+# --------------------------------------------------------------------------
+
+
+def test_wellformed_returns_exactly_the_declared_names(tmp_path: Path) -> None:
+    env = _wellformed(tmp_path)
+    assert sorted(env) == list(ENV_NAMES)
+    assert len(env) == 10
+
+
+def test_env_names_is_sorted_and_has_ten_entries() -> None:
+    assert isinstance(ENV_NAMES, tuple)
+    assert len(ENV_NAMES) == 10
+    assert list(ENV_NAMES) == sorted(ENV_NAMES)
+
+
+def test_every_value_is_a_plain_string(tmp_path: Path) -> None:
+    env = _wellformed(tmp_path)
+    for name, value in env.items():
+        assert isinstance(name, str)
+        assert isinstance(value, str)
+
+
+def test_the_two_key_slots_hold_the_placeholder(tmp_path: Path) -> None:
+    env = _wellformed(tmp_path)
+    assert env["ANTHROPIC_API_KEY"] == PLACEHOLDER
+    assert env["ANTHROPIC_AUTH_TOKEN"] == PLACEHOLDER
+    assert env["ANTHROPIC_API_KEY"] == "relay-placeholder"
+
+
+def test_the_url_is_the_argument_as_given(tmp_path: Path) -> None:
+    env = _wellformed(tmp_path)
+    assert env["ANTHROPIC_BASE_URL"] == LISTENER_URL
+
+
+def test_pythonpath_is_the_argument_as_given(tmp_path: Path) -> None:
+    env = _wellformed(tmp_path)
+    assert env["PYTHONPATH"] == str(tmp_path / "made-up-site")
+
+
+def test_the_role_is_as_given(tmp_path: Path) -> None:
+    env = _wellformed(tmp_path)
+    assert env["LH_HARNESS_CLAUDE_ROLE"] == ROLE
+
+
+def test_tmpdir_and_tmp_are_the_tmp_dir_as_given(tmp_path: Path) -> None:
+    env = _wellformed(tmp_path)
+    assert env["TMPDIR"] == str(tmp_path / "made-up-tmp")
+    assert env["TMP"] == str(tmp_path / "made-up-tmp")
+
+
+@pytest.mark.parametrize("name", FORBIDDEN_NAMES)
+def test_forbidden_names_are_not_keys(tmp_path: Path, name: str) -> None:
+    env = _wellformed(tmp_path)
+    assert name not in env
+
+
+def test_the_role_is_the_only_lh_prefixed_name(tmp_path: Path) -> None:
+    env = _wellformed(tmp_path)
+    prefixed = [name for name in env if name.startswith("LH_")]
+    assert prefixed == ["LH_HARNESS_CLAUDE_ROLE"]
+
+
+def test_two_identical_calls_give_equal_dicts(tmp_path: Path) -> None:
+    assert _wellformed(tmp_path) == _wellformed(tmp_path)
+
+
+# --------------------------------------------------------------------------
+# The listener URL
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:1024",
+        "http://127.0.0.1:24000",
+        "http://127.0.0.1:65535",
+    ],
+)
+def test_accepted_listener_urls(tmp_path: Path, url: str) -> None:
+    env = worker_env(
+        listener_url=url,
+        python_path=str(tmp_path / "made-up-site"),
+        role=ROLE,
+        tmp_dir=str(tmp_path / "made-up-tmp"),
+    )
+    assert env["ANTHROPIC_BASE_URL"] == url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://127.0.0.1:24000",
+        "http://localhost:24000",
+        "http://127.0.0.1",
+        "http://127.0.0.1:1023",
+        "http://127.0.0.1:65536",
+        "http://127.0.0.1:24000/v1",
+        "http://127.0.0.1:24000?x=1",
+        "http://user@127.0.0.1:24000",
+        "http://127.0.0.1:24000#f",
+        "http://127.0.0.2:24000",
+        "http://[::1]:24000",
+        "http://127.0.0.1:24000 ",
+        "",
+        "http://127.0.0.1:24000\n",
+    ],
+)
+def test_refused_listener_urls(tmp_path: Path, url: str) -> None:
+    with pytest.raises(ValueError):
+        worker_env(
+            listener_url=url,
+            python_path=str(tmp_path / "made-up-site"),
+            role=ROLE,
+            tmp_dir=str(tmp_path / "made-up-tmp"),
+        )
+
+
+# --------------------------------------------------------------------------
+# python_path, tmp_dir, role
+# --------------------------------------------------------------------------
+
+
+def test_python_path_is_refused_when_empty(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        worker_env(
+            listener_url=LISTENER_URL,
+            python_path="",
+            role=ROLE,
+            tmp_dir=str(tmp_path / "made-up-tmp"),
+        )
+
+
+def test_python_path_is_refused_when_relative(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        worker_env(
+            listener_url=LISTENER_URL,
+            python_path="site",
+            role=ROLE,
+            tmp_dir=str(tmp_path / "made-up-tmp"),
+        )
+
+
+def test_python_path_is_accepted_whether_or_not_it_exists(tmp_path: Path) -> None:
+    missing = tmp_path / "not-created"
+    env = worker_env(
+        listener_url=LISTENER_URL,
+        python_path=str(missing),
+        role=ROLE,
+        tmp_dir=str(tmp_path / "made-up-tmp"),
+    )
+    assert env["PYTHONPATH"] == str(missing)
+
+
+def test_a_dot_dot_in_the_python_path_comes_out_unchanged(tmp_path: Path) -> None:
+    given = str(tmp_path / "a" / ".." / "b")
+    env = worker_env(
+        listener_url=LISTENER_URL,
+        python_path=given,
+        role=ROLE,
+        tmp_dir=str(tmp_path / "made-up-tmp"),
+    )
+    assert env["PYTHONPATH"] == given
+
+
+def test_tmp_dir_is_refused_when_empty(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        worker_env(
+            listener_url=LISTENER_URL,
+            python_path=str(tmp_path / "made-up-site"),
+            role=ROLE,
+            tmp_dir="",
+        )
+
+
+def test_tmp_dir_is_refused_when_relative(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        worker_env(
+            listener_url=LISTENER_URL,
+            python_path=str(tmp_path / "made-up-site"),
+            role=ROLE,
+            tmp_dir="tmp",
+        )
+
+
+def test_tmp_dir_is_copied_into_tmpdir_and_tmp_as_given(tmp_path: Path) -> None:
+    given = str(tmp_path / "made-up-tmp")
+    env = worker_env(
+        listener_url=LISTENER_URL,
+        python_path=str(tmp_path / "made-up-site"),
+        role=ROLE,
+        tmp_dir=given,
+    )
+    assert env["TMPDIR"] == given
+    assert env["TMP"] == given
+
+
+def test_role_is_refused_when_empty(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        worker_env(
+            listener_url=LISTENER_URL,
+            python_path=str(tmp_path / "made-up-site"),
+            role="",
+            tmp_dir=str(tmp_path / "made-up-tmp"),
+        )
+
+
+# --------------------------------------------------------------------------
+# The PYTHONPATH cases, each proved with a real child interpreter
+# --------------------------------------------------------------------------
+
+
+def test_pythonpath_case_one_the_child_imports_with_the_line(tmp_path: Path) -> None:
+    site = _make_site(tmp_path)
+    env = _wellformed(tmp_path)
+    env["PYTHONPATH"] = str(site)
+    result = _run_child(env)
+    assert result.returncode == 0, result.stderr
+
+
+def test_pythonpath_case_two_the_child_fails_without_the_line(tmp_path: Path) -> None:
+    site = _make_site(tmp_path)
+    env = _wellformed(tmp_path)
+    env["PYTHONPATH"] = str(site)
+    env.pop("PYTHONPATH")
+    result = _run_child(env)
+    assert result.returncode != 0
+    assert "ModuleNotFoundError" in result.stderr
+
+
+def test_pythonpath_case_three_the_argument_wins_over_the_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = _make_site(tmp_path)
+    empty_dir = tmp_path / "made-up-empty"
+    empty_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("PYTHONPATH", str(empty_dir))
+
+    env = _wellformed(tmp_path)
+    assert env["PYTHONPATH"] == str(tmp_path / "made-up-site")
+    assert env["PYTHONPATH"] != str(empty_dir)
+
+    env["PYTHONPATH"] = str(site)
+    result = _run_child(env)
+    assert result.returncode == 0, result.stderr
+
+    before = dict(env)
+    monkeypatch.delenv("PYTHONPATH")
+    assert env == before
+
+
+# --------------------------------------------------------------------------
+# Nothing of the service's environment reaches the worker
+# --------------------------------------------------------------------------
+
+
+def test_nothing_from_the_process_environment_reaches_the_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    poison = {
+        "POISON_GATEWAY_KEY": "poison-not-a-key",
+        "ANTHROPIC_BASE_URL": "http://192.0.2.1:24000",
+        "PYTHONPATH": str(tmp_path / "poison-site"),
+        "HOME": str(tmp_path / "poison-home"),
+        "ANTHROPIC_CUSTOM_HEADERS": "x-poison-header: poison-value",
+        "LH_HARNESS_QUEUE_ID": "poison-queue-id",
+    }
+    for name, value in poison.items():
+        monkeypatch.setenv(name, value)
+
+    env = _wellformed(tmp_path)
+
+    # The function's OWN two names (ANTHROPIC_BASE_URL and PYTHONPATH) are
+    # legitimate outputs, so for those the rule is that the dict carries the
+    # function's own value, never the poisoned one; every other poisoned name
+    # must be absent entirely.
+    own_values = {
+        "ANTHROPIC_BASE_URL": LISTENER_URL,
+        "PYTHONPATH": str(tmp_path / "made-up-site"),
+    }
+
+    for name, value in poison.items():
+        assert value not in env.values()
+        if name in own_values:
+            assert env[name] == own_values[name]
+        else:
+            assert name not in env
