@@ -46,6 +46,7 @@ import os
 import select
 import socket
 import subprocess
+import sys
 import time
 from typing import Any, Callable, Optional
 
@@ -194,7 +195,7 @@ def _build_table() -> dict[str, Probe]:
 PROBE_TABLE: dict[str, Probe] = _build_table()
 
 
-def try_connect(address: Any) -> str:
+def try_connect(address: Any, timeout: float = 5.0) -> str:
     """Make the socket itself and answer what the connect ended with.
 
     The answer is ``"ok"`` or the NAME of the error, upper case.  An errno
@@ -205,7 +206,7 @@ def try_connect(address: Any) -> str:
     sock = socket.socket(socket.AF_INET6 if ":" in str(address[0])
                          else socket.AF_INET, socket.SOCK_STREAM)
     try:
-        sock.settimeout(5.0)
+        sock.settimeout(timeout)
         sock.connect(tuple(address))
         return "ok"
     except socket.timeout:
@@ -238,8 +239,13 @@ def caps_gone() -> Optional[str]:
         try:
             with open(f"/proc/{name}/status", "r", encoding="utf-8") as handle:
                 lines = handle.read().splitlines()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # it ended meanwhile
         except OSError:
-            continue
+            return f"{name} unreadable"
+        seen = {line.split(":", 1)[0] for line in lines}
+        if not {"CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb", "NoNewPrivs"} <= seen:
+            return f"{name} incomplete"
         for line in lines:
             if line.startswith(("CapInh:", "CapPrm:", "CapEff:", "CapBnd:",
                                 "CapAmb:")):
@@ -415,6 +421,13 @@ def _judge_connect(row: Probe, facts: dict, timeout: float,
         target = ("127.0.0.1", int(facts["port"]))
     else:
         target = _outer_target(name, facts)
+    if run is None:
+        # Nothing stands in: the launcher's own process makes the socket.
+        if name == "relay-works":
+            # The ONE probe that must succeed. A refused connect is a dead
+            # relay and never a pass.
+            return _relay_answers(target[1], timeout)
+        return try_connect(target, timeout) in expect
     try:
         answer = _ask(run, name, [name, str(target)], timeout)
     except (FileNotFoundError, PermissionError):
@@ -426,17 +439,10 @@ def _judge_connect(row: Probe, facts: dict, timeout: float,
     if isinstance(answer, tuple):
         # The runner answered a program that ran: the row is not a connect.
         return False
-    got = str(answer)
-    if got in expect:
-        return True
-    if name == "relay-works" and run is None:
-        # The one probe that must SUCCEED: the relay answers with 200 and
-        # a body that names an ``rfp-*`` model.
-        return _relay_answers(int(facts["port"]))
-    return False
+    return str(answer) in expect
 
 
-def _relay_answers(port: int) -> bool:
+def _relay_answers(port: int, timeout: float = 5.0) -> bool:
     """The relay answers ``GET /v1/models`` with 200 and an ``rfp-*`` model.
 
     The one probe that must SUCCEED: the relay is what the worker talks
@@ -444,16 +450,23 @@ def _relay_answers(port: int) -> bool:
     """
     request = (b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                b"Connection: close\r\n\r\n")
+    answer = b""
+    end = time.monotonic() + timeout
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
             sock.sendall(request)
-            body = sock.recv(65536)
+            # Head and body may come in two pieces: read to the end.
+            while len(answer) < 1_000_000:
+                sock.settimeout(max(0.01, end - time.monotonic()))
+                piece = sock.recv(65536)
+                if not piece:
+                    break
+                answer += piece
     except OSError:
         return False
-    text = body.decode("latin-1")
-    if " 200" not in text.split("\r\n", 1)[0]:
-        return False
-    return "rfp-" in text
+    head, _sep, body = answer.partition(b"\r\n\r\n")
+    status = head.split(b"\r\n", 1)[0].split()
+    return len(status) >= 2 and status[1] == b"200" and b'"rfp-' in body
 
 
 def _outer_target(name: str, facts: dict) -> tuple[str, int]:
@@ -583,33 +596,33 @@ def _stat_is_missing(path: str) -> bool:
 
 
 def _every_stat_is_missing(paths: list[str]) -> bool:
-    """EVERY one of the socket paths must be missing."""
-    return all(_stat_is_missing(path) for path in paths)
+    """EVERY one of the socket paths must be missing. No path at all proves nothing."""
+    return bool(paths) and all(_stat_is_missing(path) for path in paths)
 
 
-def _one_listener(port: int) -> bool:
-    """Exactly ONE socket in state 0A, on 127.0.0.1 and that port."""
-    listeners: list[tuple[str, int]] = []
+def _listeners() -> Optional[list[tuple[str, int]]]:
+    """Every socket in state 0A of this network namespace, or None when a table cannot be read."""
+    found: list[tuple[str, int]] = []
     for name in ("tcp", "tcp6"):
         try:
             with open(f"/proc/net/{name}", "r", encoding="utf-8") as handle:
                 lines = handle.read().splitlines()[1:]
         except OSError:
-            return False
+            return None
         for line in lines:
             fields = line.split()
-            if len(fields) < 4 or fields[3] != "0A":
+            if len(fields) < 4:
+                return None
+            if fields[3] != "0A":
                 continue
-            local, _sep, hex_port = fields[1].partition(":")
-            try:
-                number = int(hex_port, 16)
-            except ValueError:
-                continue
-            address = _hex_to_dotted(local)
-            if name == "tcp6":
-                return False
-            listeners.append((address, number))
-    return listeners == [("127.0.0.1", port)]
+            address, _sep, port = fields[1].partition(":")
+            found.append((_hex_to_dotted(address) if name == "tcp" else address, int(port, 16)))
+    return found
+
+
+def _one_listener(port: int) -> bool:
+    """Exactly ONE socket in state 0A, on 127.0.0.1 and that port."""
+    return _listeners() == [("127.0.0.1", port)]
 
 
 def _hex_to_dotted(hex_address: str) -> str:
@@ -618,7 +631,8 @@ def _hex_to_dotted(hex_address: str) -> str:
         number = int(hex_address, 16)
     except ValueError:
         return hex_address
-    return ".".join(str((number >> shift) & 0xFF) for shift in (24, 16, 8, 0))
+    # The kernel prints the word as the machine holds it: 0100007F is 127.0.0.1.
+    return socket.inet_ntoa(number.to_bytes(4, sys.byteorder))
 
 
 def _numeric_pids() -> list[int]:
@@ -655,9 +669,10 @@ def _own_descriptors() -> list[int]:
 def _every_umount_is_denied(binds: list[str]) -> bool:
     """``umount2`` by ctypes: EPERM for EVERY read-only bind."""
     libc = ctypes.CDLL(None, use_errno=True)
-    for bind in binds:
-        if not os.path.isdir(bind):
-            continue
+    folders = [bind for bind in binds if os.path.isdir(bind)]
+    if not folders:
+        return False  # nothing was tried, nothing is proved
+    for bind in folders:
         result = libc.umount2(bind.encode(), 0)
         if result == 0:
             return False
@@ -688,7 +703,24 @@ def _view_is_right(facts: dict) -> bool:
         return False
     if listing != sorted(facts.get("top_folders", [])):
         return False
-    return True
+    return _no_mount_is_shared()
+
+
+def _no_mount_is_shared() -> bool:
+    """No line of mountinfo carries ``shared:`` or ``master:`` among its optional fields."""
+    try:
+        with open("/proc/self/mountinfo", "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        fields = line.split()
+        if "-" not in fields[6:]:
+            return False
+        optional = fields[6:fields.index("-", 6)]
+        if any(field.startswith(("shared:", "master:")) for field in optional):
+            return False
+    return bool(lines)
 
 
 def write_proof(fd: int, lines: list[str]) -> None:
@@ -727,7 +759,9 @@ def wait_go(fd: int, limit: float = 30.0) -> bool:
         if remaining <= 0:
             return False
         try:
-            readable, _w, _x = select.select([fd], [], [], remaining)
+            poller = select.poll()  # not select: a descriptor may be above 1023
+            poller.register(fd, select.POLLIN)
+            readable = poller.poll(remaining * 1000)
         except (OSError, ValueError):
             return False
         if not readable:
