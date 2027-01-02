@@ -113,6 +113,207 @@ def _boot_id() -> str | None:
         return None
 
 
+def _cgroup_of_pid(pid: int) -> str | None:
+    """The cgroup v2 path of ``pid``, from the ``0::`` line of ``/proc/<pid>/cgroup``.
+
+    Only the ``0::`` line names the unified (v2) hierarchy; the v1 lines name
+    other controllers and are not this path.  ``None`` when the file is
+    unreadable or names no unified line.
+    """
+    try:
+        raw = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in raw.splitlines():
+        if line.startswith("0::"):
+            return line[3:]
+    return None
+
+
+def _direct_child_of(base: str | None, path: str | None) -> bool:
+    """Whether ``path`` is a DIRECT CHILD of ``base``: exactly one component below.
+    Never the base itself, never the root, never a grandchild.  An empty or
+    absent ``base`` or ``path`` is never a match: a guess is worse than a
+    known absence.
+
+    A path component of ``..`` or ``.`` is REFUSED, and so is an empty
+    component: a path is never resolved, so ``/base/..`` would name the base
+    itself and ``/base//child`` would name something the kernel never
+    resolves.  Only a plain name is a direct child.
+    """
+    if not base or not path:
+        return False
+    base = base.rstrip("/")
+    prefix = f"{base}/"
+    if not path.startswith(prefix):
+        return False
+    remainder = path[len(prefix) :]
+    if not remainder or "/" in remainder:
+        return False
+    return remainder not in (".", "..")
+
+
+def _leader_cgroup(pid: int) -> str:
+    """The cgroup of the leader, when it is a direct child of the worker's base.
+
+    The build puts every worker of a run into a cgroup of its own, and
+    everything the worker spawns lands there with it: one cgroup per RUN
+    holds every process of the run, in whatever session.  A leader whose
+    cgroup is NOT a direct child of that base -- no delegation, the log-only
+    plan, a scope launch outside the subtree -- is recorded with ``""``, a
+    known absence.  Never a guess.
+    """
+    try:
+        from lh_harness import worker_isolation
+    except ImportError:  # pragma: no cover - the module is always present
+        return ""
+    base = worker_isolation._worker_cgroup_base()
+    path = _cgroup_of_pid(pid)
+    if not _direct_child_of(base, path):
+        return ""
+    return path or ""
+
+
+def _read_cgroup_procs(path: str) -> list[int] | None:
+    """The kernel's own list of the pids in that cgroup; None when unreadable.
+
+    ``cgroup.procs`` is read to EOF and every line is an int.  This is the
+    membership the kernel keeps, not a list this build assembled: a process
+    in another session or another process group is still a member when it is
+    in this cgroup.
+    """
+    try:
+        raw = (Path(_cgroup_root()) / path.strip("/") / "cgroup.procs").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return None
+    pids = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            pids.append(int(line))
+        except ValueError:
+            return None
+    return pids
+
+
+def _cgroup_below(path: str) -> str | None:
+    """The doubt when somebody may sit BELOW this cgroup; None when nobody can.
+
+    The kernel lists a member only in the ONE cgroup it sits in, so somebody in
+    a child cgroup is missing in the ``cgroup.procs`` of its parent.  A cgroup
+    below, or controllers handed downward, is ``refused``; ``unreadable`` when
+    either can not be read.
+    """
+    folder = Path(_cgroup_root()) / path.strip("/")
+    try:
+        handed_down = (folder / "cgroup.subtree_control").read_text(encoding="utf-8", errors="replace").strip()
+        below = any(entry.is_dir() for entry in folder.iterdir())
+    except OSError:
+        return "unreadable"
+    return "refused" if handed_down or below else None
+
+
+def _cgroup_procs(path: str) -> list[int] | None:
+    """The ENUMERATION reader: the members of that cgroup for the settle.
+
+    It is called ONCE for a cgroup in a settle and its answer is shared by
+    every record of that run, so two records of one run can never count
+    different members.  The read-back after the end asks a DIFFERENT
+    question and uses :func:`_cgroup_procs_now`.
+    """
+    return _read_cgroup_procs(path)
+
+
+def _cgroup_procs_now(path: str) -> list[int] | None:
+    """The kernel's list of that cgroup, read RIGHT NOW.
+
+    The read-back after the end asks a new question: does the cgroup hold
+    anybody still?  It is a SEPARATE read from the enumeration, so the
+    enumeration of a run stays ONE reading shared by all its records, and
+    two consecutive readings that are equal and empty can be waited for.
+    """
+    return _read_cgroup_procs(path)
+
+
+def _cgroup_root() -> str:
+    """Where the cgroup v2 hierarchy is mounted."""
+    return "/sys/fs/cgroup"
+
+
+def _cgroup_doubt(
+    record: dict[str, Any], path: str, claimed: set[str], reading: _CgroupReading
+) -> tuple[str | None, list[int]]:
+    """What the recorded cgroup says about itself, and the members it names.
+
+    The checks of D4, in this order, all BEFORE any signal:
+
+    * (a) the path is a DIRECT CHILD of the worker's cgroup base, and is
+      named by NO record of ANOTHER run -- else ``refused``;
+    * (b) ``cgroup.procs`` is readable and every member's own
+      ``/proc/<pid>/cgroup`` names that same path -- else ``unreadable``;
+    * (c) the run cgroup's ``cgroup.subtree_control`` is EMPTY and it has NO
+      cgroup below it -- else ``refused``: a member there is in no list read here;
+    * (d) the service's own pid is NOT in that ``cgroup.procs`` -- else
+      ``refused``: the settle would be ending itself.
+
+    The second value is the kernel's OWN list of the members: the pids the
+    kernel keeps for that cgroup, in whatever session or process group they
+    are.  It is read ONCE and handed back, so the doubt and the count are
+    made of the same reading.
+
+    ``claimed`` holds the cgroup paths named by the records of OTHER runs.
+    Several open records of the SAME run naming one cgroup is the normal
+    multi-role shape, never a reason to refuse.
+    """
+    try:
+        from lh_harness import worker_isolation
+    except ImportError:  # pragma: no cover - the module is always present
+        return "unreadable", []
+    base = worker_isolation._worker_cgroup_base()
+    if not _direct_child_of(base, path):
+        return "refused", []
+    if path in claimed:
+        return "refused", []
+    pids = reading.members(path)
+    if pids is None:
+        return "unreadable", []
+    for pid in pids:
+        if _cgroup_of_pid(pid) != path:
+            # A member that is not in the cgroup that named it: the list and
+            # the kernel disagree, so the settle cannot say what it looks at.
+            return "unreadable", []
+    below = _cgroup_below(path)
+    if below is not None:
+        return below, []
+    if os.getpid() in pids:
+        return "refused", []
+    return None, pids
+
+
+class _CgroupReading:
+    """The kernel's own list of a run's cgroup, read ONCE for the settle.
+
+    A run has ONE cgroup and several records may name it.  The members are
+    read once and the reading is shared, so two records of one run cannot
+    count different members: the doubt and the count are made of the same
+    reading, and a member that moves between two readings cannot slip
+    between them.
+    """
+
+    def __init__(self) -> None:
+        self._readings: dict[str, list[int] | None] = {}
+
+    def members(self, path: str) -> list[int] | None:
+        """The pids the kernel lists for ``path``; None when unreadable."""
+        if path not in self._readings:
+            self._readings[path] = _cgroup_procs(path)
+        return self._readings[path]
+
+
 def durable_write_json(path: object, payload: dict) -> None:
     """Make ``payload`` durable at ``path``; the seam the tests patch.
 
@@ -282,6 +483,11 @@ def open_record(pid: int, episode_id: str) -> dict:
         "boot_id": _boot_id(),
         "state": "open",
         "opened_at": datetime.now(timezone.utc).isoformat(),
+        # The cgroup of the leader, read and VERIFIED at open.  ``""`` is a
+        # KNOWN absence: the leader is not in a direct child of the worker's
+        # cgroup base, so the settle falls back to what it did before.  Never
+        # a guess.
+        "cgroup": _leader_cgroup(pid),
     }
     if record["start_ticks"] is None or record["boot_id"] is None:
         raise EpisodeRegistryError(
@@ -335,8 +541,14 @@ def end_record(record: dict | None, *, ended_by_itself: bool = True, unclean: bo
 # --------------------------------------------------------------------------
 
 _RECORD_KEYS = frozenset(
-    {"version", "run_id", "episode_id", "pid", "pgid", "sid", "start_ticks", "boot_id", "state", "opened_at"}
+    {
+        "version", "run_id", "episode_id", "pid", "pgid", "sid", "start_ticks", "boot_id",
+        "state", "opened_at", "cgroup",
+    }
 )
+#: The keys a record may CARRY but does not have to: a record written before
+#: the ``cgroup`` key existed parses, and reads as an unknown cgroup.
+_OPTIONAL_RECORD_KEYS = frozenset({"cgroup"})
 #: Outcomes after which a successor may start.  Everything else is a doubt.
 _SETTLED = frozenset({"gone", "rebooted", "ended"})
 
@@ -394,7 +606,9 @@ def _parse(path: Path, run_id: str) -> dict[str, Any] | None:
         record = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
         return None
-    if not isinstance(record, dict) or set(record) != _RECORD_KEYS:
+    if not isinstance(record, dict) or not set(record) <= _RECORD_KEYS:
+        return None
+    if not _RECORD_KEYS - set(record) <= _OPTIONAL_RECORD_KEYS:
         return None
     if type(record["version"]) is not int or record["version"] != 1:
         return None
@@ -405,6 +619,13 @@ def _parse(path: Path, run_id: str) -> dict[str, Any] | None:
     if record["state"] not in ("open", "ended", "unclean") or not record["start_ticks"].isdigit():
         return None
     if record["run_id"] != run_id or record["episode_id"] != path.stem:
+        return None
+    if "cgroup" not in record:
+        # A record written before the key existed: it parses, and its cgroup
+        # is UNKNOWN.  Never invalid: the successor gate must not refuse
+        # every old record.
+        return {**record, "cgroup": ""}
+    if not isinstance(record["cgroup"], str):
         return None
     return record
 
@@ -534,6 +755,33 @@ def _survey(record: dict[str, Any], patience_seconds: float = 5.0) -> tuple[str,
         time.sleep(0.01)
 
 
+def _still_there(record: dict[str, Any], member: _Process) -> bool:
+    """Whether ``member`` is still the process the settle means, RIGHT NOW.
+
+    The pid is held by a pidfd, so the number cannot be reused under us, but
+    the PROCESS behind the number may have ended and its number given to
+    another one.  Two facts are re-read AFTER the pidfd is open:
+
+    * the process is still there, with the SAME start ticks as when it was
+      found -- the same way to say "this is the same process";
+    * and it is still where it was: the cgroup it was found in names it
+      (``/proc/<pid>/cgroup`` read at this moment), or, for a record that
+      knows NO cgroup, the recorded group and session still name it.
+
+    The cgroup replaces the group/session ONLY for a record that names a
+    cgroup: a member found by the cgroup alone is in NO recorded group, so
+    the group/session would skip it and the signal would never reach it.
+    The cgroup is read HERE, never out of a list read earlier.
+    """
+    now = _read_process(member.pid)
+    if now is None or now.start_ticks != member.start_ticks:
+        return False
+    cgroup = record.get("cgroup") or ""
+    if cgroup:
+        return _cgroup_of_pid(member.pid) == cgroup
+    return _belongs(record, now)
+
+
 def _signal(record: dict[str, Any], members: Iterable[_Process], number: int) -> None:
     """Signal exactly these processes; a refused signal is a doubt."""
     for member in members:
@@ -545,8 +793,8 @@ def _signal(record: dict[str, Any], members: Iterable[_Process], number: int) ->
             raise _ScanError(f"a process could not be held ({type(exc).__name__})") from None
         try:
             # The number is only now fixed to one process: compare AFTER that.
-            now = _read_process(member.pid)
-            if now is None or now.start_ticks != member.start_ticks or not _belongs(record, now):
+            if not _still_there(record, member):
+                # A member that ended in this window is skipped quietly.
                 continue
             signal.pidfd_send_signal(handle, number)
         except ProcessLookupError:
@@ -555,6 +803,61 @@ def _signal(record: dict[str, Any], members: Iterable[_Process], number: int) ->
             raise _ScanError(f"a signal was refused ({type(exc).__name__})") from None
         finally:
             os.close(handle)
+
+
+def _cgroup_empty(path: str) -> bool:
+    """Whether the run's cgroup holds NOBODY, read from the kernel.
+
+    ``cgroup.procs`` is read to EOF.  TWO CONSECUTIVE readings that are
+    equal AND empty are required: a fork behind the reader would show up in
+    the second reading, so a single empty reading is not proof.
+    """
+    previous = _cgroup_procs_now(path)
+    if previous is None:
+        return False
+    if previous:
+        return False
+    current = _cgroup_procs_now(path)
+    # Nobody listed is not nobody there: a child cgroup hides its own members.
+    return current is not None and current == previous and _cgroup_below(path) is None
+
+
+def _end_cgroup(
+    record: dict[str, Any], path: str, grace_seconds: float, timeout_seconds: float
+) -> str:
+    """End everybody in the run's cgroup by EXACT pid, and read back.
+
+    ``cgroup.procs`` is read AGAIN on every pass, so a process forked behind
+    an earlier reading is seen and ended too.  Each member gets ONE SIGTERM
+    when it is first seen; once ``grace_seconds`` are over, whoever is still
+    listed gets SIGKILL on every pass.  Empty: ``ended``.  Not empty when the
+    timeout is over: ``survived``, and the record stays open.
+    A cgroup below it, asked on every pass: ``refused``, the record stays open.
+
+    Each member is re-proved by :func:`_still_there` at the moment the signal
+    is sent, so a pid given out to another process is never signalled.
+    """
+    start = time.monotonic()
+    asked: set[tuple[int, str]] = set()
+    while True:
+        if _cgroup_empty(path):
+            return "ended"
+        elapsed = time.monotonic() - start
+        if elapsed >= timeout_seconds:
+            return "survived"
+        pids = _cgroup_procs_now(path) or []
+        if os.getpid() in pids:
+            raise _ScanError("the service itself is in the run's cgroup")
+        doubt = _cgroup_below(path)
+        if doubt is not None:
+            return doubt
+        members = [now for now in map(_read_process, pids) if now is not None]
+        if elapsed >= grace_seconds:
+            _signal(record, members, signal.SIGKILL)
+        else:
+            _signal(record, [m for m in members if (m.pid, m.start_ticks) not in asked], signal.SIGTERM)
+            asked.update((m.pid, m.start_ticks) for m in members)
+        time.sleep(0.02)
 
 
 def _end(record: dict[str, Any], grace_seconds: float, timeout_seconds: float) -> str:
@@ -576,7 +879,38 @@ def _end(record: dict[str, Any], grace_seconds: float, timeout_seconds: float) -
         time.sleep(0.02)
 
 
-def _settle_one(path: Path, run_id: str, boot_id: str | None, grace_seconds: float, timeout_seconds: float) -> dict[str, Any] | None:
+def _cgroups_of_other_runs(root: Path, paths: list[Path], run_id: str) -> set[str]:
+    """The cgroup paths named by the records of OTHER runs.
+
+    A cgroup is one per RUN.  Two records of DIFFERENT runs naming one
+    cgroup is a doubt about both: the settle cannot tell whose processes it
+    would end.  Several records of the SAME run naming one cgroup is the
+    normal multi-role shape and is never a reason to refuse, so the paths of
+    this run's own records are left out.
+    """
+    claimed: set[str] = set()
+    for path in paths:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(record, dict) or record.get("run_id") == run_id:
+            continue
+        cgroup = record.get("cgroup")
+        if isinstance(cgroup, str) and cgroup:
+            claimed.add(cgroup)
+    return claimed
+
+
+def _settle_one(
+    path: Path,
+    run_id: str,
+    boot_id: str | None,
+    grace_seconds: float,
+    timeout_seconds: float,
+    claimed: set[str] | None = None,
+    reading: _CgroupReading | None = None,
+) -> dict[str, Any] | None:
     record = _parse(path, run_id)
     if record is None:
         return {"episode_id": path.stem, "pid": None, "pgid": None, "outcome": "invalid"}
@@ -585,17 +919,46 @@ def _settle_one(path: Path, run_id: str, boot_id: str | None, grace_seconds: flo
     if record["state"] == "unclean":
         return {"episode_id": record["episode_id"], "pid": record["pid"], "pgid": record["pgid"], "outcome": "unclean"}
     entry = {"episode_id": record["episode_id"], "pid": record["pid"], "pgid": record["pgid"]}
+    cgroup = record.get("cgroup") or ""
+    members: list[int] = []
     try:
         if boot_id is None:
             raise _ScanError("the boot id is not readable")
         if record["boot_id"] != boot_id:
             outcome = "rebooted"
         else:
-            outcome = _survey(record)[0]
-            if outcome == "proven":
-                outcome = _end(record, grace_seconds, timeout_seconds)
+            if cgroup:
+                # The cgroup is judged BEFORE anything else, and a doubt
+                # about it is a doubt about the whole settle: no signal.
+                doubt, members = _cgroup_doubt(
+                    record, cgroup, claimed or set(), reading or _CgroupReading()
+                )
+                if doubt is not None:
+                    return {**entry, "outcome": doubt}
+                # The membership is the KERNEL'S list, not the recorded
+                # process group and session: a command the agent started in
+                # a session of its own is in it and is counted.
+                entry = {**entry, "scope": "cgroup", "count": len(members)}
+                # The leader identity as today (D4e): the recorded process
+                # must still be the one the record names.
+                leader = _read_process(record["pid"])
+                if leader is not None and leader.start_ticks != record["start_ticks"]:
+                    return {**entry, "outcome": "reused"}
+                # The END is by exact pid, and the read back is the kernel's
+                # own list: a member of the cgroup is ended even when it is
+                # in no recorded group, and the run is over only when the
+                # cgroup holds nobody.
+                outcome = _end_cgroup(record, cgroup, grace_seconds, timeout_seconds)
+            else:
+                outcome = _survey(record)[0]
+                if outcome == "proven":
+                    outcome = _end(record, grace_seconds, timeout_seconds)
     except _ScanError as exc:
         return {**entry, "outcome": "unreadable", "detail": str(exc)}
+    if cgroup and members:
+        # The number LEFT is read from the KERNEL after the end: the pids
+        # the cgroup still lists.  Not a number written by hand.
+        entry = {**entry, "left": len(_cgroup_procs_now(cgroup) or [])}
     if outcome in _SETTLED:
         try:
             durable_write_json(path, {**record, "state": "ended"})
@@ -630,7 +993,15 @@ def settle_lost_episodes(
     except _ScanError as exc:
         return SettleReport(False, (), str(exc))
     boot_id, present = _boot_id(), {path.stem for path in paths}
-    settled = [_settle_one(path, run_id, boot_id, grace_seconds, timeout_seconds) for path in paths]
+    claimed = _cgroups_of_other_runs(root, paths, run_id)
+    # ONE reading per cgroup for the whole settle: a run has ONE cgroup and
+    # several records may name it, and two readings could name different
+    # members.
+    reading = _CgroupReading()
+    settled = [
+        _settle_one(path, run_id, boot_id, grace_seconds, timeout_seconds, claimed, reading)
+        for path in paths
+    ]
     settled += [
         {"episode_id": name[:64], "pid": None, "pgid": None, "outcome": "missing"}
         for name in announced if name not in present

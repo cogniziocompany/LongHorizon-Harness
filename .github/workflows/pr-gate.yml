@@ -94,6 +94,20 @@ jobs:
             echo "::error::a Postgres test was skipped"; exit 1
           fi
 
+      # easybutt0n-493: the four cgroup files ask for a delegated cgroup.  Without
+      # one they SKIP, so the normal test step above stays green while every cgroup
+      # case is skipped in silence.  This step runs exactly those files INSIDE a
+      # delegated cgroup and is RED when one is skipped or fewer ran than they define.
+      - name: Test the cgroup cases in a delegated cgroup (no skip allowed)
+        run: |
+          set -euo pipefail
+          files="tests/test_episode_registry_cgroup.py tests/test_episode_registry_cgroup_end.py tests/test_episode_registry_cgroup_members.py tests/test_episode_registry_cgroup_settle.py"
+          rm -f .pr-gate/cgroup-junit.xml .pr-gate/cgroup-collect.txt
+          sudo systemd-run --wait --pipe --collect -p "Delegate=memory pids" -p DelegateSubgroup=tests \
+            -p "User=$USER" -p "WorkingDirectory=$PWD" -E "PATH=$PATH" -E PYTHONPATH=src -E PYTHONDONTWRITEBYTECODE=1 \
+            "$PWD/scripts/ci/cgroup-tests.sh" $files
+          python scripts/ci/no_skip.py .pr-gate/cgroup-junit.xml .pr-gate/cgroup-collect.txt
+
       - name: Upload test report artifact
         if: always()
         uses: actions/upload-artifact@v4
