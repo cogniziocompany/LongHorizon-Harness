@@ -442,6 +442,64 @@ def test_the_module_uses_the_standard_library_only() -> None:
         assert root in STDLIB_NAMES, root
 
 
+def test_the_module_never_strips_a_v1_suffix_from_the_url() -> None:
+    """The M1 guard: the ``/v1`` rule belongs to the adapter, not here.
+
+    ``ANTHROPIC_BASE_URL`` is the listener URL AS GIVEN.  The adapter drops a
+    trailing ``/v1`` (its own rule); the listener has no ``/v1`` and this
+    module does not look.  A module that copied the adapter's rule would never
+    be caught by the URL tests alone -- the listener URL grammar admits no
+    path, so every URL this function accepts is already free of ``/v1``.
+
+    The rule is therefore pinned on the CODE.  A docstring is allowed to NAME
+    the rule it does not apply, so the docstrings are skipped; every other
+    string constant and every call in the module is checked.
+    """
+    tree = ast.parse(MODULE_PATH.read_text(encoding="utf-8"))
+
+    docstring_nodes = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            body = getattr(node, "body", [])
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                docstring_nodes.add(id(body[0].value))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if id(node) in docstring_nodes:
+                continue  # a docstring may name the rule it does not apply
+            assert "/v1" not in node.value, "the module must not strip a /v1 suffix"
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = getattr(func, "attr", None) or getattr(func, "id", None)
+            assert name not in ("removesuffix", "rstrip"), (
+                "the module must not rewrite the URL"
+            )
+
+
+def test_a_url_ending_in_v1_is_refused_rather_than_rewritten(tmp_path: Path) -> None:
+    """The same rule at the call boundary: a ``/v1`` URL is refused, not trimmed.
+
+    A caller that passes the adapter's own URL shape gets an error instead of
+    a silently rewritten value, so the ``/v1`` rule can never leak in from the
+    adapter.
+    """
+    with pytest.raises(ValueError):
+        worker_env(
+            listener_url="http://127.0.0.1:24000/v1",
+            python_path=str(tmp_path / "made-up-site"),
+            role=ROLE,
+            tmp_dir=str(tmp_path / "made-up-tmp"),
+        )
+
+
 def test_the_module_reads_no_environment_at_import() -> None:
     """A clean child imports the module with an EMPTY environment.
 
