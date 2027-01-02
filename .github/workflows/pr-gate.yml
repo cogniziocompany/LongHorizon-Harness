@@ -114,27 +114,22 @@ jobs:
       # systemd's "Delegate=yes" enables every controller of the slice, which
       # fails outright when one of them is not delegated to the runner.
       #
-      # THE ORDER (this is the whole trick, and it is a kernel rule).  A
-      # cgroup that still holds processes cannot take controllers: writing
-      # "+memory +pids" to its cgroup.subtree_control then fails with EBUSY
-      # ("Device or resource busy"), exactly as worker_isolation's own
-      # ensure_service_relocated() documents.  So the process must LEAVE the
-      # scope BEFORE the scope takes the controllers, and a child of a scope
-      # that has no controllers of its own is a valid domain, so the move
-      # into "$c/tests" is allowed:
+      # THE ORDER (this is the whole trick, and it is a kernel rule in two
+      # halves).  A cgroup that has domain controllers enabled in its own
+      # cgroup.subtree_control cannot hold a process, so the process cannot
+      # leave the scope while the delegation's controllers are still on it;
+      # and a cgroup that still holds processes cannot TAKE controllers,
+      # because writing "+memory +pids" to its cgroup.subtree_control then
+      # fails with EBUSY ("Device or resource busy"), exactly as
+      # worker_isolation's own ensure_service_relocated() documents.  Both
+      # halves together fix the order: the controllers are taken OFF the
+      # scope, the process moves into a child of it, and the controllers go
+      # back ON the scope once it is empty.  The detailed list is in the
+      # step itself, next to the commands that do it.
       #
-      #   1. mkdir "$c/tests"        -- a valid domain: the scope has no
-      #                                 controllers of its own yet;
-      #   2. move into "$c/tests"    -- the scope now holds NO process;
-      #   3. "+memory +pids" on $c   -- allowed now that the scope is empty,
-      #                                 and "$c/tests" inherits them;
-      #   4. pytest runs in "$c/tests", whose PARENT is the delegated scope
-      #      "$c" -- that is the base the fixture asks about, and it is
-      #      writable and carries the controllers, so the fixture does NOT
-      #      skip and the cases really run.
-      #
-      # Doing (3) before (2) is what the earlier attempt did, and it made the
-      # step die with EBUSY before pytest ever started.
+      # The two earlier attempts each broke one of the halves: putting the
+      # controllers back on before the move died with EBUSY, and moving
+      # while the scope still carried them died with EIO.
       - name: Test the cgroup cases in a delegated cgroup (no skip allowed)
         run: |
           set -euo pipefail
@@ -156,24 +151,53 @@ jobs:
               # in a child of it.
               set -e
               c=/sys/fs/cgroup$(sed -n s/^0:://p /proc/self/cgroup)
-              # (1) The child of the scope.  The scope has no controllers of
-              # its own yet, so this child is a valid domain.
-              mkdir "$c/tests"
-              # (2) The move.  The scope now holds no process, so (3) below
-              # may take the controllers.  The child is the cgroup pytest
-              # sits in, and the scope is its PARENT -- the base the cgroup
-              # cases ask about.
-              echo $$ > "$c/tests/cgroup.procs"
-              # (3) The controllers, now that the scope is empty of
-              # processes.  The write needs the ownership the delegation
-              # gives the scope, and sudo when it needs more than that.
+              # The controllers of a cgroup are written with the privilege
+              # the delegated cgroup gives us, and with sudo when the write
+              # needs more than that.
               set_controllers() {
                 echo "$1" > "$c/cgroup.subtree_control" 2>/dev/null && return 0
                 sudo -n sh -c "echo $1 > $c/cgroup.subtree_control" 2>/dev/null && return 0
                 return 1
               }
+              # THE ORDER, and it is a kernel rule in two halves.
+              #
+              # A cgroup that has domain controllers enabled in its own
+              # cgroup.subtree_control cannot hold a process: writing a pid
+              # into its cgroup.procs is refused.  The delegation made
+              # systemd enable the controllers ON the scope, so the process
+              # cannot even leave the scope while they are there.  Taking
+              # them OFF is allowed while a process is in the cgroup, and it
+              # is what makes the scope a plain domain again.
+              #
+              # The other half is the mirror of that: a cgroup that still
+              # holds processes cannot TAKE controllers, because writing
+              # "+memory +pids" to its cgroup.subtree_control then fails
+              # with EBUSY -- exactly as the ensure_service_relocated()
+              # of worker_isolation documents.  So the controllers go back
+              # on only after the scope is empty.
+              #
+              #   1. "-memory -pids" on $c -- the scope may now hold, and
+              #                                 leave, a process;
+              #   2. mkdir "$c/tests"      -- a valid domain: the scope has
+              #                                 no controllers of its own now;
+              #   3. move into "$c/tests"  -- allowed now; the scope holds
+              #                                 NO process from here on;
+              #   4. "+memory +pids" on $c -- allowed now that the scope is
+              #                                 empty, and "$c/tests" inherits
+              #                                 the controllers;
+              #   5. pytest runs in "$c/tests", whose PARENT is the
+              #      delegated scope "$c" -- that is the base the cgroup
+              #      cases ask about, and it is writable and carries the
+              #      controllers, so the fixture does NOT skip.
+              echo "cgroup delegated run: scope $c"
+              echo "cgroup delegated run: scope subtree_control was: $(cat $c/cgroup.subtree_control 2>/dev/null | tr "\n" " ")"
+              set_controllers "-memory -pids" || true
+              mkdir "$c/tests"
+              echo $$ > "$c/tests/cgroup.procs"
               set_controllers "+memory +pids"
               echo "cgroup delegated run: pytest is in $(cat /proc/self/cgroup), its parent is the delegated scope"
+              echo "cgroup delegated run: scope subtree_control is now: $(cat $c/cgroup.subtree_control 2>/dev/null | tr "\n" " ")"
+              echo "cgroup delegated run: the child controllers are: $(cat $c/tests/cgroup.controllers 2>/dev/null | tr "\n" " ")"
               python -m pytest -p no:cacheprovider -q --collect-only "$@" \
                 > .pr-gate/cgroup-collect.txt 2>&1
               python -m pytest -p no:cacheprovider -q -rfsx \
