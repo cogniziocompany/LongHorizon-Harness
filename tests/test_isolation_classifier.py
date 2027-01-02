@@ -294,3 +294,45 @@ def test_r_the_sentences_cover_the_sub_steps_and_nothing_else() -> None:
     assert set(m.SENTENCES) == set(m.SUB_STEPS)
     assert set(m.SUB_STEPS) == set(BEFORE_GO_EXPECTED + AFTER_GO_EXPECTED)
     assert len(m.SUB_STEPS) == 10
+
+
+# --- after the wiring: the classifier of the launcher ------------------------
+#
+# These are the wired cases: the launcher reads the word and answers None,
+# so the run never gets a successor.  The word refuses on its own: a
+# sub-step that reads like a rate limit is NOT one, and the word is read
+# BEFORE the retryable signatures, so a text that carries both the word and
+# a retryable word still refuses.
+
+WIRED_NONE = (
+    "isolation_unavailable: relay died",
+    "isolation_unavailable: supervisor restarted",
+    "isolation_unavailable: relay timeout",
+    "isolation_unavailable: cover",
+    "isolation_unavailable: 429",
+    "isolation_unavailable: stalled_execution | run failed",
+)
+
+
+def _classify(text: str):
+    from lh_harness.launcher import _classify_failure_cause
+
+    return _classify_failure_cause(text)
+
+
+@pytest.mark.parametrize("text", WIRED_NONE)
+def test_s_the_wired_classifier_refuses_every_text_that_carries_the_word(text: str) -> None:
+    assert _classify(text) is None
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("provider_timeout", "episode_timeout"),
+        ("rate_limit", "provider_rate_limit"),
+    ],
+)
+def test_t_the_wired_classifier_still_classifies_the_provider_causes(
+    text: str, expected: str
+) -> None:
+    assert _classify(text) == expected
