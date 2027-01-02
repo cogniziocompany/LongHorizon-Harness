@@ -183,8 +183,10 @@ def _fixture(nonce: str, tmp_path: Path):
     """
     base_path = cgroup_fixture.base_path_for(nonce)
     base_dir = cgroup_fixture.make_base_dir(base_path)
-    previous = wi._WORKER_PARENT_CGROUP
-    wi._WORKER_PARENT_CGROUP = base_path
+    # This fixture names the base itself.  Alone in its cgroup the process would
+    # else be relocated by the build, which then takes ITS cgroup as the base.
+    previous = (wi._WORKER_PARENT_CGROUP, wi._RELOCATED)
+    wi._WORKER_PARENT_CGROUP, wi._RELOCATED = base_path, True
     proc = None
     child = None
     try:
@@ -220,7 +222,7 @@ def _fixture(nonce: str, tmp_path: Path):
             for stream in (proc.stdout, proc.stderr):
                 with contextlib.suppress(Exception):
                     stream.close()
-        wi._WORKER_PARENT_CGROUP = previous
+        wi._WORKER_PARENT_CGROUP, wi._RELOCATED = previous
         if child:
             child_dir = wi.CGROUP_ROOT / child.strip("/")
             with contextlib.suppress(OSError):
