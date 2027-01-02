@@ -24,10 +24,10 @@ from lh_harness.model_only_env import ENV_NAMES, PLACEHOLDER, worker_env
 LISTENER_URL = "http://127.0.0.1:24000"
 ROLE = "cli_executor"
 
-# The three libraries the worker imports inside the view.  None of them is
-# installed in this interpreter's own site-packages (checked when the file was
-# written), so the names below are used verbatim in all three PYTHONPATH cases.
-LIB_NAMES = ("pypdf", "docx", "openpyxl")
+# Stand-ins for the three libraries the worker imports inside the view.  The
+# names are made up: a real one could be installed in this interpreter, and
+# then the case without PYTHONPATH would find it there.
+LIB_NAMES = ("made_up_lib_one", "made_up_lib_two", "made_up_lib_three")
 
 # Names that must never reach the worker: the relay adds the attribution
 # headers from its own settings, the launcher's identity belongs to the
