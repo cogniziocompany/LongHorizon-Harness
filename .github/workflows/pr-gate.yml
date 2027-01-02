@@ -191,6 +191,13 @@ jobs:
               #      controllers, so the fixture does NOT skip.
               echo "cgroup delegated run: scope $c"
               echo "cgroup delegated run: scope subtree_control was: $(cat $c/cgroup.subtree_control 2>/dev/null | tr "\n" " ")"
+              echo "cgroup delegated run: scope controllers are: $(cat $c/cgroup.controllers 2>/dev/null | tr "\n" " ")"
+              echo "cgroup delegated run: scope type is: $(cat $c/cgroup.type 2>/dev/null)"
+              echo "cgroup delegated run: parent of the scope is: $(dirname $c)"
+              echo "cgroup delegated run: parent subtree_control is: $(cat $(dirname $c)/cgroup.subtree_control 2>/dev/null | tr "\n" " ")"
+              echo "cgroup delegated run: parent controllers are: $(cat $(dirname $c)/cgroup.controllers 2>/dev/null | tr "\n" " ")"
+              echo "cgroup delegated run: scope subtree_control is writable: $(test -w $c/cgroup.subtree_control && echo yes || echo no)"
+              echo "cgroup delegated run: scope cgroup.procs is writable: $(test -w $c/cgroup.procs && echo yes || echo no)"
               set_controllers "-memory -pids" || true
               mkdir "$c/tests"
               echo $$ > "$c/tests/cgroup.procs"
