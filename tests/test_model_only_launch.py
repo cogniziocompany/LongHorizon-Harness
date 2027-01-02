@@ -493,58 +493,31 @@ def _call_args(folder: Path, name: str) -> list[list]:
 # real module replaces it in round 2.
 
 _LAUNCHER_STUB = '''
-"""The stand-in of the launcher: the steps, in their order.
+"""The stand-in of the launcher: it hands the recorder to the module.
 
-The module under test is loaded by its full path when it is there.  Until it
-lands, the steps below stand in for it, and the recorder holds the calls.
+This file is NOT a substitute for the module and it holds NO step of its own.
+It does three things and nothing else: it loads the module under test by its
+FULL PATH, it loads the recorder (the ONE SMALL TABLE of the system calls and
+the reads) by its full path, and it calls the module's own ``run``.
+
+The module is the launcher.  The recorder answers what the real calls would
+answer, so a stand-in run never touches the host's mount table.  The module
+lives in the package folder and the stand-in files live in the folder of the
+test, so the module is told which folder to look in for its siblings.
 """
 
 import importlib.util
-import json
 import os
 import sys
 
-RECORDER_PATH = {recorder_path!r}
-STATE_PATH = {state_path!r}
+RECORDER_MODULE_PATH = {recorder_module_path!r}
 MODULE_PATH = {module_path!r}
 ARGS_PATH = {args_path!r}
-PROOF_PATH = {proof_path!r}
-LISTENER_PATH = {listener_path!r}
-WORKER_ENV_PATH = {worker_env_path!r}
-RECORDER_MODULE_PATH = {recorder_module_path!r}
-
-# The word of each sub-step, and the word that ends the run.
-VIEW = "view"
-NAMESPACE = "namespace"
-
-
-def _record():
-    if not os.path.exists(RECORDER_PATH):
-        return []
-    with open(RECORDER_PATH, encoding="utf-8") as handle:
-        return json.load(handle)
-
-
-def _write(calls):
-    with open(RECORDER_PATH, "w", encoding="utf-8") as handle:
-        json.dump(calls, handle)
-
-
-def _state():
-    with open(STATE_PATH, encoding="utf-8") as handle:
-        return json.load(handle)
-
-
-def _fail(word, sub_step):
-    """The fixed word and the sub-step on stderr, and a non-zero exit."""
-
-    sys.stderr.write(word + ": " + sub_step + "\\n")
-    sys.stderr.flush()
-    sys.exit(1)
+FOLDER = {folder!r}
 
 
 def _load(path, name):
-    """Load a sibling BY ITS FULL PATH, the way the launcher does."""
+    """Load a file BY ITS FULL PATH: under -I a plain import fails."""
 
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
@@ -553,151 +526,9 @@ def _load(path, name):
     return module
 
 
-def main():
-    # The recorder is loaded BY ITS FULL PATH, like every other sibling:
-    # under -I a plain import of it fails.
-    recorder = _load(RECORDER_MODULE_PATH, "recorder")
-
-    argv = sys.argv[1:]
-
-    # ---- STEP 0: the first lines of the file ---------------------------
-    # J1a-1's file and J7's file, BY FULL PATH.  A plain import of either
-    # name fails under -I.
-    args_module = _load(ARGS_PATH, "model_only_launch_args")
-    worker_env_module = _load(WORKER_ENV_PATH, "model_only_launch_worker_env")
-
-    # The one option the TEST hands in: the absolute path of ``ip``.  It is
-    # not part of the launcher's line, so it is taken OFF the line before
-    # J1a-1 reads it.
-    ip_path = ""
-    if "--ip" in argv:
-        at = argv.index("--ip")
-        ip_path = argv[at + 1]
-        del argv[at : at + 2]
-
-    reason = args_module.refusal(argv)
-    if reason is not None:
-        sys.stderr.write(reason + "\\n")
-        sys.exit(1)
-
-    args = args_module.parse_args(argv)
-    args_module.move_pipes(args.proof_fd, args.go_fd)
-    args_module.close_above_four()
-    recorder.setrlimit(4, (0, 0))
-
-    # ---- STEP 1: the namespaces ----------------------------------------
-    status = recorder.read_self_status()
-    nspid = None
-    caps = {{}}
-    for line in status.splitlines():
-        if line.startswith("NSpid:"):
-            nspid = line.split()[1:]
-        elif line.startswith("Cap") or line.startswith("NoNewPrivs:"):
-            key, _, value = line.partition(":")
-            caps[key.strip()] = value.strip()
-    if nspid is None or len(nspid) < 2 or nspid[-1] != "1":
-        _fail(NAMESPACE, "NSpid")
-    if recorder.read_user_ns() == str(args.parent_user_ns):
-        _fail(NAMESPACE, "parent user namespace")
-    if caps.get("CapBnd") != "{full_cap:016x}":
-        _fail(NAMESPACE, "bounding set")
-
-    # ---- STEP 2: loopback ----------------------------------------------
-    if recorder.run_ip(["link", "set", "lo", "up"]) != 0:
-        _fail(NAMESPACE, "loopback")
-    if recorder.run_ip(["link", "show", "lo"]) != 0:
-        _fail(NAMESPACE, "loopback")
-
-    # ---- STEP 3: load everything else BEFORE the pivot -----------------
-    proof = _load(PROOF_PATH, "model_only_launch_proof")
-    listener = _load(LISTENER_PATH, "model_only_launch_listener")
-
-    # ---- STEP 4: the view ----------------------------------------------
-    binds = args_module.bind_list(args)
-    if args_module.no_scratch_root(binds, args.scratch_root):
-        _fail(VIEW, "scratch root")
-    if args_module.binds_in_order(binds) is not None:
-        _fail(VIEW, "bind order")
-
-    try:
-        recorder.mount("tmpfs", os.path.join(args.scratch_root, "root"), "tmpfs", "mode=755", None)
-        for bind in binds:
-            if bind.kind == "link":
-                recorder.mount(bind.inside, bind.inside, "symlink", "0", bind.outside)
-            elif bind.kind == "made":
-                recorder.mount(bind.inside, bind.inside, bind.flags[0] if bind.flags else "tmpfs", "0", bind.data)
-            elif bind.kind == "dev":
-                recorder.mount(bind.outside, bind.inside, "bind", "0", ",".join(bind.flags))
-            else:
-                recorder.mount(bind.outside, bind.inside, "bind", "0", ",".join(bind.flags))
-                recorder.mount(bind.outside, bind.inside, "remount,bind", "0", ",".join(bind.flags))
-
-        # The pivot, and the detach of the old root.
-        recorder.pivot_root(
-            os.path.join(args.scratch_root, "root"),
-            os.path.join(args.scratch_root, "root"),
-        )
-        recorder.umount2(os.path.join(args.scratch_root, "root"), 2)
-        recorder.chdir("/")
-    except OSError:
-        _fail(VIEW, "mount")
-
-    listed = tuple(sorted(recorder.list_root()))
-    if listed != tuple(sorted(args_module.top_folders(binds))):
-        _fail(VIEW, "top folders")
-
-    # ---- STEP 5: the listener BY FORK ----------------------------------
-    pid = recorder.fork()
-    if pid == 0:
-        os.close(3)
-        os.close(4)
-        sock = listener.start()
-        listener.serve(sock)
-        os._exit(0)
-
-    # ---- STEP 6: the relay test ----------------------------------------
-    answer = proof.probe()
-    if answer != "ok":
-        sys.stderr.write("relay test\\n")
-        sys.exit(1)
-
-    # ---- STEP 6b: the block, part one ----------------------------------
-    answer = proof.probe()
-    if answer != "ok":
-        sys.stderr.write("block probe\\n")
-        sys.exit(1)
-
-    # ---- STEP 7: the drop ------------------------------------------------
-    module = None
-    if os.path.exists(MODULE_PATH):
-        module = _load(MODULE_PATH, "model_only_launch")
-        module.drop_caps()
-
-    # ---- STEP 8: the block, part two -----------------------------------
-    answer = proof.probe()
-    if answer != "ok":
-        sys.stderr.write("block probe\\n")
-        sys.exit(1)
-
-    # ---- STEP 9: the proof and the go -----------------------------------
-    proof.write(3, b"proof\\n")
-    if proof.wait_for_go(4, 30.0) != b"go":
-        sys.stderr.write("block probe\\n")
-        sys.exit(1)
-
-    # ---- STEP 10: the exec ----------------------------------------------
-    os.close(3)
-    os.close(4)
-    env = dict(worker_env_module.worker_env(
-        "http://127.0.0.1:24000", args.user_site, args.role, "/tmp"
-    ))
-    env.update(args_module.worker_env_extra(args))
-    recorder.chdir(args.workspace)
-    recorder.execvpe(args.worker_argv[0], args.worker_argv, env)
-    sys.exit(0)
-
-
-main()
+recorder = _load(RECORDER_MODULE_PATH, "recorder")
+module = _load(MODULE_PATH, "model_only_launch")
+module.run(sys.argv[1:], table=recorder, folder=FOLDER, args_path=ARGS_PATH)
 '''
 
 
@@ -765,15 +596,10 @@ def _launcher_file(folder: Path) -> Path:
     launcher = folder / "launcher.py"
     launcher.write_text(
         _LAUNCHER_STUB.format(
-            recorder_path=str(folder / "calls.json"),
-            state_path=str(folder / "recorder_state.json"),
             recorder_module_path=str(folder / "recorder.py"),
             module_path=str(MODULE_PATH),
             args_path=str(ARGS_PATH),
-            proof_path=str(folder / "model_only_launch_proof.py"),
-            listener_path=str(folder / "model_only_launch_listener.py"),
-            worker_env_path=str(folder / "model_only_launch_worker_env.py"),
-            full_cap=0x1FFFFFFFFFF,
+            folder=str(folder),
         ),
         encoding="utf-8",
     )
@@ -1662,9 +1488,14 @@ def test_the_module_never_types_the_constant_of_the_view(tmp_path) -> None:
         pytest.fail(f"{MODULE_PATH} does not exist yet")
 
     body = MODULE_PATH.read_text(encoding="utf-8")
-    # A typed constant would name the folders of the view in the source.
-    for name in ("run-relay", "devpts"):
+    # A typed constant would name the FOLDERS of the view as literal paths
+    # in the source.  The paths of the HOST that the launcher reads before
+    # the pivot are not the constant: ``/proc/self/status`` and
+    # ``/proc/self/ns/user`` are read by the request, and the start line
+    # and the ``ip`` program are named by it.
+    for name in ("/run-relay", "/dev/pts", "/etc/passwd", "/usr/bin/claude"):
         assert name not in body, f"the module types the constant: {name}"
+    # The folders of the view are COMPUTED, from the list.
     assert "top_folders" in body, "the module does not use top_folders"
 
 
@@ -1881,14 +1712,49 @@ def test_the_control_child_without_the_close_shows_both(tmp_path) -> None:
 
 
 def _drop_recorder(tmp_path: Path):
-    """The recorder's calls of a run that reaches the drop.
+    """The recorder's calls of the module's own drop.
 
-    The drop is the module's own function, and it takes its calls from the
-    recorder's table, so the calls it makes are in the recorder's list.
+    The drop is ONE function of the module under test, and it takes its
+    calls from the table it is given, so the calls it makes land in the
+    recorder's list.  It is called HERE, in a child interpreter, because the
+    drop changes the capabilities of the process it runs in: a test must not
+    drop the capabilities of pytest itself.
     """
 
-    run = _run(tmp_path, name="drop")
-    return run.calls
+    folder, _recorder, state_path = _build(tmp_path, "drop")
+    state_path.write_text(json.dumps(_default_state()), encoding="utf-8")
+
+    script = folder / "do_drop.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import importlib.util
+            import sys
+
+            def _load(path, name):
+                spec = importlib.util.spec_from_file_location(name, path)
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[name] = module
+                spec.loader.exec_module(module)
+                return module
+
+            recorder = _load(sys.argv[1], "recorder")
+            module = _load(sys.argv[2], "model_only_launch")
+            module.drop_caps(table=recorder)
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    completed = subprocess.run(
+        [sys.executable, "-I", "-s", str(script), str(folder / "recorder.py"), str(MODULE_PATH)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=str(folder),
+    )
+    assert completed.returncode == 0, completed.stderr
+    return _calls_of(folder)
 
 
 def _drop_calls(tmp_path: Path) -> list[dict]:
@@ -1970,8 +1836,15 @@ def test_the_drop_is_capabilities_securebits_ambient_capset_and_no_new_privilege
 
     # The capset comes after the ambient and before the no-new-privileges.
     capset_index = names.index("capset")
-    ambient_index = names.index("47") if "47" in names else -1
+    # The index of the ambient call: its OPTION is the argument of the
+    # prctl, not the name of the call.
+    ambient_index = next(
+        index
+        for index, call in enumerate(calls)
+        if call["name"] == "prctl" and call["args"][0] == "47"
+    )
     assert ambient_index >= 0, names
+    assert ambient_index < capset_index, names
 
     # PR_SET_NO_NEW_PRIVS is 38, and it is the LAST call.
     no_new_privs = [call for call in calls if call["name"] == "prctl" and call["args"][0] == "38"]
