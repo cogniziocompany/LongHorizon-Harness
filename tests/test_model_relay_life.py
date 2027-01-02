@@ -534,6 +534,24 @@ def test_the_argv_is_exactly_the_module_start_shape():
         life.stop_relay(handle)
 
 
+def test_the_relay_gets_the_path_and_nothing_else_of_the_environment(monkeypatch):
+    """The relay is undumpable, so its own /proc/<pid>/environ cannot be read: what the start hands over is read."""
+    monkeypatch.setenv("MADE_UP_PARENT_SECRET", "made-up-value-of-the-parent")
+    given: list[dict] = []
+    real = life.subprocess.Popen
+
+    def popen(argv, **kw):
+        given.append(kw["env"])
+        return real(argv, **kw)
+
+    monkeypatch.setattr(life.subprocess, "Popen", popen)
+    handle = _require_live(_run_dir())
+    try:
+        assert given == [{"PATH": os.environ.get("PATH", "")}]
+    finally:
+        life.stop_relay(handle)
+
+
 def test_the_key_is_on_no_command_line():
     run = _run_dir()
     handle = _require_live(run)
