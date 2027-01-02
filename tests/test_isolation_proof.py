@@ -536,3 +536,29 @@ def test_a_descriptor_above_1024_is_read():
         for fd in (reader, writer, high):
             os.close(fd)
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+@pytest.mark.parametrize("text", ["1:name-lookup succeeded\nend 1\n", "end 0\n", "1:name-lookup refused\nend 24x\n"])
+def test_a_short_proof_is_refused_at_its_end_line_while_the_pipe_stays_open(text: str) -> None:
+    """The writer still holds the pipe: only the end line can end the read before the limit."""
+    reader, writer = os.pipe()
+    try:
+        os.write(writer, text.encode())
+        start = time.monotonic()
+        assert read_proof(reader, 5.0) is None
+        assert time.monotonic() - start < 2.0
+    finally:
+        os.close(reader)
+        os.close(writer)
+
+
+def test_an_end_word_inside_a_line_is_no_end_line() -> None:
+    reader, writer = os.pipe()
+    try:
+        os.write(writer, b"1:send 24\n")
+        start = time.monotonic()
+        assert read_proof(reader, 0.5) is None
+        assert time.monotonic() - start >= 0.4
+    finally:
+        os.close(reader)
+        os.close(writer)
