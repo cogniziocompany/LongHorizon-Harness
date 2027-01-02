@@ -12,6 +12,7 @@ the PYTHONPATH cases is a folder created under pytest's own ``tmp_path``.
 
 from __future__ import annotations
 
+import ast
 import subprocess
 import sys
 from pathlib import Path
@@ -90,6 +91,28 @@ def test_env_names_is_sorted_and_has_ten_entries() -> None:
     assert isinstance(ENV_NAMES, tuple)
     assert len(ENV_NAMES) == 10
     assert list(ENV_NAMES) == sorted(ENV_NAMES)
+
+
+def test_env_names_are_exactly_the_ten_declared_names() -> None:
+    assert list(ENV_NAMES) == [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+        "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
+        "CLAUDE_CODE_SKIP_PROMPT_HISTORY",
+        "LH_HARNESS_CLAUDE_ROLE",
+        "PYTHONPATH",
+        "TMP",
+        "TMPDIR",
+    ]
+
+
+def test_the_three_switches_are_all_one(tmp_path: Path) -> None:
+    env = _wellformed(tmp_path)
+    assert env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+    assert env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] == "1"
+    assert env["CLAUDE_CODE_SKIP_PROMPT_HISTORY"] == "1"
 
 
 def test_every_value_is_a_plain_string(tmp_path: Path) -> None:
@@ -201,6 +224,26 @@ def test_refused_listener_urls(tmp_path: Path, url: str) -> None:
 
 
 def test_python_path_is_refused_when_empty(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        worker_env(
+            listener_url=LISTENER_URL,
+            python_path="",
+            role=ROLE,
+            tmp_dir=str(tmp_path / "made-up-tmp"),
+        )
+
+
+def test_empty_python_path_is_refused_even_when_the_environment_has_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The M6 guard: an empty argument is refused, never filled from the env.
+
+    The function reads NO environment.  If it fell back to the process
+    environment's PYTHONPATH when the argument was empty, the call below would
+    succeed instead of raising, and the dict would carry a path the caller
+    never passed.
+    """
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "poison-site"))
     with pytest.raises(ValueError):
         worker_env(
             listener_url=LISTENER_URL,
@@ -364,3 +407,62 @@ def test_nothing_from_the_process_environment_reaches_the_worker(
             assert env[name] == own_values[name]
         else:
             assert name not in env
+
+
+# --------------------------------------------------------------------------
+# The module itself is pure
+# --------------------------------------------------------------------------
+
+MODULE_PATH = Path(__file__).resolve().parents[1] / "src" / "lh_harness" / "model_only_env.py"
+
+STDLIB_NAMES = frozenset(sys.stdlib_module_names)
+
+
+def _module_imports() -> list[str]:
+    tree = ast.parse(MODULE_PATH.read_text(encoding="utf-8"))
+    names: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            names.append(node.module or "")
+    return names
+
+
+def test_the_module_imports_nothing_from_the_harness() -> None:
+    for name in _module_imports():
+        assert not name.startswith("lh_harness")
+        assert not name.startswith("..")
+        assert not name.startswith(".")
+
+
+def test_the_module_uses_the_standard_library_only() -> None:
+    for name in _module_imports():
+        root = name.split(".")[0]
+        assert root in STDLIB_NAMES, root
+
+
+def test_the_module_reads_no_environment_at_import() -> None:
+    """A clean child imports the module with an EMPTY environment.
+
+    The child gets exactly one variable, PYTHONPATH, so it can find this
+    checkout's own src tree; every other variable is absent.  If the module
+    read the environment (or any file) while being imported, the child would
+    fail, or the module would carry a value that came from the service's own
+    environment.
+    """
+    src = str(MODULE_PATH.parents[1])
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-s",
+            "-c",
+            "import lh_harness.model_only_env as m;"
+            "assert m.PLACEHOLDER == 'relay-placeholder';"
+            "assert len(m.ENV_NAMES) == 10",
+        ],
+        env={"PYTHONPATH": src},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
