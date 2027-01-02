@@ -1132,8 +1132,14 @@ def _which(name: str) -> str | None:
     return None
 
 
-_UNSHARE_PROBE = (
-    "import socket\n"
+#: A new network namespace has its loopback DOWN, and nothing brings it up by itself.
+_LOOPBACK_UP = (
+    "import fcntl, socket, struct\n"
+    "with socket.socket() as _sock:\n"
+    "    fcntl.ioctl(_sock, 0x8914, struct.pack('16sH22x', b'lo', 1 | 64))\n"
+)
+
+_UNSHARE_PROBE = _LOOPBACK_UP + (
     "srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
     "try:\n"
     "    srv.bind(('127.0.0.1', 0))\n"
@@ -1248,6 +1254,10 @@ def drop_caps():
             break
     for bit in range(len(_CAP_NAMES)):
         _prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER, bit, 0, 0)
+    # The bounding set is only the limit for later: the rights this process HOLDS go by capset.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.capset((ctypes.c_uint32 * 2)(0x20080522, 0), (ctypes.c_uint32 * 6)()):
+        raise OSError(ctypes.get_errno(), "capset")
 '''
 
 
@@ -1425,7 +1435,7 @@ def _run_in_namespace(tmp_path: Path, drop_source: Path, relay_path: str) -> dic
     out = tmp_path / "namespace_result.json"
     runner = tmp_path / "namespace_runner.py"
     runner.write_text(
-        _NAMESPACE_RUNNER.format(
+        _LOOPBACK_UP + _NAMESPACE_RUNNER.format(
             src=src, out=str(out), drop_path=str(drop_source), relay=relay_path
         ),
         encoding="utf-8",
@@ -1544,93 +1554,47 @@ def test_the_listener_cannot_be_traced(mol, tmp_path: Path, relay_dir: Path) -> 
 # --------------------------------------------------------------------------
 
 
-def test_own_fds_leaves_out_the_open_descriptor_not_the_pid(mol, relay_dir: Path) -> None:
-    """CORRECTION 1: the listing must be taken by a DESCRIPTOR opened on the
-    folder, and that descriptor's own number must be left out -- not the
-    process id.
+def _open_now() -> set[int]:
+    """What is open in this process, asked of every number and never listed."""
+    found = set()
+    for number in range(4096):
+        try:
+            os.fstat(number)
+        except OSError:
+            continue
+        found.add(number)
+    return found
 
-    The old code compared every entry with ``os.getpid()``: the process id
-    and a descriptor number live in different number spaces, so the
-    comparison removed the pid whenever a descriptor happened to wear it and
-    kept the folder's own descriptor.  The fix opens the folder by
-    ``os.open``, lists it through that descriptor, and leaves out THAT
-    descriptor's number.
 
-    THE CONTROL, on the real folder: the module opens the folder by a
-    descriptor of its own and lists it THROUGH that descriptor.  The test
-    reads the folder AT THE MOMENT the listing is taken, from inside the
-    recorder, so the number of the module's opener is KNOWN and not
-    guessed.  The answer must NOT hold that number, and it must hold
-    every other number of the folder -- the listening socket's included.
-    A build that left out the pid instead would keep the opener, and this
-    test would say so.
-    """
+def test_own_fds_are_exactly_the_open_descriptors(mol, relay_dir: Path) -> None:
+    """A listing holds the number it used itself; ``fstat`` tells that one from the open ones."""
     recorder = Recorder(mol)
     relay = StandInRelay(relay_dir)
-    # THE FOLDER AT THE MOMENT OF THE LISTING: the recorder takes it
-    # itself, while the module's own opener is open, so the opener's
-    # number is seen and not inferred.  Guessing it as "the number above
-    # the answer's highest" would be wrong on a host that holds other
-    # descriptors, which is what a whole-suite run is.
-    seen: list[set[int]] = []
-    real_list = mol._real_list_own_fds
+    truth: list[set[int]] = []
 
     def listing() -> tuple[int, ...]:
-        # THE FOLDER, enumerated THROUGH a descriptor the wrapper holds
-        # open.  Enumerating through the descriptor creates no second
-        # transient one, so the folder the wrapper sees is the folder as it
-        # was -- and the module's helper then opens the folder by ITS OWN
-        # descriptor, whose number the kernel hands out as the next free
-        # one, and leaves THAT number out of its answer.  So the folder
-        # minus the module's answer is exactly the helper's own number.
-        #
-        # THE CONTROL, and it is what makes this an oracle rather than a
-        # snapshot: a build that left out the PROCESS ID instead opened no
-        # descriptor of its own, so its answer held the WHOLE folder and
-        # the difference below was EMPTY.  Here it is ONE number.
-        fd = os.open("/proc/self/fd", os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            seen.append({int(n) for n in os.listdir(fd)})
-        finally:
-            os.close(fd)
-        return real_list()
+        truth.append(_open_now())
+        return mol._real_list_own_fds()
 
     recorder._list_own_fds = listing
     try:
         handle = mol.start_listener(relay.path, 0, recorder.drop, syscalls=recorder)
         try:
-            own = set(handle.own_fds)
-            assert own, "the listing is empty"
-            # The listening socket's own number IS in the answer: it was
-            # open when the listing was taken.
-            assert handle.sock.fileno() in own, (
-                "the listing did not hold the listener's own socket number"
-            )
-            assert len(seen) == 1, f"the listing was taken {len(seen)} times"
-            folder = seen[0]
-            # THE ANSWER IS THE FOLDER MINUS THE LISTER'S OWN DESCRIPTOR:
-            # exactly ONE number of the folder is missing, and it is a
-            # number of the folder -- a descriptor that was OPEN when the
-            # folder was read.
-            missing = folder - own
-            assert len(missing) == 1, (
-                f"the answer left out {sorted(missing)} of the folder "
-                f"{sorted(folder)}, and it must leave out exactly ONE "
-                "number: the lister's own descriptor"
-            )
-            opener = missing.pop()
-            assert opener != os.getpid(), (
-                "the number left out is the process id; it must be the "
-                "lister's own DESCRIPTOR number"
-            )
-            # And every other number of the folder IS in the answer.
-            assert own == {n for n in folder if n != opener}, (
-                "the answer is not the folder minus the lister's own number"
-            )
+            assert len(truth) == 1
+            assert set(handle.own_fds) == truth[0]
+            assert handle.sock.fileno() in truth[0]
         finally:
             mol.stop_listener(handle)
     finally:
         relay.close()
+
+
+def test_a_process_with_nothing_else_open_names_three_descriptors(mol) -> None:
+    """The launcher compares the tuple with a list: one number too many would refuse every good start."""
+    src = str(Path(mol.__file__).resolve().parent.parent)
+    code = "import sys; sys.path.insert(0, sys.argv[1]); from lh_harness import model_only_listener as m; print(m._real_list_own_fds())"
+    done = subprocess.run([sys.executable, "-c", code, src], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    assert done.stdout.strip() == "(0, 1, 2)", done.stderr[-300:]
 
 
 def test_a_slow_relay_still_receives_a_large_request(mol, relay_dir: Path) -> None:

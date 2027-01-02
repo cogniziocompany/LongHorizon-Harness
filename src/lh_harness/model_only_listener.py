@@ -24,7 +24,7 @@ THE RULES
     test counts the live listener's descriptors from outside: the count is
     written by the listener ITSELF, from INSIDE, between ``drop`` and the
     flag, into ``own_fds`` (a tuple of ints), by ``os.listdir("/proc/self/fd")``
-    with the lister's own number left out.  THE LISTING IS OF ITS OWN FOLDER,
+    without the number the listing itself had open.  THE LISTING IS OF ITS OWN FOLDER,
     and that one a process can read after its own flag.  This module REPORTS
     the tuple and refuses nothing on it: the launcher owns the sweep.
 *   The module never reads an environment, never opens a file but the socket
@@ -80,19 +80,21 @@ def _real_prctl(option: int, value: int) -> int:
 
 
 def _real_list_own_fds() -> tuple[int, ...]:
-    """The listener's OWN folder, with the lister's own number left out.
+    """The descriptors that are OPEN in this process, and no other number.
 
-    The folder is opened BY A DESCRIPTOR and listed through that descriptor,
-    so the number to leave out is the descriptor's OWN number -- the one
-    that opened the folder.  The process id is NOT a descriptor number and
-    is never what is left out.
+    Every way to list a folder opens one descriptor for it, also
+    ``os.listdir`` on a descriptor, which makes its own copy. So the names
+    hold one number too many. It is closed again when the listing is there:
+    what ``fstat`` does not know any more is left out.
     """
-    fd = os.open("/proc/self/fd", os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        names = os.listdir(fd)
-    finally:
-        os.close(fd)
-    return tuple(sorted(int(n) for n in names if int(n) != fd))
+    own = []
+    for name in os.listdir("/proc/self/fd"):
+        try:
+            os.fstat(int(name))
+        except OSError:
+            continue
+        own.append(int(name))
+    return tuple(sorted(own))
 
 
 class _Real:
